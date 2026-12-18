@@ -218,6 +218,20 @@ impl NexusDb {
         self.database(name)
     }
 
+    /// Creates a database across all shards with an explicit immutable page size.
+    ///
+    /// Supported page sizes are 4, 8, 16, and 32 KiB. This overrides
+    /// [`EmbeddedOptions::page_size`] for the new database only.
+    pub fn create_database_with_page_size(
+        &self,
+        name: impl Into<Arc<str>>,
+        page_size: u16,
+    ) -> EmbeddedResult<Database> {
+        let name = name.into();
+        self.manager.create_db_with_page_size(&name, page_size)?;
+        self.database(name)
+    }
+
     /// Creates the database only when it is absent, returning a selected
     /// handle in either case.
     pub fn ensure_database(&self, name: impl Into<Arc<str>>) -> EmbeddedResult<Database> {
@@ -1503,6 +1517,74 @@ mod tests {
             Some(b"value".to_vec())
         );
         drop(app);
+        reopened.close().unwrap();
+    }
+
+    #[test]
+    fn embedded_per_database_page_size_roundtrip() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut options = EmbeddedOptions::new(temp.path());
+        options.num_shards = 2;
+        options.page_size = 16 * 1024;
+        let db = NexusDb::open(options.clone()).unwrap();
+
+        let small = db.create_database_with_page_size("small", 4096).unwrap();
+        let large = db
+            .create_database_with_page_size("large", 32 * 1024)
+            .unwrap();
+        let small_table = small.create_table("kv").unwrap();
+        let large_table = large.create_table("kv").unwrap();
+        small_table.set(b"key", b"small-value").unwrap();
+        large_table.set(b"key", b"large-value").unwrap();
+        assert_eq!(
+            small_table.get(b"key").unwrap(),
+            Some(b"small-value".to_vec())
+        );
+        assert_eq!(
+            large_table.get(b"key").unwrap(),
+            Some(b"large-value".to_vec())
+        );
+
+        drop(small_table);
+        drop(large_table);
+        drop(small);
+        drop(large);
+        db.close().unwrap();
+
+        let reopened = NexusDb::open(options).unwrap();
+        let small = reopened.database("small").unwrap();
+        let large = reopened.database("large").unwrap();
+        assert_eq!(
+            small.table("kv").get(b"key").unwrap(),
+            Some(b"small-value".to_vec())
+        );
+        assert_eq!(
+            large.table("kv").get(b"key").unwrap(),
+            Some(b"large-value".to_vec())
+        );
+
+        for (database, page_size, mismatched_page_size) in
+            [(&small, 4096, 32 * 1024), (&large, 32 * 1024, 4096)]
+        {
+            let err = database
+                .create_table_with_options(
+                    "page_size_probe",
+                    storage::TableFormat::Legacy,
+                    mismatched_page_size,
+                )
+                .err()
+                .expect("mismatched page size must be rejected");
+            assert!(
+                err.to_string().contains(&format!(
+                    "does not match db {} page_size {page_size}",
+                    database.name()
+                )),
+                "unexpected error: {err}"
+            );
+        }
+
+        drop(small);
+        drop(large);
         reopened.close().unwrap();
     }
 

@@ -22,8 +22,8 @@ use std::path::{Path, PathBuf};
 use crate::file_at::FileAt;
 use crate::meta_cache::MetaCache;
 use crate::types::{
-    BLOCK_SIZE, CHUNK_SIZE, DEFAULT_DB_ID, DbId, PAGE_SIZE, PAGES_PER_CHUNK, PID_ALIVE, PageKey,
-    PidLocation, pages_per_chunk_for, pid_to_offset,
+    BLOCK_SIZE, CHUNK_SIZE, DEFAULT_DB_ID, DbId, PAGE_SIZE, PAGES_PER_CHUNK, PageKey,
+    offset_to_pid_sized, pages_per_chunk_for, pid_size_code, pid_to_offset,
 };
 
 /// ⭐ DIAG: NLOG_DIAG=1 启用写入错位/加载追踪探针.
@@ -611,11 +611,16 @@ pub struct ChunkWriter {
     /// 预分配的 pending chunk (累计 bytes). 单线程, 一次只 hold 一个 chunk.
     current: Vec<u8>,
     /// pending entries: (vpid, page_idx_in_chunk)
-    pending_entries: Vec<(u64, u8)>,
+    pending_entries: Vec<(u64, u16)>,
     /// 当前 chunk 的 (db, file_id, chunk_idx), 用于决定写到 disk 的 offset
     current_key: (DbId, u32, u8),
-    /// chunk 内 page 写入顺序: next_page_in_chunk (0..=64)
-    next_page_in_chunk: u8,
+    /// 当前 pending chunk 的 runtime page size 和槽位数.
+    current_page_size: usize,
+    current_capacity: usize,
+    /// 已接触 chunk 的 homogeneous page-size 约束, flush 后仍保留.
+    chunk_page_sizes: HashMap<(DbId, u32, u8), usize>,
+    /// chunk 内 page 写入顺序: next_page_in_chunk (0..=capacity).
+    next_page_in_chunk: usize,
 }
 
 impl ChunkWriter {
@@ -639,6 +644,9 @@ impl ChunkWriter {
             current: Vec::with_capacity(CHUNK_SIZE),
             pending_entries: Vec::new(),
             current_key: (DEFAULT_DB_ID, 0, 0),
+            current_page_size: PAGE_SIZE,
+            current_capacity: PAGES_PER_CHUNK,
+            chunk_page_sizes: HashMap::new(),
             next_page_in_chunk: 0,
         })
     }
@@ -675,7 +683,9 @@ impl ChunkWriter {
     }
 
     /// 加一个 page 进 pending queue. 自动分配 page_idx (同 chunk 内顺序).
-    /// **chunk 满自动 rotate**: 当 next_page_in_chunk == 64 时, 自动 flush + 切到下一 chunk.
+    ///
+    /// 兼容入口: 页长来自 `PageBuf`, 非法大小/顺序/混页返回 panic. 新代码宜用
+    /// [`Self::enqueue_sized`] 获取可处理的错误.
     pub fn enqueue(
         &mut self,
         vpid: u64,
@@ -683,39 +693,106 @@ impl ChunkWriter {
         target_key: PageKey,
         page_idx_in_chunk: u8,
     ) {
-        let data = data.into();
-        // ⭐ T12.10: 适配 (db, file_id) 维度. 兼容: target_key 转 (db=0, file_id=target_key.file_id).
-        let target_full_key: (DbId, u32, u8) =
-            (DEFAULT_DB_ID, target_key.file_id, target_key.chunk_idx);
-        // 如果请求的 page_idx 与当前 chunk 不匹配, 先 flush + 切
-        if target_full_key != self.current_key || self.next_page_in_chunk >= PAGES_PER_CHUNK as u8 {
-            // 强制 flush (用 caller 提供的 meta? 我们要 meta 才能 flush)
-            // 简化: 直接清 pending 让 caller 显式 flush. 这里不动.
-        }
-        // 检查是否满了, 满了 caller 应该先调 flush. 这里保守: 如果满了直接 panic.
-        debug_assert!(
-            self.next_page_in_chunk < PAGES_PER_CHUNK as u8,
-            "chunk full, caller should flush before enqueue"
-        );
-        debug_assert_eq!(
-            page_idx_in_chunk, self.next_page_in_chunk,
-            "page_idx_in_chunk must be sequential for now"
-        );
+        self.enqueue_sized(vpid, data.into(), target_key, page_idx_in_chunk as u16)
+            .expect("ChunkWriter::enqueue rejected page");
+    }
 
-        // 扩展 current 到 16KB 边界
-        while self.current.len() < page_idx_in_chunk as usize * PAGE_SIZE + PAGE_SIZE {
-            self.current.push(0);
+    /// 加一个 runtime-sized page 进 pending queue, 显式校验 chunk 不变量.
+    ///
+    /// 直接接收已构造的 [`crate::page_pool::PageBuf`], 避免在 fallible 入口内
+    /// 执行可能 panic 的 `Vec -> PageBuf` 转换. 同一个 `(db, file_id, chunk_idx)`
+    /// 只能使用一种页长; pending 非空时也不能切换 chunk. chunk 满后 caller 必须先
+    /// [`Self::flush`], 再写下一 chunk.
+    pub fn enqueue_sized(
+        &mut self,
+        vpid: u64,
+        data: crate::page_pool::PageBuf,
+        target_key: PageKey,
+        page_idx_in_chunk: u16,
+    ) -> io::Result<()> {
+        let page_size = data.page_size();
+        if pid_size_code(page_size).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("unsupported ChunkWriter page size: {page_size}"),
+            ));
         }
-        // 但更简单: 每 page 1MB 累积用固定 layout. 现在简化: 用 Vec<u8> 累积.
-        // 这里改用 Vec<u8> 累积完整 1MB chunk, first call 必须 fill 0.
-        // 简化: 假设 caller 按顺序 fill 0..64
-        let off = page_idx_in_chunk as usize * PAGE_SIZE;
-        if self.current.len() < off + PAGE_SIZE {
-            self.current.resize(off + PAGE_SIZE, 0);
+        let capacity = pages_per_chunk_for(page_size);
+        let page_idx = page_idx_in_chunk as usize;
+        if page_idx >= capacity {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "page_idx {page_idx} exceeds capacity {capacity} for page_size {page_size}"
+                ),
+            ));
         }
-        self.current[off..off + PAGE_SIZE].copy_from_slice(&data[..]);
+
+        // ⭐ T12.10: 适配 (db, file_id) 维度. 兼容: target_key 转 (db=0, file_id=target_key.file_id).
+        let target_full_key = (DEFAULT_DB_ID, target_key.file_id, target_key.chunk_idx);
+        if let Some(&expected_page_size) = self.chunk_page_sizes.get(&target_full_key)
+            && expected_page_size != page_size
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "chunk {target_full_key:?} is homogeneous at {expected_page_size} bytes, got {page_size}"
+                ),
+            ));
+        }
+
+        if !self.pending_entries.is_empty() {
+            if target_full_key != self.current_key {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "cannot switch from chunk {:?} to {target_full_key:?} before flush",
+                        self.current_key
+                    ),
+                ));
+            }
+            if page_size != self.current_page_size {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "pending chunk page size mismatch: expected {}, got {page_size}",
+                        self.current_page_size
+                    ),
+                ));
+            }
+            if self.next_page_in_chunk >= self.current_capacity {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "chunk full, caller should flush before enqueue",
+                ));
+            }
+            if page_idx != self.next_page_in_chunk {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "page_idx_in_chunk must be sequential: expected {}, got {page_idx}",
+                        self.next_page_in_chunk
+                    ),
+                ));
+            }
+        } else {
+            self.current_key = target_full_key;
+            self.current_page_size = page_size;
+            self.current_capacity = capacity;
+        }
+
+        let off = page_idx * page_size;
+        let end = off + page_size;
+        if self.current.len() < end {
+            self.current.resize(end, 0);
+        }
+        self.current[off..end].copy_from_slice(data.as_bytes());
         self.pending_entries.push((vpid, page_idx_in_chunk));
+        self.chunk_page_sizes
+            .entry(target_full_key)
+            .or_insert(page_size);
         self.next_page_in_chunk += 1;
+        Ok(())
     }
 
     /// ⭐ flush pending chunk 到 .block 文件 + 更新 MetaCache.
@@ -746,31 +823,35 @@ impl ChunkWriter {
                 )
             })?;
         let f = OpenOptions::new().write(true).open(block_path)?;
-        // 计算 disk offset: 该 chunk 起始字节
-        // 用 pending_entries[0].page_idx 反算 chunk 起始
+        // 计算 disk offset: 用 runtime page size/flags 构造首 pid, 再反算 chunk 起始.
         let first_page_idx = self.pending_entries[0].1;
-        let first_pid = PidLocation::from_bytes(&[
-            (cur_file_id & 0xFF) as u8,
-            ((cur_file_id >> 8) & 0xFF) as u8,
-            ((cur_file_id >> 16) & 0xFF) as u8,
-            ((cur_file_id >> 24) & 0xFF) as u8,
+        let first_pid = offset_to_pid_sized(
+            cur_file_id,
             cur_chunk_idx,
             first_page_idx,
-            0,
-            PID_ALIVE,
-        ]);
+            self.current_page_size,
+        );
         let chunk_start_offset =
-            pid_to_offset(&first_pid) - (first_page_idx as u64) * PAGE_SIZE as u64;
+            pid_to_offset(&first_pid) - (first_page_idx as u64) * self.current_page_size as u64;
 
-        // 2. pwrite current bytes 到 disk
-        // current 长度可能 < CHUNK_SIZE (因为 next_page_in_chunk < 64), 补齐
+        // 2. pwrite current bytes 到 disk. 只写已填充的 runtime-sized pages.
         let write_len = self.current.len();
         if write_len == 0 {
             // 罕见: pending_entries 非空但 current 空 → caller 错误
-            return Ok(());
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "pending chunk has no bytes to flush",
+            ));
         }
-        // 确保 current 长度是 PAGE_SIZE 倍数
-        debug_assert!(write_len.is_multiple_of(PAGE_SIZE));
+        if !write_len.is_multiple_of(self.current_page_size) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "pending chunk length {write_len} is not aligned to page size {}",
+                    self.current_page_size
+                ),
+            ));
+        }
         // 只写已填充的部分 (不写零字节)
         let buf = &self.current[..write_len];
         f.write_all_at(buf, chunk_start_offset)?;
@@ -778,16 +859,12 @@ impl ChunkWriter {
 
         // 3. 更新 MetaCache: 每个 pending entry 写一个 PidLocation
         for (vpid, page_idx_in_chunk) in &self.pending_entries {
-            let pid = PidLocation::from_bytes(&[
-                (cur_file_id & 0xFF) as u8,
-                ((cur_file_id >> 8) & 0xFF) as u8,
-                ((cur_file_id >> 16) & 0xFF) as u8,
-                ((cur_file_id >> 24) & 0xFF) as u8,
+            let pid = offset_to_pid_sized(
+                cur_file_id,
                 cur_chunk_idx,
                 *page_idx_in_chunk,
-                0,
-                PID_ALIVE,
-            ]);
+                self.current_page_size,
+            );
             meta.write(*vpid, pid);
         }
 
@@ -807,8 +884,18 @@ impl ChunkWriter {
         self.current_key.2
     }
 
-    pub fn next_page_in_chunk(&self) -> u8 {
+    pub fn next_page_in_chunk(&self) -> usize {
         self.next_page_in_chunk
+    }
+
+    /// 当前 pending chunk 的 runtime page size.
+    pub fn current_page_size(&self) -> usize {
+        self.current_page_size
+    }
+
+    /// 当前 pending chunk 的 page 槽位数.
+    pub fn current_capacity(&self) -> usize {
+        self.current_capacity
     }
 
     /// ⭐ T12.10: 返回默认 db=0 的 .block 文件父目录.

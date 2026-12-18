@@ -96,6 +96,9 @@ pub enum ShardRequest {
     },
     /// ⭐ D2 (分库): 读本 shard 的 (DbId, name) 全表 — DbDirView 初始化/刷新用.
     ListDbsWithIds { reply: ReplySender },
+    /// ⭐ D2 (分库): 读本 shard 的 (DbId, name, page_size) 全表.
+    /// 新增 API, 保留 `ListDbsWithIds` / `DbList` 兼容旧调用方.
+    ListDbsWithPageSize { reply: ReplySender },
     /// ⭐ Q5 (SQL 索引): 设置表 schema (序列化字节) — ShardManager 顺序
     /// 广播全 shard (控制面低频, 幂等; 本轮不走 2PC). 回 PutOk.
     SetSchema {
@@ -1157,6 +1160,8 @@ pub enum ShardReply {
     BatchResults(Vec<BatchResult>),
     /// ⭐ D2 (分库): (DbId, name) 全表.
     DbList(Vec<(u32, String)>),
+    /// ⭐ D2 (分库): (DbId, name, page_size) 全表.
+    DbListWithPageSize(Vec<(u32, String, u16)>),
 }
 
 /// 错误类型. 暂时简化, 后面按 storage 错误细分.

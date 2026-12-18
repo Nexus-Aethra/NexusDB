@@ -257,9 +257,21 @@ pub enum Command {
         #[arg(short, long, value_parser = clap::value_parser!(u64).range(0..))]
         vpid: Option<u64>,
 
-        /// New page_idx for that slot.
+        /// File-wide page index for that slot. It is converted to
+        /// `(chunk_idx, page_idx)` using the resolved physical page size.
         #[arg(short = 'p', long, value_parser = clap::value_parser!(u64).range(0..))]
         page_idx: Option<u64>,
+
+        /// Physical page size in bytes: 4096, 8192, 16384, or 32768.
+        /// Single-slot mode first infers this from dynamic slot flags, the
+        /// target page header, or consistent block metadata; this flag is the
+        /// fallback when none of those sources is reliable.
+        #[arg(
+            long,
+            value_name = "BYTES",
+            value_parser = parse_fix_mate_page_size
+        )]
+        page_size: Option<u32>,
 
         /// New file_id for that slot. Defaults to 1.
         #[arg(short = 'f', long)]
@@ -272,8 +284,11 @@ pub enum Command {
         /// Scan every ALIVE slot and auto-repair: repoint to orphan copy if
         /// exactly one match exists, mark FREED if no copy exists, fix
         /// file_id=0 -> file_id=1 when the pointed page is alive. Mutually
-        /// exclusive with --vpid / --page-idx / --file-id / --freed.
-        #[arg(long, conflicts_with_all = ["vpid", "page_idx", "file_id", "freed"])]
+        /// exclusive with --vpid / --page-idx / --page-size / --file-id / --freed.
+        #[arg(
+            long,
+            conflicts_with_all = ["vpid", "page_idx", "page_size", "file_id", "freed"]
+        )]
         auto: bool,
 
         /// Actually write the changes. Without this flag, the command runs in
@@ -403,6 +418,13 @@ pub fn parse() -> Top {
     Top::parse()
 }
 
+fn parse_fix_mate_page_size(value: &str) -> std::result::Result<u32, String> {
+    match value.parse::<u32>() {
+        Ok(4096 | 8192 | 16384 | 32768) => Ok(value.parse().unwrap()),
+        _ => Err("page size must be one of 4096, 8192, 16384, 32768".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,5 +505,45 @@ mod tests {
         let t =
             Top::try_parse_from(["nexusdb-scanner", "--dir", "E:/study", "--json", "dbs"]).unwrap();
         assert_eq!(t.globals.output_mode(), OutputMode::Json);
+    }
+
+    #[test]
+    fn parses_fix_mate_single_with_page_size() {
+        let t = Top::try_parse_from([
+            "nexusdb-scanner",
+            "--dir",
+            "E:/study",
+            "fix-mate",
+            "--vpid",
+            "5",
+            "--page-idx",
+            "71",
+            "--page-size",
+            "8192",
+        ])
+        .unwrap();
+        match t.command {
+            Command::FixMate {
+                vpid: Some(5),
+                page_idx: Some(71),
+                page_size: Some(8192),
+                ..
+            } => {}
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fix_mate_auto_conflicts_with_page_size() {
+        let r = Top::try_parse_from([
+            "nexusdb-scanner",
+            "--dir",
+            "E:/study",
+            "fix-mate",
+            "--auto",
+            "--page-size",
+            "4096",
+        ]);
+        assert!(r.is_err(), "--auto must conflict with --page-size");
     }
 }

@@ -6,8 +6,11 @@
 //!
 //! Two repair modes:
 //!
-//! 1. **Single slot**: `--vpid N --page-idx M [--file-id F] [--freed]`
-//!    - Rewrite one slot to point at a known-good page.
+//! 1. **Single slot**: `--vpid N --page-idx M [--file-id F] [--page-size BYTES] [--freed]`
+//!    - Rewrite one slot to point at a known-good page. `--page-idx` is a
+//!      file-wide page index and is split using the resolved physical page size.
+//!    - Page size comes from dynamic slot flags, the target page header, or
+//!      consistent block metadata; `--page-size` is required when none is reliable.
 //!    - Use this when the user has inspected `map` and `scan` and identified
 //!      exactly which slot is wrong and which page on disk contains the data.
 //!
@@ -36,17 +39,17 @@ use crate::dir;
 use crate::error::{Result, ScannerError};
 use crate::output::{self, JsonObject, JsonValue};
 
-const PAGES_PER_BLOCK: u64 = 640; // legacy single-slot CLI bound
+const CHUNK_SIZE: u64 = 1024 * 1024;
+const BLOCK_SIZE: u64 = 10 * CHUNK_SIZE;
 #[cfg(test)]
 const PAGE_SIZE: u64 = 16 * 1024;
-#[cfg(test)]
-const PAGES_PER_CHUNK: u64 = 64;
 
 #[derive(Debug, Clone)]
 enum Mode {
     Single {
         vpid: u64,
         page_idx: u64,
+        page_size: Option<u32>,
         file_id: u32,
         freed: bool,
     },
@@ -59,6 +62,7 @@ pub fn run<W: Write>(
     globals: &Globals,
     vpid: Option<u64>,
     page_idx: Option<u64>,
+    page_size: Option<u32>,
     file_id: Option<u32>,
     freed: bool,
     auto: bool,
@@ -68,9 +72,10 @@ pub fn run<W: Write>(
 ) -> Result<u8> {
     // Validate flag combination.
     let mode = if auto {
-        if vpid.is_some() || page_idx.is_some() || file_id.is_some() || freed {
+        if vpid.is_some() || page_idx.is_some() || page_size.is_some() || file_id.is_some() || freed
+        {
             return Err(ScannerError::InvalidFlags(
-                "--auto is mutually exclusive with --vpid / --page-idx / --file-id / --freed"
+                "--auto is mutually exclusive with --vpid / --page-idx / --page-size / --file-id / --freed"
                     .into(),
             ));
         }
@@ -84,14 +89,10 @@ pub fn run<W: Write>(
         let p = page_idx.ok_or_else(|| {
             ScannerError::InvalidFlags("--page-idx is required when --vpid is set".into())
         })?;
-        if p >= PAGES_PER_BLOCK {
-            return Err(ScannerError::InvalidFlags(format!(
-                "--page-idx must be < {PAGES_PER_BLOCK}"
-            )));
-        }
         Mode::Single {
             vpid: v,
             page_idx: p,
+            page_size,
             file_id: file_id.unwrap_or(1),
             freed,
         }
@@ -162,56 +163,80 @@ pub fn run<W: Write>(
         )));
     }
 
-    // Locate the .block file we will read for stored_vpid auto-detection.
-    // ⭐ 审计新 P1-20: 记住它的真实 file_id (auto 修复写回 pid 用, 不再硬编码 1).
-    let block_file = shard
-        .block_files
-        .first()
-        .ok_or_else(|| ScannerError::EmptyDirectory {
-            path: globals.dir.clone(),
-        })?;
-    let block_path = block_file.path.clone();
-    let block_file_id = block_file.file_id;
-    let block_bytes = if matches!(mode, Mode::Auto) {
-        Some(fs::read(&block_path).map_err(|e| ScannerError::ReadFailed {
-            path: block_path.clone(),
-            offset: 0,
-            source: e,
-        })?)
-    } else {
-        None
+    // Auto mode scans the first block file. Single-slot mode only needs the
+    // explicitly selected block file for target-header page-size inference.
+    let block_bytes = match &mode {
+        Mode::Auto => {
+            let block_file =
+                shard
+                    .block_files
+                    .first()
+                    .ok_or_else(|| ScannerError::EmptyDirectory {
+                        path: globals.dir.clone(),
+                    })?;
+            Some(
+                fs::read(&block_file.path).map_err(|e| ScannerError::ReadFailed {
+                    path: block_file.path.clone(),
+                    offset: 0,
+                    source: e,
+                })?,
+            )
+        }
+        Mode::Single { file_id, .. } => shard
+            .block_files
+            .iter()
+            .find(|block| block.file_id == *file_id)
+            .map(|block| {
+                fs::read(&block.path).map_err(|e| ScannerError::ReadFailed {
+                    path: block.path.clone(),
+                    offset: 0,
+                    source: e,
+                })
+            })
+            .transpose()?,
     };
 
     let planned: Vec<Edit> = match &mode {
         Mode::Single {
             vpid,
             page_idx,
+            page_size: page_size_opt,
             file_id,
             freed,
         } => {
             let slot = read_slot(&data, *vpid)?;
-            let flags = if *freed { 0x08 } else { slot.flags() };
+            let page_size =
+                resolve_single_page_size(&slot, block_bytes.as_deref(), *page_idx, *page_size_opt)?;
+            let (chunk_idx, new_page_idx) = split_page_idx(*page_idx, page_size)?;
+            let flags = if *freed {
+                0x08
+            } else {
+                with_page_size_flags(slot.flags(), page_size)
+            };
             vec![Edit {
                 vpid: *vpid,
                 old: slot,
                 new: PidLocation {
                     file_id: *file_id,
-                    chunk_idx: slot.chunk_idx(),
-                    page_idx: *page_idx as u16,
+                    chunk_idx,
+                    page_idx: new_page_idx,
                     flags,
                 },
                 reason: format!(
-                    "explicit --vpid {} --page-idx {} --file-id {}",
-                    vpid, page_idx, file_id
+                    "explicit --vpid {} --page-idx {} --file-id {} (page_size={})",
+                    vpid, page_idx, file_id, page_size
                 ),
             }]
         }
-        Mode::Auto => plan_auto(
-            &data,
-            block_bytes.as_deref().unwrap(),
-            block_file_id,
-            &mut out,
-        )?,
+        Mode::Auto => {
+            let block_file_id = shard.block_files[0].file_id;
+            plan_auto(
+                &data,
+                block_bytes.as_deref().unwrap(),
+                block_file_id,
+                &mut out,
+            )?
+        }
     };
 
     if planned.is_empty() {
@@ -339,13 +364,130 @@ fn write_slot(data: &mut [u8], vpid: u64, slot: PidLocation) {
     data[off..off + 8].copy_from_slice(&bytes);
 }
 
-fn pid_page_size(pid: &PidLocation) -> usize {
+fn pid_dynamic_page_size(pid: &PidLocation) -> Option<usize> {
     match (pid.flags() & 0b0011_0000) >> 4 {
-        1 => 4 * 1024,
-        2 => 8 * 1024,
-        3 => 32 * 1024,
-        _ => 16 * 1024,
+        1 => Some(4 * 1024),
+        2 => Some(8 * 1024),
+        3 => Some(32 * 1024),
+        _ => None,
     }
+}
+
+fn pid_page_size(pid: &PidLocation) -> usize {
+    pid_dynamic_page_size(pid).unwrap_or(page::PAGE_SIZE)
+}
+
+fn validate_page_size(page_size: u32) -> Result<usize> {
+    let page_size = page_size as usize;
+    if page::is_supported_page_size(page_size) {
+        Ok(page_size)
+    } else {
+        Err(ScannerError::InvalidFlags(format!(
+            "--page-size must be one of 4096, 8192, 16384, 32768 (got {page_size})"
+        )))
+    }
+}
+
+/// Infer the physical page size without treating legacy size code 0 as proof
+/// that a slot is 16 KiB: dynamic slots may have stale/corrupt flags. A valid
+/// target header is therefore required when the slot has no dynamic size bits.
+fn infer_target_page_size(block: &[u8], file_page_idx: u64) -> Option<usize> {
+    let mut inferred = None;
+    for &page_size in &page::SUPPORTED_PAGE_SIZES {
+        let off = file_page_idx.checked_mul(page_size as u64)?;
+        let off = usize::try_from(off).ok()?;
+        if off + page::PAGE_HEADER_SIZE > block.len() {
+            continue;
+        }
+        let page = &block[off..];
+        if page[..4] != page::PAGE_MAGIC || page::PageType::from_byte(page[4]).is_none() {
+            continue;
+        }
+        if page::page_declared_page_size(page) != Some(page_size) {
+            continue;
+        }
+        if inferred.is_some_and(|size| size != page_size) {
+            return None;
+        }
+        inferred = Some(page_size);
+    }
+    inferred
+}
+
+/// A legacy directory may point the slot at an empty target page. When all
+/// valid pages in the block agree on one size, that consensus is reliable
+/// evidence and preserves old 16 KiB invocations without a silent default.
+fn infer_block_page_size(block: &[u8]) -> Option<usize> {
+    let mut inferred = None;
+    for (pid, _) in scan_pages(block, 0) {
+        let page_size = pid_page_size(&pid);
+        if inferred.is_some_and(|size| size != page_size) {
+            return None;
+        }
+        inferred = Some(page_size);
+    }
+    inferred
+}
+
+fn resolve_single_page_size(
+    slot: &PidLocation,
+    block: Option<&[u8]>,
+    file_page_idx: u64,
+    explicit_page_size: Option<u32>,
+) -> Result<usize> {
+    let explicit = explicit_page_size.map(validate_page_size).transpose()?;
+    let flagged = pid_dynamic_page_size(slot);
+    let header = block.and_then(|block| infer_target_page_size(block, file_page_idx));
+    let block_size = block.and_then(infer_block_page_size);
+    let inferred = flagged.or(header).or(block_size);
+
+    for evidence in [flagged, header, block_size].into_iter().flatten() {
+        if Some(evidence) != inferred {
+            return Err(ScannerError::InvalidFlags(format!(
+                "page-size evidence conflicts: slot flags={flagged:?}, target header={header:?}, block consensus={block_size:?}"
+            )));
+        }
+    }
+    if let (Some(inferred), Some(explicit)) = (inferred, explicit) {
+        if inferred != explicit {
+            return Err(ScannerError::InvalidFlags(format!(
+                "--page-size {explicit} conflicts with inferred page size {inferred}"
+            )));
+        }
+    }
+
+    inferred
+        .or(explicit)
+        .ok_or_else(|| {
+            ScannerError::InvalidFlags(format!(
+                "cannot reliably infer page size for --page-idx {file_page_idx}; pass --page-size <4096|8192|16384|32768>"
+            ))
+        })
+}
+
+fn with_page_size_flags(flags: u8, page_size: usize) -> u8 {
+    let code = match page_size {
+        4096 => 1,
+        8192 => 2,
+        32768 => 3,
+        _ => 0,
+    };
+    (flags & !0b0011_0000) | (code << 4)
+}
+
+fn split_page_idx(file_page_idx: u64, page_size: usize) -> Result<(u8, u16)> {
+    let page_size = page_size as u64;
+    let pages_per_chunk = CHUNK_SIZE / page_size;
+    if file_page_idx >= BLOCK_SIZE / page_size {
+        return Err(ScannerError::InvalidFlags(format!(
+            "--page-idx must be < {} for page size {page_size}",
+            BLOCK_SIZE / page_size
+        )));
+    }
+    Ok((
+        (file_page_idx / pages_per_chunk) as u8,
+        (file_page_idx % pages_per_chunk) as u16,
+    ))
 }
 
 fn pid_offset_in_block(pid: &PidLocation) -> Option<usize> {
@@ -489,14 +631,6 @@ fn plan_auto<W: Write>(
         }
     }
     Ok(edits)
-}
-
-#[cfg(test)]
-fn split_page_idx(file_page_idx: u64) -> (u8, u16) {
-    (
-        (file_page_idx / PAGES_PER_CHUNK) as u8,
-        (file_page_idx % PAGES_PER_CHUNK) as u16,
-    )
 }
 
 #[cfg(test)]

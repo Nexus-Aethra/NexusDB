@@ -466,11 +466,14 @@ fn sql_dispatch_stmt_inner(
                 let sid = hash_route_key(db, "", &[], num_shards);
                 push_task_grouped(conn_id, seq, worker_id, sid as u32, sid, op, shard_inboxes);
             } else {
-                let dbs: Vec<String> = db_view.all_names().iter().map(|s| s.to_string()).collect();
-                // default 库隐式不入 resolver — 补入
-                let mut dbs = dbs;
-                if !dbs.iter().any(|d| d.as_str() == default_db.as_ref()) {
-                    dbs.push(default_db.to_string());
+                let mut dbs: Vec<(String, u16)> = db_view
+                    .all_with_page_size()
+                    .into_iter()
+                    .map(|(name, page_size)| (name.to_string(), page_size))
+                    .collect();
+                // default 库隐式不入 resolver — 补入 (旧 8B DB 默认 16 KiB).
+                if !dbs.iter().any(|(d, _)| d.as_str() == default_db.as_ref()) {
+                    dbs.push((default_db.to_string(), storage::TABLE_DEFAULT_PAGE_SIZE));
                 }
                 let bin = conn.mysql_binary.remove(&seq);
                 let bytes = sysq_render_dblist(conn.proto, bin, &spec, &dbs);
@@ -516,11 +519,13 @@ fn sql_dispatch_stmt_inner(
                     let sid = hash_route_key(db, "", &[], num_shards);
                     push_task_grouped(conn_id, seq, worker_id, sid as u32, sid, op, shard_inboxes);
                 } else {
-                    let dbs: Vec<String> =
-                        db_view.all_names().iter().map(|s| s.to_string()).collect();
-                    let mut dbs = dbs;
-                    if !dbs.iter().any(|d| d.as_str() == default_db.as_ref()) {
-                        dbs.push(default_db.to_string());
+                    let mut dbs: Vec<(String, u16)> = db_view
+                        .all_with_page_size()
+                        .into_iter()
+                        .map(|(name, page_size)| (name.to_string(), page_size))
+                        .collect();
+                    if !dbs.iter().any(|(d, _)| d.as_str() == default_db.as_ref()) {
+                        dbs.push((default_db.to_string(), storage::TABLE_DEFAULT_PAGE_SIZE));
                     }
                     let bin = conn.mysql_binary.remove(&seq);
                     let bytes = sysq_render_dblist(conn.proto, bin, &spec, &dbs);

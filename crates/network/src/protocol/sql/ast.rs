@@ -418,7 +418,7 @@ pub enum SqlStmt {
         /// Optional explicit storage format (`STORAGE_FORMAT=segment_v2` / `FORMAT=...` /
         /// `ENGINE=segment_v2`). `None` = instance default format.
         format: Option<storage::TableFormat>,
-        /// Optional explicit page size (`PAGE_SIZE=16384`). `None` = default 16 KiB.
+        /// Optional explicit page size (`PAGE_SIZE=4096|8192|16384|32768`). `None` = inherit the DB page size.
         page_size: Option<u16>,
     },
     /// INSERT: cols 为空 = 全列序; ⭐ S1: rows 支持多行 VALUES.

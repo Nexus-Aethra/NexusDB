@@ -92,10 +92,35 @@ pub(crate) fn sysq_finish(
         None => rows.len(),
     };
     let rows = &rows[start..end];
-    // 投影: cols 空 = 全列; 否则按名选 (未知列 → 全 NULL 列)
+    // 投影: cols 空 = 全列; 否则按名选 (未知列 → 全 NULL 列).
+    // `information_schema.schemata` 的 page_size 是 additive 显式列: SELECT *
+    // 继续返回 legacy 三列, 但 WHERE/ORDER BY 仍可访问完整四列 schema.
+    let wildcard_cols: &[&str] = if spec.catalog == "information_schema" && spec.table == "schemata"
+    {
+        &["catalog_name", "schema_name", "default_character_set_name"]
+    } else {
+        all_cols
+    };
     if spec.cols.is_empty() {
-        let cols: Vec<(&str, ColType)> = all_cols.iter().map(|c| (*c, ColType::Str)).collect();
-        sql_rows_bytes(proto, binary, &cols, rows)
+        let cols: Vec<(&str, ColType)> = wildcard_cols.iter().map(|c| (*c, ColType::Str)).collect();
+        if wildcard_cols.len() == all_cols.len() {
+            sql_rows_bytes(proto, binary, &cols, rows)
+        } else {
+            let idxs: Vec<usize> = wildcard_cols
+                .iter()
+                .map(|name| {
+                    all_cols
+                        .iter()
+                        .position(|col| col.eq_ignore_ascii_case(name))
+                        .expect("wildcard column must exist in full schema")
+                })
+                .collect();
+            let projected: Vec<Vec<ColValue>> = rows
+                .iter()
+                .map(|row| idxs.iter().map(|&idx| row[idx].clone()).collect())
+                .collect();
+            sql_rows_bytes(proto, binary, &cols, &projected)
+        }
     } else {
         let idxs: Vec<Option<usize>> = spec
             .cols
@@ -143,37 +168,49 @@ fn sysq_cmp(a: &ColValue, b: &ColValue) -> std::cmp::Ordering {
     }
 }
 
-/// ⭐ F66: db 列表类虚拟表 (schemata / pg_namespace) — 零任务合成.
+/// ⭐ F66: db 列表类虚拟表 (schemata / pg_namespace / pg_database / SHOW) — 零任务合成.
 pub(crate) fn sysq_render_dblist(
     proto: ProtocolKind,
     binary: bool,
     spec: &SysQuerySpec,
-    dbs: &[String],
+    dbs: &[(String, u16)],
 ) -> Vec<u8> {
     let (all_cols, rows): (Vec<&str>, Vec<Vec<ColValue>>) =
         match (spec.catalog.as_str(), spec.table.as_str()) {
             ("information_schema", "schemata") => (
-                vec!["catalog_name", "schema_name", "default_character_set_name"],
+                vec![
+                    "catalog_name",
+                    "schema_name",
+                    "default_character_set_name",
+                    "page_size",
+                ],
                 dbs.iter()
-                    .map(|d| vec![sbytes("def"), sbytes(d), sbytes("utf8mb4")])
+                    .map(|(d, page_size)| {
+                        vec![
+                            sbytes("def"),
+                            sbytes(d),
+                            sbytes("utf8mb4"),
+                            sbytes(&page_size.to_string()),
+                        ]
+                    })
                     .collect(),
             ),
             ("pg_catalog", "pg_namespace") => (
                 vec!["nspname", "oid"],
                 dbs.iter()
                     .enumerate()
-                    .map(|(i, d)| vec![sbytes(d), sbytes(&(i as u32 + 1).to_string())])
+                    .map(|(i, (d, _))| vec![sbytes(d), sbytes(&(i as u32 + 1).to_string())])
                     .collect(),
             ),
             // ⭐ PG 兼容: pg_database — migrator 建库探测 `WHERE datname=$1`
             ("pg_catalog", "pg_database") => (
                 vec!["datname"],
-                dbs.iter().map(|d| vec![sbytes(d)]).collect(),
+                dbs.iter().map(|(d, _)| vec![sbytes(d)]).collect(),
             ),
             // ⭐ F66: SHOW DATABASES — 单列 "Database"
             ("__show__", "databases") => (
                 vec!["Database"],
-                dbs.iter().map(|d| vec![sbytes(d)]).collect(),
+                dbs.iter().map(|(d, _)| vec![sbytes(d)]).collect(),
             ),
             // ⭐ F66: 其他 SHOW stub → 空
             ("__show__", "__empty__") => (vec![""], vec![]),
