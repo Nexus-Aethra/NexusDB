@@ -4,6 +4,14 @@ use super::ast::*;
 use super::parser::{P, Tok};
 use storage::schema::{ColType, Column, TableSchema};
 
+fn ident_or_str(p: &mut P) -> Result<String, String> {
+    match p.next()? {
+        Tok::Ident(s) => Ok(s),
+        Tok::Str(b) => String::from_utf8(b).map_err(|_| "non-utf8 option value".to_string()),
+        other => Err(format!("expected identifier or string, got {other:?}")),
+    }
+}
+
 pub(crate) fn read_col_list(p: &mut P) -> Result<Vec<String>, String> {
     p.expect(&Tok::LParen, "(")?;
     let mut cols = Vec::new();
@@ -378,6 +386,60 @@ pub(crate) fn parse_create(p: &mut P) -> Result<SqlStmt, String> {
             other => return Err(format!("expected ',' or ')', got {other:?}")),
         }
     }
+    // Optional table options: ENGINE=..., STORAGE_FORMAT/FORMAT/TABLE_FORMAT=...,
+    // PAGE_SIZE=..., DEFAULT CHARSET=..., CHARSET=... .
+    let mut table_format: Option<storage::TableFormat> = None;
+    let mut page_size: Option<u16> = None;
+    loop {
+        if p.try_kw("ENGINE") {
+            if p.peek() == Some(&Tok::Eq) {
+                let _ = p.next()?;
+            }
+            let v = ident_or_str(p)?;
+            if let Some(f) = storage::TableFormat::parse(&v) {
+                table_format = Some(f);
+            }
+        } else if p.try_kw("STORAGE_FORMAT")
+            || p.try_kw("TABLE_FORMAT")
+            || p.try_kw("FORMAT")
+        {
+            if p.peek() == Some(&Tok::Eq) {
+                let _ = p.next()?;
+            }
+            let v = ident_or_str(p)?;
+            let f = storage::TableFormat::parse(&v)
+                .ok_or_else(|| format!("unknown table format: {v} (expect legacy|segment_v2)"))?;
+            table_format = Some(f);
+        } else if p.try_kw("PAGE_SIZE") {
+            if p.peek() == Some(&Tok::Eq) {
+                let _ = p.next()?;
+            }
+            let n = match p.next()? {
+                Tok::Num(n) => n
+                    .parse::<u16>()
+                    .map_err(|_| format!("bad page size: {n}"))?,
+                other => return Err(format!("expected page size number, got {other:?}")),
+            };
+            page_size = Some(n);
+        } else if p.try_kw("DEFAULT") {
+            if p.try_kw("CHARSET") || p.try_kw("CHARACTER") {
+                let _ = p.try_kw("SET");
+                if p.peek() == Some(&Tok::Eq) {
+                    let _ = p.next()?;
+                }
+                let _ = ident_or_str(p)?;
+            } else {
+                return Err("expected CHARSET/CHARACTER after DEFAULT".into());
+            }
+        } else if p.try_kw("CHARSET") {
+            if p.peek() == Some(&Tok::Eq) {
+                let _ = p.next()?;
+            }
+            let _ = ident_or_str(p)?;
+        } else {
+            break;
+        }
+    }
     p.done()?;
 
     // ⭐ F76: 表级 PRIMARY KEY (col) → 解析列位 (内联 pk 优先); 并置该列 NOT NULL
@@ -473,6 +535,8 @@ pub(crate) fn parse_create(p: &mut P) -> Result<SqlStmt, String> {
         table,
         schema,
         if_not_exists,
+        format: table_format,
+        page_size,
     })
 }
 

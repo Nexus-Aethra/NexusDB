@@ -435,9 +435,9 @@ pub(crate) fn fk_restr_on_reply(
         StageKind::Catalog => match result {
             BatchResult::Catalog(entries) => {
                 // 补注全库 FK (与 CREATE TABLE 注册同源; register_fks 幂等去重)
-                for (t, b) in entries {
-                    if let Ok(s) = TableSchema::decode(b) {
-                        conn.sql_shared.register_fks(&db, t, &s);
+                for e in entries {
+                    if let Ok(s) = TableSchema::decode(&e.schema) {
+                        conn.sql_shared.register_fks(&db, &e.table, &s);
                     }
                 }
                 conn.fk_catalog_done.insert(db.to_string());

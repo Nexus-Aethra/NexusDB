@@ -193,7 +193,7 @@ impl StorageEngine {
         let prefix = ks::data_prefix(ks::KIND_LIST, key);
         let mut pos = 0i64;
         let mut out = Vec::new();
-        crate::registry::table_scan_prefix(self.pager_mut(), root, &prefix, &mut |_k, v| {
+        self.table_scan_prefix_engine(db, table, root, &prefix, &mut |_k, v| {
             if pos >= s && pos <= e {
                 out.push(v.to_vec());
             }
@@ -235,7 +235,7 @@ impl StorageEngine {
         let prefix = ks::data_prefix(ks::KIND_LIST, key);
         let mut i = 0i64;
         let mut found: Option<Vec<u8>> = None;
-        crate::registry::table_scan_prefix(self.pager_mut(), root, &prefix, &mut |_k, v| {
+        self.table_scan_prefix_engine(db, table, root, &prefix, &mut |_k, v| {
             if i == pos {
                 found = Some(v.to_vec());
                 return ControlFlow::Break(());
@@ -280,7 +280,7 @@ impl StorageEngine {
         let prefix = ks::data_prefix(ks::KIND_LIST, key);
         let mut i = 0i64;
         let mut target: Option<i64> = None;
-        crate::registry::table_scan_prefix(self.pager_mut(), root, &prefix, &mut |k, _v| {
+        self.table_scan_prefix_engine(db, table, root, &prefix, &mut |k, _v| {
             if i == pos {
                 if let Some((_, suf)) = ks::split_data(k)
                     && suf.len() == 8
@@ -323,7 +323,7 @@ impl StorageEngine {
             .ok_or_else(|| RegistryError::TableNotFound(db.to_string(), table.to_string()))?;
         let prefix = ks::data_prefix(ks::KIND_LIST, key);
         let mut rows: Vec<(i64, Vec<u8>)> = Vec::new();
-        crate::registry::table_scan_prefix(self.pager_mut(), root, &prefix, &mut |k, v| {
+        self.table_scan_prefix_engine(db, table, root, &prefix, &mut |k, v| {
             if let Some((_, suf)) = ks::split_data(k)
                 && suf.len() == 8
             {

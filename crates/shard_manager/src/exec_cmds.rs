@@ -318,8 +318,9 @@ pub(crate) fn exec_scan_keys(
     //    正确性 — 几十到几百条规模下 cost 忽略).
     let scan_prefix = [storage::keyspace::KIND_STRING];
     let mut keys: Vec<Vec<u8>> = Vec::new();
-    let scan_result = block_on_io(storage::registry::table_scan_prefix(
-        e.pager_mut(),
+    let scan_result = block_on_io(e.table_scan_prefix_engine(
+        db,
+        table,
         root,
         &scan_prefix,
         &mut |pkey, _stored| {
@@ -390,14 +391,11 @@ pub(crate) fn exec_index_scan(
 
 /// ⭐ 事务 v1 (F61): COMMIT 原子批 — 先验后写.
 ///
-/// 预检 (零部分应用红线):
 /// 1. 全部 op 的表 ensure_table (惰性建表)
-/// 2. RowPut 逐个 row_put_check (schema/编码/类型/UNIQUE)
-/// 3. 批内自冲突: 不同 pk 写同一 unique 值 (互相看不见盘上探测) → 拒
-///
-/// 应用: 逐 op 执行 (shard 单线程 = 批内零并发穿插); 预检后仅剩 IO 级
-/// 失败 (灾难态, 回复标注 partially applied). 完成后无条件 wal_barrier
-/// (事务语义: 回复到达 ⇒ 已持久; wal_mode=off 时退化, 文档化).
+/// 2. segment 表事务走暂存式 `apply_segment_txn` (WAL v2 + TxnCommit 先落盘,
+///    验证/唯一约束在该路径内基于暂存视图完成)
+/// 3. 仅当命中 legacy/混合表时回退旧顺序路径: 先 RowPut 预检 + 批内 UNIQUE 冲突检查,
+///    再逐 op 执行 + wal_barrier
 pub(crate) fn exec_txn_apply(
     e: &mut StorageEngine,
     ops: Vec<crate::request::BatchOp>,
@@ -416,14 +414,127 @@ pub(crate) fn exec_txn_apply(
             );
         }
     }
-    // --- 预检 ---
-    let mut batch_uniques: std::collections::HashMap<(String, u32, Vec<u8>), Vec<u8>> =
-        std::collections::HashMap::new();
+    // --- 先确保所有涉及表存在 (惰性建表) ---
     for op in &ops {
         let (db, table, _) = op.locator();
         if let Err(err) = block_on_io(e.ensure_table(db, table)) {
             return BatchResult::Error(err.to_string());
         }
+    }
+    // --- ⭐ Phase 2/3: segment-format tables use staged transactional apply
+    // (WAL v2 + TxnCommit barrier before publishing handle/index updates) ---
+    let stage_ops: Option<Vec<storage::segment_txn::TxnWriteOp>> = ops
+        .iter()
+        .map(|op| match op {
+            BatchOp::Put {
+                db,
+                table,
+                key,
+                val,
+            } => Some(storage::segment_txn::TxnWriteOp::Put {
+                db: db.to_string(),
+                table: table.to_string(),
+                key: key.clone(),
+                value: val.clone(),
+            }),
+            BatchOp::Delete { db, table, key } => Some(storage::segment_txn::TxnWriteOp::Delete {
+                db: db.to_string(),
+                table: table.to_string(),
+                key: key.clone(),
+            }),
+            BatchOp::RowPut {
+                db,
+                table,
+                pk,
+                values,
+            } => Some(storage::segment_txn::TxnWriteOp::RowPut {
+                db: db.to_string(),
+                table: table.to_string(),
+                pk: pk.clone(),
+                values: values.clone(),
+            }),
+            BatchOp::RowDelete { db, table, pk } => {
+                Some(storage::segment_txn::TxnWriteOp::RowDelete {
+                    db: db.to_string(),
+                    table: table.to_string(),
+                    pk: pk.clone(),
+                })
+            }
+            BatchOp::RowUpdate {
+                db,
+                table,
+                pk,
+                sets,
+            } => Some(storage::segment_txn::TxnWriteOp::RowUpdate {
+                db: db.to_string(),
+                table: table.to_string(),
+                pk: pk.clone(),
+                sets: sets.clone(),
+            }),
+            BatchOp::RowUnset {
+                db,
+                table,
+                pk,
+                cols,
+            } => Some(storage::segment_txn::TxnWriteOp::RowUnset {
+                db: db.to_string(),
+                table: table.to_string(),
+                pk: pk.clone(),
+                cols: cols.clone(),
+            }),
+            BatchOp::RowSetNx {
+                db,
+                table,
+                pk,
+                col,
+                val,
+            } => Some(storage::segment_txn::TxnWriteOp::RowSetNx {
+                db: db.to_string(),
+                table: table.to_string(),
+                pk: pk.clone(),
+                col: *col,
+                val: val.clone(),
+            }),
+            BatchOp::RowPatchUpsert {
+                db,
+                table,
+                pk,
+                sets,
+                insert_values,
+            } => Some(storage::segment_txn::TxnWriteOp::RowPatchUpsert {
+                db: db.to_string(),
+                table: table.to_string(),
+                pk: pk.clone(),
+                sets: sets.clone(),
+                insert_values: insert_values.clone(),
+            }),
+            BatchOp::RowIncr {
+                db,
+                table,
+                pk,
+                col,
+                delta,
+            } => Some(storage::segment_txn::TxnWriteOp::RowIncr {
+                db: db.to_string(),
+                table: table.to_string(),
+                pk: pk.clone(),
+                col: *col,
+                delta: *delta,
+            }),
+            _ => None,
+        })
+        .collect();
+    if let Some(stage_ops) = stage_ops {
+        match block_on_io(e.apply_segment_txn(&stage_ops)) {
+            Ok(Some(n)) => return BatchResult::TxnApplied(n),
+            Ok(None) => {} // legacy/mixed table(s) → fall through to legacy apply
+            Err(err) => return BatchResult::Error(format!("txn apply failed: {err}")),
+        }
+    }
+    // --- legacy fallback preflight ---
+    let mut batch_uniques: std::collections::HashMap<(String, u32, Vec<u8>), Vec<u8>> =
+        std::collections::HashMap::new();
+    for op in &ops {
         if let BatchOp::RowPut {
             db,
             table,
@@ -1119,6 +1230,7 @@ pub(crate) fn exec_task_op(
             ref db,
             ref table,
             ref bytes,
+            ..
         } => exec_set_schema(e, db, table, bytes),
         crate::request::BatchOp::GetSchemaOp { ref db, ref table } => exec_get_schema(e, db, table),
         // ⭐ 事务 v1 (F61): COMMIT 原子批 — 先验后写 + 逐 op 应用.
@@ -1176,7 +1288,14 @@ pub(crate) fn exec_task_op(
             Ok(()) => crate::request::BatchResult::PutOk,
             Err(err) => crate::request::BatchResult::Error(err.to_string()),
         },
-        // ⭐ F66: catalog 快照 — 列当前 db 全表 + schema (任意单 shard).
+        // Segment store 观测快照 (per shard; db=None 表示全部 db).
+        crate::request::BatchOp::SegmentStats { ref db } => {
+            match e.segment_stats_all(db.as_deref()) {
+                Ok(rows) => crate::request::BatchResult::SegmentStats(rows),
+                Err(err) => crate::request::BatchResult::Error(err.to_string()),
+            }
+        }
+        // ⭐ F66: catalog 快照 — 列当前 db 全表 + schema + 格式/页大小 (任意单 shard).
         crate::request::BatchOp::CatalogDump { db } => {
             let tables = match e.list_tables(&db) {
                 Ok(t) => t,
@@ -1184,11 +1303,23 @@ pub(crate) fn exec_task_op(
             };
             let mut out = Vec::with_capacity(tables.len());
             for t in tables {
-                match block_on_io(e.get_schema(&db, &t)) {
-                    Ok(Some(sc)) => out.push((t, sc.encode())),
-                    Ok(None) => {} // 无 schema 的纯 KV 表不入 catalog
+                let schema = match block_on_io(e.get_schema(&db, &t)) {
+                    Ok(Some(sc)) => sc.encode(),
+                    Ok(None) => continue, // 无 schema 的纯 KV 表不入 catalog
                     Err(err) => return crate::request::BatchResult::Error(err.to_string()),
-                }
+                };
+                let entry = match block_on_io(e.table_entry(&db, &t)) {
+                    Ok(Some(entry)) => entry,
+                    Ok(None) => continue,
+                    Err(err) => return crate::request::BatchResult::Error(err.to_string()),
+                };
+                let format = storage::TableFormat::from_code(entry.format).unwrap_or_default();
+                out.push(crate::request::CatalogTable {
+                    table: t,
+                    schema,
+                    format,
+                    page_size: entry.page_size,
+                });
             }
             crate::request::BatchResult::Catalog(out)
         }

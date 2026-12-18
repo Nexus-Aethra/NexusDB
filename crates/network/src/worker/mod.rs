@@ -91,9 +91,9 @@ pub(crate) use sql_state::{
     DerivedCtx, EST_SKIP_STATS_ROWS, MatResult, MultiStmt, PendingRespSqlDelete,
     PendingRespSqlHDel, PendingRespSqlHGet, PendingRespSqlHSet, PendingRespSqlHSetNx,
     PendingRespSqlIncr, PendingSql, RespHQueryCtx, RespSqlHGetCtx, RespSqlHSetCtx,
-    RespSqlIncrDelta, RespSqlReadMode, SUBQ_IN_MAX, SharedSqlCache, SqlDmlAgg, SqlFkIns, SqlPlan,
-    SqlRowCtx, SqlTxnAgg, SqlUniqueIns, SqlWorkerCache, SubqCtx, TXN_MAX_BYTES, TXN_MAX_OPS,
-    TXN_MAX_READ_SET, TxnState, UniquePhase,
+    RespSqlIncrDelta, RespSqlReadMode, SUBQ_IN_MAX, SegStatsAgg, SharedSqlCache, SqlDmlAgg,
+    SqlFkIns, SqlPlan, SqlRowCtx, SqlTxnAgg, SqlUniqueIns, SqlWorkerCache, SubqCtx, TXN_MAX_BYTES,
+    TXN_MAX_OPS, TXN_MAX_READ_SET, TxnState, UniquePhase,
 };
 /// ⭐ 拆分 (2026-08): SQL 语句分派/规划/执行核心.
 mod sql_dispatch;
@@ -120,7 +120,9 @@ pub(crate) use sql_eval::{
     sql_rows_bytes, sql_to_col, visible_cols,
 };
 pub(crate) use sql_join::{sql_join_drive, sql_join_kickoff};
-pub(crate) use sql_sysquery::{SysQuerySpec, coltype_sql_name, sysq_render_catalog};
+pub(crate) use sql_sysquery::{
+    SysQuerySpec, coltype_sql_name, sysq_render_catalog, sysq_render_segment_stats,
+};
 pub(crate) use sql_unique::{sql_unique_drive, sql_unique_ins_start};
 /// ⭐ 拆分 (2026-08): SQL 值编码/解码工具 (日期/时间/UUID/Decimal).
 mod sql_encode;
@@ -511,6 +513,8 @@ pub(crate) struct ConnState {
     sql_unique_ins: HashMap<u64, SqlUniqueIns>,
     /// ⭐ F66: 系统表查询挂起 (seq → spec; CatalogDump 回来后合成).
     sql_sysq: HashMap<u64, SysQuerySpec>,
+    /// SegmentStats 全 shard 观测聚合 (seq → state).
+    sql_seg_stats: HashMap<u64, SegStatsAgg>,
     /// ⭐ F67 (JOIN): 两表 hash join 顺序状态机 (seq → ctx).
     sql_join: HashMap<u64, SqlJoinCtx>,
     /// ⭐ F71 (子查询): WHERE 子查询编排 (seq → ctx).
@@ -676,6 +680,7 @@ pub(crate) fn batch_result_to_response(result: &BatchResult) -> Response {
         BatchResult::TxnApplied(_) => Response::PutOk, // 事务批不走 Binary 门面
         BatchResult::ReserveOk | BatchResult::ReserveConflict { .. } => Response::PutOk, // 占坑不走 Binary
         BatchResult::Catalog(_) => Response::PutOk, // catalog 不走 Binary
+        BatchResult::SegmentStats(_) => Response::PutOk, // segment stats 不走 Binary
         BatchResult::ProjRows(_) => Response::PutOk, // JOIN 不走 Binary
         BatchResult::RowCount(_) => Response::PutOk, // M3-2 行数估计不走 Binary
         BatchResult::DistinctCounts(_) => Response::PutOk, // M3-4 distinct 不走 Binary
@@ -929,6 +934,22 @@ pub(crate) fn feed_route_bloom(
             }
         }
     }
+}
+
+/// ⭐ 路由 bloom 失效 (UPDATE/upsert 可能引入未喂入 bloom 的新索引值).
+///
+/// 只增 bloom 对 INSERT 安全 (每次新值都 feed)，但 UPDATE 换值是
+/// "删旧索引行 + 写新索引行"，worker 侧未喂新值 → 等值查询会零任务短路
+/// 丢结果 (假阴性)。失效该表的进程级路由条目后回退广播，shard 本地
+/// bloom/索引仍保证正确性；trade-off 是更新过的表不再享受 worker 路由剪枝。
+pub(crate) fn invalidate_route_blooms(conn: &ConnState, db: &str, table: &str) {
+    let sh = &conn.sql_shared;
+    let ckey = (db.to_string(), table.to_string());
+    if !rlock(&sh.created_here).contains(&ckey) {
+        return;
+    }
+    let mut routes = wlock(&sh.routes);
+    routes.retain(|(d, t, _), _| !(d == db && t == table));
 }
 
 /// ⭐ 事务 RYOW (F63 正确性): 重放事务内同一 pk 的全部缓冲 op,

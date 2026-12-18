@@ -27,6 +27,8 @@ fn start_pg_server_with_limits(
         chunk_cache_size: 4,
         reply_bus_count: None,
         wal_mode: Default::default(),
+        table_format: Default::default(),
+        page_size: 16384,
     };
     let mgr = Arc::new(ShardManager::open(opts).expect("open mgr"));
     mgr.create_db("app").expect("create db");
@@ -422,6 +424,8 @@ fn pg_mysql_cross_read() {
         chunk_cache_size: 4,
         reply_bus_count: Some(3),
         wal_mode: Default::default(),
+        table_format: Default::default(),
+        page_size: 16384,
     };
     let mgr = Arc::new(ShardManager::open(opts).expect("open mgr"));
     mgr.create_db("app").expect("create db");

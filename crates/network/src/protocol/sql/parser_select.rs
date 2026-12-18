@@ -160,6 +160,12 @@ pub(crate) fn parse_show(p: &mut P) -> Result<SqlStmt, String> {
         let table = p.table_ident()?;
         p.done()?;
         Ok(mk("create_table", table_leaf(table)))
+    } else if p.try_kw("SEGMENT") {
+        if !(p.try_kw("STATUS") || p.try_kw("STATS") || p.try_kw("STORE") || p.try_kw("STORES")) {
+            return Err("expected STATUS/STATS/STORE after SHOW SEGMENT".into());
+        }
+        p.done()?;
+        Ok(mk("segment_stats", Pred::And(Vec::new())))
     } else {
         // 其他 SHOW (STATUS/VARIABLES/…) → 空结果 stub (工具探测容错)
         // 吞剩余 token

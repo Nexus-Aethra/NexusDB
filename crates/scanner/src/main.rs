@@ -26,6 +26,7 @@ mod output;
 mod page_decode;
 mod page_io;
 mod pid;
+mod segment;
 mod tree;
 mod wal;
 
@@ -99,6 +100,41 @@ fn main() -> ExitCode {
         ),
         Command::RescueJson { out_dir, ndjson } => {
             commands::rescue_json::run(globals, &out_dir, ndjson)
+        }
+        Command::Segments => commands::segment_tools::segments_run(globals, &mut out),
+        Command::SegmentDump {
+            db,
+            shard,
+            segment,
+            full_hex,
+        } => {
+            let limit = if globals.limit == 0 {
+                None
+            } else {
+                Some(globals.limit as u64)
+            };
+            commands::segment_tools::segment_dump_run(
+                globals, db, shard, segment, limit, full_hex, &mut out,
+            )
+        }
+        Command::SegmentVerify { db, shard } => {
+            commands::segment_tools::segment_verify_run(globals, db, shard, &mut out)
+        }
+        Command::HandleDump { db, shard } => {
+            let limit = if globals.limit == 0 {
+                None
+            } else {
+                Some(globals.limit as u64)
+            };
+            commands::segment_tools::handle_dump_run(globals, db, shard, limit, &mut out)
+        }
+        Command::ExportTable { table, db, format } => {
+            let fmt = crate::commands::export::ExportFormat::from_str(&format)
+                .unwrap_or(crate::commands::export::ExportFormat::Kv);
+            commands::segment_tools::export_table_run(globals, &table, db, fmt, &mut out)
+        }
+        Command::Migrate { db, table, out_dir } => {
+            commands::segment_tools::migrate_run(globals, &db, &table, &out_dir, &mut out)
         }
     };
 

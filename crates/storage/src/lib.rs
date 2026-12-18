@@ -37,10 +37,12 @@ pub mod engine;
 pub mod engine_io;
 pub mod file_at;
 pub mod geo;
+pub mod handle_table;
 pub mod index_bloom;
 pub mod keyspace;
 pub mod leaf_cache;
 pub mod meta_cache;
+pub mod memory_manager;
 pub mod meta_log;
 pub mod meta_page;
 pub mod overflow;
@@ -54,6 +56,10 @@ pub mod recover;
 pub mod registry;
 pub mod row;
 pub mod schema;
+pub mod segment_engine;
+pub mod segment_store;
+pub mod segment_table;
+pub mod segment_txn;
 pub mod sql_rows;
 pub mod table_directory;
 pub mod types;
@@ -78,7 +84,10 @@ pub use overflow::{
     needs_overflow,
 };
 pub use registry::RegistryError;
-pub use table_directory::{TableDirError, TableDirectory};
+pub use segment_engine::SegmentStoreStats;
+pub use table_directory::{
+    SUPPORTED_PAGE_SIZES, TABLE_DEFAULT_PAGE_SIZE, TableDirError, TableDirectory, TableFormat,
+};
 pub use types::{
     BLOCK_SIZE, CHUNK_SIZE, CHUNKS_PER_BLOCK, DbId, INDEX_COUNT, INDEX_SIZE, IoBackend,
     IoBackendConfig, MATE_CACHE_SIZE, META_PID, META_VPID, PAGE_SIZE, PAGES_PER_CHUNK, PID_ALIVE,

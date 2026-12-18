@@ -22,6 +22,8 @@ fn opts(root: PathBuf, create: bool) -> ShardManagerOptions {
         chunk_cache_size: 4,
         reply_bus_count: None,
         wal_mode: WalMode::Off,
+        table_format: Default::default(),
+        page_size: 16384,
     }
 }
 

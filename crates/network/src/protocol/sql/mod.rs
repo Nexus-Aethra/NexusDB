@@ -81,6 +81,7 @@ mod tests {
             table,
             schema,
             if_not_exists,
+            ..
         } = s
         else {
             panic!()
@@ -96,6 +97,65 @@ mod tests {
         assert_eq!(schema.indexes.len(), 2);
         assert_eq!(schema.indexes[0].col, 1);
         assert_eq!(schema.indexes[1].col, 2);
+    }
+
+    #[test]
+    fn create_table_storage_options() {
+        let s = parse(
+            b"CREATE TABLE t (id INT PRIMARY KEY) STORAGE_FORMAT=segment_v2 PAGE_SIZE=16384",
+        )
+        .unwrap();
+        let SqlStmt::CreateTable {
+            format, page_size, ..
+        } = s
+        else {
+            panic!()
+        };
+        assert_eq!(format, Some(storage::TableFormat::SegmentV2));
+        assert_eq!(page_size, Some(16384));
+
+        // MySQL-style ENGINE=InnoDB / charset options are tolerated and do not
+        // override the instance default format.
+        let s = parse(
+            b"CREATE TABLE t (id INT PRIMARY KEY) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+        )
+        .unwrap();
+        let SqlStmt::CreateTable {
+            format,
+            page_size,
+            ..
+        } = s
+        else {
+            panic!()
+        };
+        assert_eq!(format, None);
+        assert_eq!(page_size, None);
+
+        // ENGINE accepts an explicit storage format too.
+        let s = parse(b"CREATE TABLE t (id INT PRIMARY KEY) ENGINE=segment_v2").unwrap();
+        let SqlStmt::CreateTable { format, .. } = s else {
+            panic!()
+        };
+        assert_eq!(format, Some(storage::TableFormat::SegmentV2));
+
+        // SHOW CREATE TABLE output round-trips through the parser.
+        let s = parse(
+            b"CREATE TABLE `t` (id INT PRIMARY KEY) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 STORAGE_FORMAT=segment_v2 PAGE_SIZE=16384",
+        )
+        .unwrap();
+        let SqlStmt::CreateTable {
+            format,
+            page_size,
+            ..
+        } = s
+        else {
+            panic!()
+        };
+        assert_eq!(format, Some(storage::TableFormat::SegmentV2));
+        assert_eq!(page_size, Some(16384));
+
+        assert!(parse(b"CREATE TABLE t (id INT PRIMARY KEY) STORAGE_FORMAT=bogus").is_err());
+        assert!(parse(b"CREATE TABLE t (id INT PRIMARY KEY) PAGE_SIZE=abc").is_err());
     }
 
     #[test]
@@ -140,6 +200,7 @@ mod tests {
             table,
             if_not_exists,
             schema,
+            ..
         } = s
         else {
             panic!()

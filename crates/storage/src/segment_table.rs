@@ -1,0 +1,453 @@
+//! Segment-format table operations (Phase 1 KV path).
+//!
+//! B+Tree index pages stay in the existing LCB-Tree (`Pager`). Leaf items store
+//! `key -> data_id (8B LE)`. The actual value lives in an append-only segment
+//! and is resolved through `HandleTable` (`data_id -> RecordLoc`).
+
+use std::io;
+use std::ops::ControlFlow;
+use std::path::Path;
+
+use page::{ItemKind, PAGE_HEADER_SIZE, decode_item, page_free_off};
+use page::Vpid;
+
+use crate::btree::{
+    btree_collect_leaves, btree_delete, btree_insert, btree_lookup, btree_scan_from,
+};
+use crate::handle_table::{HandleTable, HANDLE_ALIVE, HANDLE_TOMBSTONE};
+use crate::pager::Pager;
+use crate::segment_store::{
+    GcStats, REC_KIND_TOMBSTONE, SegmentStore,
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum SegmentError {
+    #[error("io error: {0}")]
+    Io(#[from] io::Error),
+    #[error("btree error: {0}")]
+    BTree(#[from] crate::btree::BTreeError),
+    #[error("corrupt segment table data: {0}")]
+    Corrupt(String),
+}
+
+impl From<SegmentError> for crate::registry::RegistryError {
+    fn from(e: SegmentError) -> Self {
+        match e {
+            SegmentError::Io(io) => crate::registry::RegistryError::Io(io),
+            other => crate::registry::RegistryError::TableOp(other.to_string()),
+        }
+    }
+}
+
+pub struct SegmentBackend {
+    pub handles: HandleTable,
+    pub segments: SegmentStore,
+}
+
+impl SegmentBackend {
+    pub fn open(dir: &Path) -> io::Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let handles = HandleTable::open(&dir.join("handles"))?;
+        let segments = SegmentStore::open(&dir.join("segments"))?;
+        Ok(Self { handles, segments })
+    }
+
+    pub fn sync(&mut self) -> io::Result<()> {
+        self.segments.sync()?;
+        self.handles.sync()?;
+        Ok(())
+    }
+
+    pub fn gc(&mut self) -> io::Result<GcStats> {
+        self.segments.gc(&mut self.handles)
+    }
+
+    pub fn next_seq(&self) -> u64 {
+        self.handles.next_seq()
+    }
+}
+
+pub struct SegPutResult {
+    pub new_root: Option<Vpid>,
+    pub existed: bool,
+    pub data_id: u64,
+    pub seq: u64,
+}
+
+fn parse_data_id(v: &[u8]) -> Result<u64, SegmentError> {
+    if v.len() != 8 {
+        return Err(SegmentError::Corrupt(format!(
+            "index value should be 8B data_id, got {}",
+            v.len()
+        )));
+    }
+    Ok(u64::from_le_bytes(v.try_into().unwrap()))
+}
+
+pub async fn lookup_data_id(
+    pager: &mut Pager,
+    root: Vpid,
+    key: &[u8],
+) -> Result<Option<u64>, SegmentError> {
+    match btree_lookup(pager, root, key).await? {
+        Some(v) => Ok(Some(parse_data_id(&v)?)),
+        None => Ok(None),
+    }
+}
+
+/// Put `(key, value)` into a segment-format table.
+///
+/// Overwrite of an existing key appends a new segment record and updates the
+/// handle mapping only — it does NOT rewrite the B+Tree leaf page.
+pub async fn seg_table_put(
+    pager: &mut Pager,
+    root: Vpid,
+    backend: &mut SegmentBackend,
+    key: &[u8],
+    value: &[u8],
+    payload_crc: bool,
+) -> Result<SegPutResult, SegmentError> {
+    if let Some(data_id) = lookup_data_id(pager, root, key).await? {
+        let existed = match backend.handles.lookup(data_id)? {
+            Some(e) => e.flags() == HANDLE_ALIVE,
+            None => false,
+        };
+        let seq = backend.next_seq();
+        let loc = backend
+            .segments
+            .write_value(data_id, 0, seq, value, payload_crc)?;
+        backend.handles.put(data_id, loc, seq)?;
+        return Ok(SegPutResult {
+            new_root: None,
+            existed,
+            data_id,
+            seq,
+        });
+    }
+
+    // New key: allocate data_id, append record, then insert index entry.
+    let data_id = backend.handles.alloc()?;
+    let seq = backend.next_seq();
+    let loc = backend
+        .segments
+        .write_value(data_id, 0, seq, value, payload_crc)?;
+    backend.handles.put(data_id, loc, seq)?;
+    match btree_insert(pager, root, key, &data_id.to_le_bytes()).await {
+        Ok(new_root) => Ok(SegPutResult {
+            new_root,
+            existed: false,
+            data_id,
+            seq,
+        }),
+        Err(e) => {
+            // Best-effort rollback: key insert failed, release the handle.
+            let _ = backend.handles.free(data_id);
+            Err(e.into())
+        }
+    }
+}
+
+/// Replay helper for WAL v2: idempotently write a record with a specific
+/// `(data_id, seq)` and ensure the index entry exists.
+#[allow(clippy::too_many_arguments)]
+pub async fn seg_table_put_replay(
+    pager: &mut Pager,
+    root: Vpid,
+    backend: &mut SegmentBackend,
+    key: &[u8],
+    value: &[u8],
+    data_id: u64,
+    txn_id: u64,
+    seq: u64,
+    payload_crc: bool,
+) -> Result<Option<Vpid>, SegmentError> {
+    let existing = lookup_data_id(pager, root, key).await?;
+    let target_id = match existing {
+        Some(id) => id,
+        None => data_id,
+    };
+    if let Some(e) = backend.handles.lookup(target_id)? {
+        // Only skip when the mapped record is actually readable/committed.
+        let readable = backend.segments.read_kind_value(e.loc()).is_ok();
+        if e.seq >= seq && readable {
+            if existing.is_none() {
+                return Ok(btree_insert(
+                    pager,
+                    root,
+                    key,
+                    &target_id.to_le_bytes(),
+                )
+                .await?);
+            }
+            return Ok(None);
+        }
+    }
+    backend.handles.ensure_id(target_id);
+    let loc = backend
+        .segments
+        .write_value(target_id, txn_id, seq, value, payload_crc)?;
+    backend.handles.put(target_id, loc, seq)?;
+    if existing.is_none() {
+        Ok(btree_insert(pager, root, key, &target_id.to_le_bytes()).await?)
+    } else {
+        Ok(None)
+    }
+}
+
+pub async fn seg_table_get(
+    pager: &mut Pager,
+    root: Vpid,
+    backend: &mut SegmentBackend,
+    key: &[u8],
+) -> Result<Option<Vec<u8>>, SegmentError> {
+    let Some(data_id) = lookup_data_id(pager, root, key).await? else {
+        return Ok(None);
+    };
+    let Some(entry) = backend.handles.lookup(data_id)? else {
+        return Ok(None);
+    };
+    if entry.flags() != HANDLE_ALIVE {
+        return Ok(None);
+    }
+    backend.segments.read_kind_value(entry.loc()).map_err(Into::into)
+}
+
+pub async fn seg_table_exists(
+    pager: &mut Pager,
+    root: Vpid,
+    backend: &mut SegmentBackend,
+    key: &[u8],
+) -> Result<bool, SegmentError> {
+    let Some(data_id) = lookup_data_id(pager, root, key).await? else {
+        return Ok(false);
+    };
+    Ok(matches!(
+        backend.handles.lookup(data_id)?,
+        Some(e) if e.flags() == HANDLE_ALIVE
+    ))
+}
+
+/// Logical delete: append a tombstone record and mark the handle tombstone.
+/// Does not rewrite the B+Tree leaf page (lazy tombstone).
+pub async fn seg_table_delete(
+    pager: &mut Pager,
+    root: Vpid,
+    backend: &mut SegmentBackend,
+    key: &[u8],
+) -> Result<Option<(u64, u64)>, SegmentError> {
+    let Some(data_id) = lookup_data_id(pager, root, key).await? else {
+        return Ok(None);
+    };
+    let Some(entry) = backend.handles.lookup(data_id)? else {
+        return Ok(None);
+    };
+    if entry.flags() != HANDLE_ALIVE {
+        return Ok(None);
+    }
+    let seq = backend.next_seq();
+    let loc = backend.segments.append_record(
+        REC_KIND_TOMBSTONE,
+        data_id,
+        0,
+        seq,
+        &[],
+        false,
+    )?;
+    backend.handles.tombstone(data_id, loc, seq)?;
+    Ok(Some((data_id, seq)))
+}
+
+/// Replay helper for WAL v2 delete.
+pub async fn seg_table_delete_replay(
+    pager: &mut Pager,
+    root: Vpid,
+    backend: &mut SegmentBackend,
+    key: &[u8],
+    data_id: u64,
+    txn_id: u64,
+    seq: u64,
+) -> Result<bool, SegmentError> {
+    let Some(id) = lookup_data_id(pager, root, key).await? else {
+        return Ok(false);
+    };
+    let _ = data_id;
+    if let Some(e) = backend.handles.lookup(id)? {
+        let readable = backend.segments.read_kind_value(e.loc()).is_ok();
+        if e.flags() == HANDLE_TOMBSTONE && readable {
+            return Ok(false);
+        }
+        if e.seq >= seq && readable {
+            return Ok(false);
+        }
+    }
+    let loc = backend
+        .segments
+        .append_record(REC_KIND_TOMBSTONE, id, txn_id, seq, &[], false)?;
+    backend.handles.tombstone(id, loc, seq)?;
+    Ok(true)
+}
+
+/// Bounded two-phase prefix/range scan.
+///
+/// Stage 1 collects `(key, data_id)` in batches of `batch_size` from the
+/// B+Tree; stage 2 resolves handles/records and invokes the synchronous
+/// callback. Supports early `Break`.
+#[allow(clippy::too_many_arguments)]
+pub async fn seg_table_scan<F>(
+    pager: &mut Pager,
+    root: Vpid,
+    backend: &mut SegmentBackend,
+    start: &[u8],
+    prefix: &[u8],
+    include_values: bool,
+    batch_size: usize,
+    f: &mut F,
+) -> Result<(), SegmentError>
+where
+    F: FnMut(&[u8], &[u8]) -> ControlFlow<()>,
+{
+    let batch_size = batch_size.max(1);
+    let mut cur_start: Vec<u8> = start.to_vec();
+    let mut skip_first = false;
+    loop {
+        let mut batch: Vec<(Vec<u8>, u64)> = Vec::new();
+        let mut skipped = false;
+        btree_scan_from(pager, root, &cur_start, prefix, &mut |k, v| {
+            if skip_first && !skipped && k == cur_start.as_slice() {
+                skipped = true;
+                return ControlFlow::Continue(());
+            }
+            let id = match parse_data_id(v) {
+                Ok(id) => id,
+                Err(_) => return ControlFlow::Break(()),
+            };
+            batch.push((k.to_vec(), id));
+            if batch.len() >= batch_size {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .await?;
+        if batch.is_empty() {
+            break;
+        }
+        // If btree_scan returned a full batch there may be more; we always
+        // probe again from the last key (skipping it) unless the batch was
+        // short (which means the scan naturally ended).
+        let exhausted = batch.len() < batch_size;
+        let last_key = batch.last().unwrap().0.clone();
+        for (key, data_id) in batch {
+            let Some(entry) = backend.handles.lookup(data_id)? else {
+                continue;
+            };
+            if entry.flags() != HANDLE_ALIVE {
+                continue;
+            }
+            let value = if include_values {
+                match backend.segments.read_kind_value(entry.loc())? {
+                    Some(v) => v,
+                    None => continue,
+                }
+            } else {
+                Vec::new()
+            };
+            if let ControlFlow::Break(()) = f(&key, &value) {
+                return Ok(());
+            }
+        }
+        if exhausted {
+            break;
+        }
+        cur_start = last_key;
+        skip_first = true;
+    }
+    Ok(())
+}
+
+/// Purge tombstone keys: delete their B+Tree index entries and free handles.
+/// Returns number of purged keys.
+pub async fn purge_tombstones(
+    pager: &mut Pager,
+    root: Vpid,
+    backend: &mut SegmentBackend,
+) -> Result<usize, SegmentError> {
+    let mut all: Vec<(Vec<u8>, u64)> = Vec::new();
+    btree_scan_from(pager, root, b"", b"", &mut |k, v| {
+        if let Ok(id) = parse_data_id(v) {
+            all.push((k.to_vec(), id));
+        }
+        ControlFlow::Continue(())
+    })
+    .await?;
+    let mut purged = 0usize;
+    for (key, data_id) in all {
+        let is_tombstone = matches!(
+            backend.handles.lookup(data_id)?,
+            Some(e) if e.flags() == HANDLE_TOMBSTONE
+        );
+        if !is_tombstone {
+            continue;
+        }
+        if btree_delete(pager, root, &key).await? {
+            backend.handles.free(data_id)?;
+            purged += 1;
+        }
+    }
+    Ok(purged)
+}
+
+/// Release all handles referenced by a table's index tree (used by drop_table).
+pub async fn drop_segment_table_cleanup(
+    pager: &mut Pager,
+    root: Vpid,
+    backend: &mut SegmentBackend,
+) -> Result<usize, SegmentError> {
+    let leaves = btree_collect_leaves(pager, root).await?;
+    let mut freed = 0usize;
+    for leaf_vpid in leaves {
+        let page = pager.read(leaf_vpid).await?;
+        let free_off = page_free_off(&page[..]) as usize;
+        let mut off = PAGE_HEADER_SIZE;
+        let mut prev_key: Vec<u8> = Vec::new();
+        let mut i = 0;
+        while off < free_off {
+            let Ok((item, n)) = decode_item(&page[..], off, ItemKind::Leaf) else {
+                break;
+            };
+            let Ok(full) = item.full_key(&prev_key) else {
+                break;
+            };
+            if i > 0
+                && !full.is_empty()
+                && item.value.len() == 8
+            {
+                let id = u64::from_le_bytes(item.value.try_into().unwrap());
+                if backend.handles.free(id)? {
+                    freed += 1;
+                }
+            }
+            prev_key = full;
+            off += n;
+            i += 1;
+        }
+    }
+    Ok(freed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segment_backend_open_creates_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut b = SegmentBackend::open(&tmp.path().join("seg")).unwrap();
+        let id = b.handles.alloc().unwrap();
+        let loc = b.segments.write_value(id, 0, 1, b"v", false).unwrap();
+        b.handles.put(id, loc, 1).unwrap();
+        b.sync().unwrap();
+        assert!(tmp.path().join("seg").join("handles").exists());
+        assert!(tmp.path().join("seg").join("segments").exists());
+    }
+}

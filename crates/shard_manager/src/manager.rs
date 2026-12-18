@@ -45,6 +45,10 @@ pub struct ShardManagerOptions {
     pub reply_bus_count: Option<usize>,
     /// ⭐ WAL (F60): 预写日志档位 (Off / Periodic 默认 / Strict).
     pub wal_mode: storage::wal::WalMode,
+    /// Default storage format for tables created on shards (16 KiB index pages).
+    pub table_format: storage::TableFormat,
+    /// Default page size for new tables (currently only 16384 is supported).
+    pub page_size: u16,
 }
 
 /// 扫描结果: (物理 key, value) 对的列表 —— 各 shard 归并后的全局结果.
@@ -62,6 +66,8 @@ impl ShardManagerOptions {
             chunk_cache_size: 4,
             reply_bus_count: None,
             wal_mode: storage::wal::WalMode::default(),
+            table_format: storage::TableFormat::Legacy,
+            page_size: storage::TABLE_DEFAULT_PAGE_SIZE,
         }
     }
 }
@@ -242,6 +248,8 @@ impl ShardManager {
             let router = router.clone();
             let reply_sink_clone = reply_sink_arc.clone();
             let reply_bus_clone = reply_bus_set.clone();
+            let table_format = opts.table_format;
+            let page_size = opts.page_size;
             let join = thread::Builder::new()
                 .name(format!("shard-{shard_id}"))
                 .stack_size(4 * 1024 * 1024)
@@ -249,6 +257,8 @@ impl ShardManager {
                     shard_thread_main(
                         shard_id,
                         storage_opts,
+                        table_format,
+                        page_size,
                         router,
                         inbox,
                         task_inbox,
@@ -1092,8 +1102,39 @@ impl ShardManager {
         }
     }
 
-    /// **2PC**: 创建表 (跨所有 shard).
+    /// **2PC**: 创建表 (跨所有 shard), 使用实例默认表格式.
     pub fn create_table(&self, db: &str, table: &str) -> ShardResult<u64> {
+        self.create_table_inner(db, table, None, None)
+    }
+
+    /// **2PC**: 创建指定存储格式的表 (覆盖实例默认格式).
+    pub fn create_table_with_format(
+        &self,
+        db: &str,
+        table: &str,
+        format: storage::TableFormat,
+    ) -> ShardResult<u64> {
+        self.create_table_inner(db, table, Some(format), None)
+    }
+
+    /// **2PC**: 创建指定存储格式与页大小的表.
+    pub fn create_table_with_options(
+        &self,
+        db: &str,
+        table: &str,
+        format: storage::TableFormat,
+        page_size: u16,
+    ) -> ShardResult<u64> {
+        self.create_table_inner(db, table, Some(format), Some(page_size))
+    }
+
+    fn create_table_inner(
+        &self,
+        db: &str,
+        table: &str,
+        format: Option<storage::TableFormat>,
+        page_size: Option<u16>,
+    ) -> ShardResult<u64> {
         let num_shards = self.num_shards;
         if num_shards == 0 {
             return Ok(0);
@@ -1110,6 +1151,8 @@ impl ShardManager {
             let req = ShardRequest::PrepareCreateTable {
                 db: db.to_string(),
                 table: table.to_string(),
+                format,
+                page_size,
                 txn_id,
                 reply: tx,
             };
@@ -1312,8 +1355,40 @@ impl ShardManager {
         }
     }
 
-    /// 异步 2PC create_table.
+    /// 异步 2PC create_table (默认格式).
     pub async fn create_table_async(&self, db: &str, table: &str) -> ShardResult<u64> {
+        self.create_table_async_inner(db, table, None, None).await
+    }
+
+    /// 异步 2PC create_table (显式格式).
+    pub async fn create_table_with_format_async(
+        &self,
+        db: &str,
+        table: &str,
+        format: storage::TableFormat,
+    ) -> ShardResult<u64> {
+        self.create_table_async_inner(db, table, Some(format), None).await
+    }
+
+    /// 异步 2PC create_table (显式格式 + 页大小).
+    pub async fn create_table_with_options_async(
+        &self,
+        db: &str,
+        table: &str,
+        format: storage::TableFormat,
+        page_size: u16,
+    ) -> ShardResult<u64> {
+        self.create_table_async_inner(db, table, Some(format), Some(page_size))
+            .await
+    }
+
+    async fn create_table_async_inner(
+        &self,
+        db: &str,
+        table: &str,
+        format: Option<storage::TableFormat>,
+        page_size: Option<u16>,
+    ) -> ShardResult<u64> {
         let num_shards = self.num_shards;
         if num_shards == 0 {
             return Ok(0);
@@ -1329,6 +1404,8 @@ impl ShardManager {
             let req = ShardRequest::PrepareCreateTable {
                 db: db.to_string(),
                 table: table.to_string(),
+                format,
+                page_size,
                 txn_id,
                 reply: tx,
             };

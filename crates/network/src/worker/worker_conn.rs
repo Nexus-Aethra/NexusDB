@@ -97,6 +97,7 @@ impl ConnState {
             sql_txn_agg: HashMap::new(),
             sql_unique_ins: HashMap::new(),
             sql_sysq: HashMap::new(),
+            sql_seg_stats: HashMap::new(),
             sql_join: HashMap::new(),
             sql_subq: HashMap::new(),
             sql_derived: HashMap::new(),

@@ -1,7 +1,7 @@
 # 改进文档：索引 B+Tree + Segment 追加数据存储
 
 > 日期：2026-12-18
-> 状态：Phase 1、Phase 2 已完成；Phase 3 待推进
+> 状态：Phase 1、Phase 2、顶层配置接入与离线工具链已完成；Phase 3 待推进
 > 范围：NexusDB 存储层（storage/page/wal/scanner）写放大治理
 
 ## 1. 背景与问题
@@ -174,7 +174,19 @@ B+Tree 索引页（LCB-Tree，COW 页）
   - 后台维护：`maybe_segment_maintenance`（1s 节流）在 tombstone 累计 ≥64 时批量 purge，segment 数 ≥3 时触发 compact；已接入 shard 主循环。
   - drop_db 清理 per-db segment 目录与 backend；drop_table 释放该表 handle。
   - 说明：暂存式事务路径支持 Put/Delete/RowPut/RowDelete/RowUpdate；其他 BatchOp 或含旧格式表的混合事务回退既有顺序 TxnApply 路径（v1 语义不变）；跨 shard 事务仍沿用既有 best-effort 边界。
-- **Phase 3**：索引页大小运行时参数化（4/8/16/32 KiB）、WAL 与 segment 统一评估、MVCC 预留落地、旧表迁移工具、离线 scanner 全格式支持。
+- **顶层接口对齐（已完成，Stage 1-3）**：
+  - 每表存储格式选择：SQL `CREATE TABLE ... STORAGE_FORMAT=segment_v2`（亦接受 `FORMAT=`/`TABLE_FORMAT=`/`ENGINE=segment_v2`，并兼容忽略 `ENGINE=InnoDB`/`DEFAULT CHARSET=`），Embedded `Database::create_table_with_format` / `create_table_with_options`，`ShardManager::create_table_with_format` / `create_table_with_options`（含异步版本）；`SetSchemaOp` 与 2PC 建表请求携带可选格式/页大小。
+  - 元数据暴露：`SHOW CREATE TABLE` 追加 `STORAGE_FORMAT=<fmt> PAGE_SIZE=<n>`；`information_schema.tables` 新增 `engine`、`table_format`、`page_size` 列；SQL 解析支持读取/回放这些选项。
+  - 可观测性：`information_schema.segment_stats` 与 `SHOW SEGMENT STATUS/STATS` 广播聚合各 shard 的 `db/segments/committed_bytes/records/alive_handles/tombstone_handles/free_handles/pending_tombstones/clean`；观测读取不会为 legacy-only db 创建 segment store。
+  - 暂存式事务增强：`TxnWriteOp` 新增 `RowUnset`、`RowSetNx`、`RowPatchUpsert`、`RowIncr`；唯一约束校验基于暂存视图（同一事务内删除后复用唯一值可通过、跨行提交冲突仍拒绝），`exec_txn_apply` 对可暂存的事务先执行暂存式应用，legacy/混合表才回退旧预检+顺序路径。
+  - 页大小接口：`storage.page_size` / `ShardManagerOptions.page_size` / `EmbeddedOptions.page_size` / `StorageEngine::default_page_size` / SQL `PAGE_SIZE=` 已打通；当前 `SUPPORTED_PAGE_SIZES = [16384]`，4/8/32 KiB 会显式报错（运行时参数化见 Phase 3 说明）。
+- **顶层配置与离线工具链（已完成）**：
+  - 配置 `storage.table_format = "legacy" | "segment_v2"`（默认 legacy）经 `Config::table_format()` 传入 `ShardManagerOptions.table_format` 与 `EmbeddedOptions.table_format`，最终落到 `StorageEngine::set_default_table_format`；`create_table` / `ensure_table` 按默认格式建表。仅支持 16 KiB 索引页（非 16 KiB 显式报错）。
+  - 端到端测试覆盖 SQL（建表/INSERT/主键与二级索引范围查询/UPDATE 索引移动/DELETE/事务 COMMIT+RYOW、ROLLBACK）、RESP（String/Hash/List/Set/ZSet 及 MSET/MGET/DEL）、Embedded（读写删、reopen）。
+  - `nexusdb-scanner` 工具链：`segments`（段文件与头汇总）、`segment-dump`（记录级 dump）、`handle-dump`（data_id → loc）、`segment-verify`（段/句柄/引用/CRC 校验，`--strict` 非零退出）、`export-table`（新旧格式按表导出，legacy 展开 overflow，新格式走 data_id → handle → segment/extent）、`migrate`（离线复制目录到 `--out-dir`，将指定 legacy 表转为 segment_v2：写 segment store/handle 表、重写数据叶页 value 为 8B data_id、TableDirectory 表项升级为 16B；要求目标 db 无既有 segment store，leaf 放不下 8B data_id 时返回明确错误）。
+  - `dbs` 命令解析 16B `TableEntry`，输出 `format` 与 `page_size`（兼容 8B legacy 表项）。
+- **Phase 3**：索引页大小运行时参数化（4/8/16/32 KiB）、WAL 与 segment 统一评估、MVCC 预留落地。
+  - 进展：顶层 page_size 选择接口/配置/校验与表项 `page_size` 字段已就绪（见上）；**4/8/32 KiB 运行时支持尚未实现**：`crates/page` 与 `crates/storage` 的页布局、chunk/pager、meta/page.mate/WAL 仍按编译期 16 KiB（`PAGE_SIZE`）缓冲区设计，需独立完成运行时页大小参数化并把 `SUPPORTED_PAGE_SIZES` 扩展到 `[4096, 8192, 16384, 32768]`。
 
 ## 11. 验收
 

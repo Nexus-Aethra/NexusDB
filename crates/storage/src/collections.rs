@@ -256,7 +256,7 @@ impl StorageEngine {
         let prefix = ks::data_prefix(ks::KIND_HASH, key);
         // 1. 扫描收集 (回调同步, 不能 async 展开溢出) — 先收 owned
         let mut rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        crate::registry::table_scan_prefix(self.pager_mut(), root, &prefix, &mut |k, v| {
+        self.table_scan_prefix_engine(db, table, root, &prefix, &mut |k, v| {
             if let Some((_, field)) = ks::split_data(k) {
                 rows.push((field.to_vec(), v.to_vec()));
             }
@@ -349,7 +349,7 @@ impl StorageEngine {
         }
         let mut pkeys: Vec<Vec<u8>> = Vec::new();
         for prefix in &prefixes {
-            crate::registry::table_scan_prefix(self.pager_mut(), root, prefix, &mut |k, _v| {
+            self.table_scan_prefix_engine(db, table, root, prefix, &mut |k, _v| {
                 pkeys.push(k.to_vec());
                 ControlFlow::Continue(())
             })
@@ -507,7 +507,7 @@ impl StorageEngine {
             .ok_or_else(|| RegistryError::TableNotFound(db.to_string(), table.to_string()))?;
         let prefix = ks::data_prefix(ks::KIND_SET, key);
         let mut found: Option<Vec<u8>> = None;
-        crate::registry::table_scan_prefix(self.pager_mut(), root, &prefix, &mut |k, _v| {
+        self.table_scan_prefix_engine(db, table, root, &prefix, &mut |k, _v| {
             if let Some((_, m)) = ks::split_data(k) {
                 found = Some(m.to_vec());
             }
@@ -531,7 +531,7 @@ impl StorageEngine {
             .ok_or_else(|| RegistryError::TableNotFound(db.to_string(), table.to_string()))?;
         let prefix = ks::data_prefix(ks::KIND_SET, key);
         let mut members: Vec<Vec<u8>> = Vec::new();
-        crate::registry::table_scan_prefix(self.pager_mut(), root, &prefix, &mut |k, _v| {
+        self.table_scan_prefix_engine(db, table, root, &prefix, &mut |k, _v| {
             if let Some((_, m)) = ks::split_data(k) {
                 members.push(m.to_vec());
             }
@@ -743,7 +743,7 @@ impl StorageEngine {
             .ok_or_else(|| RegistryError::TableNotFound(db.to_string(), table.to_string()))?;
         let prefix = ks::zscore_prefix(key);
         let mut out: Vec<(Vec<u8>, f64)> = Vec::new();
-        crate::registry::table_scan_prefix(self.pager_mut(), root, &prefix, &mut |k, _v| {
+        self.table_scan_prefix_engine(db, table, root, &prefix, &mut |k, _v| {
             if let Some((_, score8, member)) = ks::split_zscore(k) {
                 out.push((member.to_vec(), ks::decode_f64_ordered(score8)));
             }
@@ -900,7 +900,7 @@ impl StorageEngine {
             .ok_or_else(|| RegistryError::TableNotFound(db.to_string(), table.to_string()))?;
         let prefix = ks::data_prefix(ks::KIND_SET, key);
         let mut out: Vec<Vec<u8>> = Vec::new();
-        crate::registry::table_scan_prefix(self.pager_mut(), root, &prefix, &mut |k, _v| {
+        self.table_scan_prefix_engine(db, table, root, &prefix, &mut |k, _v| {
             if let Some((_, m)) = ks::split_data(k) {
                 out.push(m.to_vec());
             }
@@ -978,8 +978,9 @@ impl StorageEngine {
                     .is_some()
                 {
                     let mut entries: Vec<(u32, Vec<u8>)> = Vec::new();
-                    crate::registry::table_scan_prefix(
-                        self.pager_mut(),
+                    self.table_scan_prefix_engine(
+                        db.as_str(),
+                        table.as_str(),
                         root,
                         &[ks::KIND_INDEX],
                         &mut |k, _v| {
@@ -1000,8 +1001,9 @@ impl StorageEngine {
                 }
                 // 1. 收集本表全部类型 meta 物理 key
                 let mut metas: Vec<Vec<u8>> = Vec::new();
-                crate::registry::table_scan_prefix(
-                    self.pager_mut(),
+                self.table_scan_prefix_engine(
+                    db.as_str(),
+                    table.as_str(),
                     root,
                     &ks::type_meta_scan_prefix(),
                     &mut |k, _v| {
@@ -1027,8 +1029,9 @@ impl StorageEngine {
                     if kind == ks::KIND_LIST {
                         let (mut cnt, mut mn, mut mx) = (0u64, i64::MAX, i64::MIN);
                         let prefix = ks::data_prefix(ks::KIND_LIST, &ukey);
-                        crate::registry::table_scan_prefix(
-                            self.pager_mut(),
+                        self.table_scan_prefix_engine(
+                            db.as_str(),
+                            table.as_str(),
                             root,
                             &prefix,
                             &mut |k, _v| {
@@ -1053,8 +1056,9 @@ impl StorageEngine {
                         // Hash/Set/ZSet: count = data 行数 (ZSet 只算 member→score 行)
                         let mut cnt = 0u64;
                         let prefix = ks::data_prefix(kind, &ukey);
-                        crate::registry::table_scan_prefix(
-                            self.pager_mut(),
+                        self.table_scan_prefix_engine(
+                            db.as_str(),
+                            table.as_str(),
                             root,
                             &prefix,
                             &mut |_k, _v| {
