@@ -844,7 +844,7 @@ pub(crate) fn init_meta_page(block_dir: &std::path::Path, meta: &mut MetaCache) 
         .truncate(false)
         .open(&block_path)?;
     // use FileExt for write_all_at
-    f.write_all_at(&*bytes, 0)?;
+    f.write_all_at(&bytes, 0)?;
     f.sync_all()?;
     drop(f);
 

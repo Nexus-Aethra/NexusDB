@@ -376,9 +376,12 @@ fn pager_read_miss_creates_chunk_lock_then_loads() {
         assert_eq!(r[0x28], 0);
         let pk = pager.meta().read(v).expect("vpid 应已映射");
         let page_key = key(pk.file_id(), pk.chunk_idx());
-        let page_idx = pk.page_idx() as u8;
+        let page_idx = pk.page_idx();
         assert!(
-            pager.chunk_list().peek_page(page_key, page_idx).is_some(),
+            pager
+                .chunk_list()
+                .peek_page(page_key, page_idx, storage::PAGE_SIZE)
+                .is_some(),
             "读盘后该页应被回填进页层缓存"
         );
     });

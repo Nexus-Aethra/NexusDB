@@ -52,8 +52,8 @@ impl StorageEngine {
         Ok(())
     }
 
-    /// Create a new segment-format table. Phase 1 supports page_size = 16384
-    /// only (4/8/32 KiB are reserved for the page-size parameterization phase).
+    /// Create a new segment-format table. The index page size must match the
+    /// owning db's immutable 4/8/16/32 KiB page size.
     pub async fn create_segment_table(
         &mut self,
         db: &str,

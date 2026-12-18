@@ -36,20 +36,11 @@ use crate::dir;
 use crate::error::{Result, ScannerError};
 use crate::output::{self, JsonObject, JsonValue};
 
-const PAGE_SIZE: u64 = 16 * 1024; // 16384 (engine PAGE_SIZE)
-const PAGES_PER_BLOCK: u64 = 640; // 10 MiB / 16 KiB
-const PAGES_PER_CHUNK: u64 = 64; // 1 MiB / 16 KiB
-
-/// ⭐ 2026-10-17 (审计新 P1-20): .block **文件内页序号** (0..640, 扫描用)
-/// → pid 的 (chunk_idx, page_idx). fix_mate 的存活扫描以文件内页序号寻址
-/// (偏移 = pidx × 16KiB), 写回 pid 时必须换算 — 旧实现硬编码 chunk_idx=0,
-/// chunk>=1 的孤儿页被修成"chunk 0 的不存在页号", **修复工具本身写坏元数据**.
-fn split_page_idx(file_page_idx: u64) -> (u8, u16) {
-    (
-        (file_page_idx / PAGES_PER_CHUNK) as u8,
-        (file_page_idx % PAGES_PER_CHUNK) as u16,
-    )
-}
+const PAGES_PER_BLOCK: u64 = 640; // legacy single-slot CLI bound
+#[cfg(test)]
+const PAGE_SIZE: u64 = 16 * 1024;
+#[cfg(test)]
+const PAGES_PER_CHUNK: u64 = 64;
 
 #[derive(Debug, Clone)]
 enum Mode {
@@ -348,6 +339,82 @@ fn write_slot(data: &mut [u8], vpid: u64, slot: PidLocation) {
     data[off..off + 8].copy_from_slice(&bytes);
 }
 
+fn pid_page_size(pid: &PidLocation) -> usize {
+    match (pid.flags() & 0b0011_0000) >> 4 {
+        1 => 4 * 1024,
+        2 => 8 * 1024,
+        3 => 32 * 1024,
+        _ => 16 * 1024,
+    }
+}
+
+fn pid_offset_in_block(pid: &PidLocation) -> Option<usize> {
+    let off = pid.chunk_idx() as usize * 1024 * 1024
+        + pid.page_idx() as usize * pid_page_size(pid);
+    Some(off)
+}
+
+fn same_location(a: &PidLocation, b: &PidLocation) -> bool {
+    a.chunk_idx() == b.chunk_idx()
+        && a.page_idx() == b.page_idx()
+        && pid_page_size(a) == pid_page_size(b)
+}
+
+/// Enumerate self-describing pages at the 4 KiB common denominator. The
+/// returned pid already carries the correct chunk slot and page-size flags.
+fn scan_pages(block: &[u8], block_file_id: u32) -> Vec<(PidLocation, u64)> {
+    const SCAN_UNIT: usize = 4 * 1024;
+    const SCAN_UNITS_PER_CHUNK: usize = 1024 * 1024 / SCAN_UNIT;
+    let mut out = Vec::new();
+    for chunk_idx in 0..10u8 {
+        let mut unit = 0usize;
+        while unit < SCAN_UNITS_PER_CHUNK {
+            let off = chunk_idx as usize * 1024 * 1024 + unit * SCAN_UNIT;
+            if off + 0x24 > block.len() {
+                return out;
+            }
+            if &block[off..off + 4] != b"LCBP" {
+                unit += 1;
+                continue;
+            }
+            let page_type = block[off + 4];
+            if !(1..=5).contains(&page_type) {
+                unit += 1;
+                continue;
+            }
+            let Some(page_size) = page::page_declared_page_size(&block[off..]) else {
+                unit += 1;
+                continue;
+            };
+            let page_units = page_size / SCAN_UNIT;
+            if page_units == 0 || unit + page_units > SCAN_UNITS_PER_CHUNK {
+                unit += 1;
+                continue;
+            }
+            let code = match page_size {
+                4096 => 1,
+                8192 => 2,
+                32768 => 3,
+                _ => 0,
+            };
+            let pid = PidLocation {
+                file_id: block_file_id,
+                chunk_idx,
+                page_idx: (unit / page_units) as u16,
+                flags: 0x01 | (code << 4),
+            };
+            let stored = if page_type == 2 {
+                u64::MAX
+            } else {
+                u64::from_le_bytes(block[off + 0x18..off + 0x20].try_into().unwrap())
+            };
+            out.push((pid, stored));
+            unit += page_units;
+        }
+    }
+    out
+}
+
 fn plan_auto<W: Write>(
     data: &[u8],
     block: &[u8],
@@ -356,78 +423,47 @@ fn plan_auto<W: Write>(
 ) -> Result<Vec<Edit>> {
     let mut edits = Vec::new();
     let slots = data.len() / 8;
+    let pages = scan_pages(block, block_file_id);
     for vpid in 0..slots as u64 {
         let slot = read_slot(data, vpid).unwrap();
         let flags = slot.flags();
-        if flags != 0x01 {
-            continue; // skip FREED and UNALLOC
+        if flags & 0x01 == 0 || flags & 0x08 != 0 {
+            continue; // skip FREED and UNALLOC, accept runtime size bits
         }
-        // Check if the page the slot currently points at is alive.
-        let page_idx = slot.page_idx() as u64;
-        let file_id = slot.file_id();
-        let is_alive = is_page_alive(block, page_idx);
-        if is_alive && file_id != 0 {
-            continue; // already healthy
-        }
-
-        // Scan every page in the block for stored_vpid == vpid.
-        let mut matches: Vec<u16> = Vec::new();
-        for pidx in 0..(block.len() as u64 / PAGE_SIZE) {
-            if pidx == page_idx as u64 {
-                continue;
-            }
-            if !is_page_alive(block, pidx) {
-                continue;
-            }
-            let stored = read_stored_vpid(block, pidx);
-            if stored == vpid {
-                matches.push(pidx as u16);
-            }
-        }
+        let is_alive = pid_offset_in_block(&slot)
+            .is_some_and(|off| off + 4 <= block.len() && &block[off..off + 4] == b"LCBP");
+        let matches: Vec<PidLocation> = pages
+            .iter()
+            .filter(|(pid, stored)| *stored == vpid && !same_location(pid, &slot))
+            .map(|(pid, _)| *pid)
+            .collect();
 
         let old = slot;
         if matches.len() == 1 && !is_alive {
-            // Exactly one orphan copy: repoint.
-            // ⭐ 审计新 P1-20: matches[0] 是文件内页序号 — 换算成 (chunk,page)
-            // 并用**真实** block file_id (非硬编码 1).
-            let (new_chunk, new_page) = split_page_idx(matches[0] as u64);
-            let new = PidLocation {
-                file_id: block_file_id,
-                chunk_idx: new_chunk,
-                page_idx: new_page,
-                flags: 0x01,
-            };
+            let new = matches[0];
             edits.push(Edit {
                 vpid,
                 old,
                 new,
                 reason: format!(
-                    "auto: orphan copy at file_page_idx={} → (file {}, chunk {}, page {}); current slot points at dead page_idx={}",
-                    matches[0], block_file_id, new_chunk, new_page, page_idx
+                    "auto: orphan copy at (file {}, chunk {}, page {}, size {})",
+                    new.file_id(), new.chunk_idx(), new.page_idx(), pid_page_size(&new)
                 ),
             });
-        } else if is_alive && file_id == 0 {
-            // Page is alive but file_id wrong. 同样换算 chunk/page (page_idx
-            // 也是文件内序号) 并填真实 file_id.
-            let (new_chunk, new_page) = split_page_idx(page_idx);
+        } else if is_alive && slot.file_id() == 0 {
             let new = PidLocation {
                 file_id: block_file_id,
-                chunk_idx: new_chunk,
-                page_idx: new_page,
-                flags: old.flags(),
+                chunk_idx: slot.chunk_idx(),
+                page_idx: slot.page_idx(),
+                flags: slot.flags(),
             };
             edits.push(Edit {
                 vpid,
                 old,
                 new,
-                reason: format!(
-                    "auto: file_id 0->{} (file_page_idx={} → chunk {} page {})",
-                    block_file_id, page_idx, new_chunk, new_page
-                ),
+                reason: format!("auto: file_id 0->{block_file_id}"),
             });
         } else if matches.is_empty() && !is_alive {
-            // No recovery possible: mark FREED. 保留原坐标 (freed slot 的
-            // 位置无语义, 但不应顺手改成硬编码的 (1,0)).
             let new = PidLocation {
                 file_id: old.file_id(),
                 chunk_idx: old.chunk_idx(),
@@ -438,19 +474,14 @@ fn plan_auto<W: Write>(
                 vpid,
                 old,
                 new,
-                reason: format!(
-                    "auto: no orphan copy found (page_idx={} is zero, scanned {} pages)",
-                    page_idx,
-                    block.len() as u64 / PAGE_SIZE
-                ),
+                reason: "auto: no orphan copy found".into(),
             });
         } else if matches.len() > 1 {
             writeln!(
                 out,
-                "[AMBIGUOUS] vpid={} has {} orphan copies at page_idx={:?}; leaving alone",
+                "[AMBIGUOUS] vpid={} has {} orphan copies; leaving alone",
                 vpid,
-                matches.len(),
-                matches
+                matches.len()
             )
             .ok();
         }
@@ -458,6 +489,15 @@ fn plan_auto<W: Write>(
     Ok(edits)
 }
 
+#[cfg(test)]
+fn split_page_idx(file_page_idx: u64) -> (u8, u16) {
+    (
+        (file_page_idx / PAGES_PER_CHUNK) as u8,
+        (file_page_idx % PAGES_PER_CHUNK) as u16,
+    )
+}
+
+#[cfg(test)]
 fn is_page_alive(block: &[u8], page_idx: u64) -> bool {
     let off = (page_idx * PAGE_SIZE) as usize;
     if off + 4 > block.len() {
@@ -466,6 +506,7 @@ fn is_page_alive(block: &[u8], page_idx: u64) -> bool {
     &block[off..off + 4] == b"LCBP"
 }
 
+#[cfg(test)]
 fn read_stored_vpid(block: &[u8], page_idx: u64) -> u64 {
     let off = (page_idx * PAGE_SIZE) as usize;
     if off + 0x1c > block.len() {
@@ -516,6 +557,7 @@ mod tests {
         let mut block = vec![0u8; PAGE_SIZE as usize * 128];
         let orphan_off = 71 * PAGE_SIZE as usize;
         block[orphan_off..orphan_off + 4].copy_from_slice(b"LCBP");
+        block[orphan_off + 4] = 3; // Leaf, legacy 16 KiB header
         block[orphan_off + 0x18..orphan_off + 0x1c].copy_from_slice(&5u32.to_le_bytes());
 
         // mate: vpid 5 的 slot 指向已死的 page 3 (file 1, chunk 0).
@@ -543,6 +585,29 @@ mod tests {
             "孤儿页在 chunk 1 page 7, file_id=7 — 旧实现会错写成 (1, 0, 71)"
         );
         assert_eq!(e.new.flags(), 0x01);
+    }
+
+    #[test]
+    fn auto_repair_accepts_runtime_page_size_flags() {
+        let mut block = vec![0u8; 2 * 1024 * 1024];
+        let off = 1024 * 1024 + 3 * 4096;
+        let page = &mut block[off..off + 4096];
+        page::page_init_header(page, page::PageType::Leaf);
+        page::page_set_vpid(page, 9);
+
+        let mut data = vec![0u8; 8 * 16];
+        write_slot(
+            &mut data,
+            9,
+            PidLocation { file_id: 1, chunk_idx: 0, page_idx: 3, flags: 0x11 },
+        );
+        let mut out = Vec::new();
+        let edits = plan_auto(&data, &block, 7, &mut out).unwrap();
+        let edit = edits.iter().find(|edit| edit.vpid == 9).unwrap();
+        assert_eq!(
+            (edit.new.file_id(), edit.new.chunk_idx(), edit.new.page_idx(), edit.new.flags()),
+            (7, 1, 3, 0x11)
+        );
     }
 
     /// 找不到孤儿副本 → 标记 FREED, 且不得顺手把坐标改成硬编码 (1,0).

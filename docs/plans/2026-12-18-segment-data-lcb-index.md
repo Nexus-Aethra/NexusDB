@@ -1,7 +1,7 @@
 # 改进文档：索引 B+Tree + Segment 追加数据存储
 
 > 日期：2026-12-18
-> 状态：Phase 1、Phase 2、顶层配置接入与离线工具链已完成；Phase 3 待推进
+> 状态：Phase 1、Phase 2、顶层配置接入、离线工具链与 Phase 3 动态页大小均已完成
 > 范围：NexusDB 存储层（storage/page/wal/scanner）写放大治理
 
 ## 1. 背景与问题
@@ -161,8 +161,10 @@ B+Tree 索引页（LCB-Tree，COW 页）
 ## 9. 页大小决策与阶段说明
 
 - 决策：页大小在**创建 DB 时选定**，可选 **4 / 8 / 16 / 32 KiB**，默认 16 KiB，创建后不可改；旧 DB 保持原页大小。
-- 现状约束：`crates/page` 与 `crates/storage` 大量使用编译期 `PAGE_SIZE = 16 KiB` 与 `[u8; PAGE_SIZE]` 类型，运行时参数化是独立的大改。
-- **Phase 1 实现说明**：表目录元数据（16 B `TableEntry`）预留 `page_size` 字段（默认 16384）；Phase 1 实际仅支持 16 KiB 索引页，4/8/32 KiB 的 page crate 运行时参数化落地与验证放到后续阶段（Phase 1.5/3）。不静默降级：传入非 16 KiB 会显式报 `unsupported page size`。
+- **运行时实现（Phase 3 已完成）**：`crates/page` 的布局/checkpoint/分裂按 slice 长度工作；`page_pool::PageBuf` 由 MemoryManager 分配 4/8/16/32 KiB 变长缓冲；BTree 分裂与新 root 继承当前页长。
+- **DB 元数据**：MetaPage 的 db 值升级为 16 B `DbEntry`（root_vpid 8 B + page_size 2 B + reserved 6 B）；加载仍兼容旧 8 B 值并默认 16 KiB。`DbHandle` / `TableDirectory` 记录并校验所属 DB 的不可变页大小。
+- **同 shard 混用**：同一 engine 的多个 DB 共享 Pager/MetaCache/chunk 空间，但每个 1 MiB chunk 固定一种页大小；`PidLocation.flags` bit4..5 编码页大小（0=16 KiB，1=4 KiB，2=8 KiB，3=32 KiB），旧 pid 的零值天然兼容。pager/nowchunks/LRU/liveness/compact/recover 均按 pid 携带的页长寻址。
+- **兼容与工具链**：recover 与 scanner 按 4 KiB 公共粒度扫描自描述页头；旧 16 KiB 目录保持可读。SQL `CREATE DATABASE name PAGE_SIZE=n`、`ShardManager::create_db_with_page_size` 与 Embedded 默认页大小均可选 4/8/16/32 KiB；表级 `PAGE_SIZE` 必须与 DB 一致。
 
 ## 10. 分阶段计划
 
@@ -179,17 +181,21 @@ B+Tree 索引页（LCB-Tree，COW 页）
   - 元数据暴露：`SHOW CREATE TABLE` 追加 `STORAGE_FORMAT=<fmt> PAGE_SIZE=<n>`；`information_schema.tables` 新增 `engine`、`table_format`、`page_size` 列；SQL 解析支持读取/回放这些选项。
   - 可观测性：`information_schema.segment_stats` 与 `SHOW SEGMENT STATUS/STATS` 广播聚合各 shard 的 `db/segments/committed_bytes/records/alive_handles/tombstone_handles/free_handles/pending_tombstones/clean`；观测读取不会为 legacy-only db 创建 segment store。
   - 暂存式事务增强：`TxnWriteOp` 新增 `RowUnset`、`RowSetNx`、`RowPatchUpsert`、`RowIncr`；唯一约束校验基于暂存视图（同一事务内删除后复用唯一值可通过、跨行提交冲突仍拒绝），`exec_txn_apply` 对可暂存的事务先执行暂存式应用，legacy/混合表才回退旧预检+顺序路径。
-  - 页大小接口：`storage.page_size` / `ShardManagerOptions.page_size` / `EmbeddedOptions.page_size` / `StorageEngine::default_page_size` / SQL `PAGE_SIZE=` 已打通；当前 `SUPPORTED_PAGE_SIZES = [16384]`，4/8/32 KiB 会显式报错（运行时参数化见 Phase 3 说明）。
+  - 页大小接口：`storage.page_size` / `ShardManagerOptions.page_size` / `EmbeddedOptions.page_size` / `StorageEngine::default_page_size` / SQL `PAGE_SIZE=` 已打通；`SUPPORTED_PAGE_SIZES = [4096, 8192, 16384, 32768]`。
 - **顶层配置与离线工具链（已完成）**：
-  - 配置 `storage.table_format = "legacy" | "segment_v2"`（默认 legacy）经 `Config::table_format()` 传入 `ShardManagerOptions.table_format` 与 `EmbeddedOptions.table_format`，最终落到 `StorageEngine::set_default_table_format`；`create_table` / `ensure_table` 按默认格式建表。仅支持 16 KiB 索引页（非 16 KiB 显式报错）。
+  - 配置 `storage.table_format = "legacy" | "segment_v2"`（默认 legacy）经 `Config::table_format()` 传入 `ShardManagerOptions.table_format` 与 `EmbeddedOptions.table_format`，最终落到 `StorageEngine::set_default_table_format`；`create_table` / `ensure_table` 按默认格式建表，并继承所属 DB 的页大小。
   - 端到端测试覆盖 SQL（建表/INSERT/主键与二级索引范围查询/UPDATE 索引移动/DELETE/事务 COMMIT+RYOW、ROLLBACK）、RESP（String/Hash/List/Set/ZSet 及 MSET/MGET/DEL）、Embedded（读写删、reopen）。
   - `nexusdb-scanner` 工具链：`segments`（段文件与头汇总）、`segment-dump`（记录级 dump）、`handle-dump`（data_id → loc）、`segment-verify`（段/句柄/引用/CRC 校验，`--strict` 非零退出）、`export-table`（新旧格式按表导出，legacy 展开 overflow，新格式走 data_id → handle → segment/extent）、`migrate`（离线复制目录到 `--out-dir`，将指定 legacy 表转为 segment_v2：写 segment store/handle 表、重写数据叶页 value 为 8B data_id、TableDirectory 表项升级为 16B；要求目标 db 无既有 segment store，leaf 放不下 8B data_id 时返回明确错误）。
-  - `dbs` 命令解析 16B `TableEntry`，输出 `format` 与 `page_size`（兼容 8B legacy 表项）。
-- **Phase 3**：索引页大小运行时参数化（4/8/16/32 KiB）、WAL 与 segment 统一评估、MVCC 预留落地。
-  - 进展：顶层 page_size 选择接口/配置/校验与表项 `page_size` 字段已就绪（见上）；**4/8/32 KiB 运行时支持尚未实现**：`crates/page` 与 `crates/storage` 的页布局、chunk/pager、meta/page.mate/WAL 仍按编译期 16 KiB（`PAGE_SIZE`）缓冲区设计，需独立完成运行时页大小参数化并把 `SUPPORTED_PAGE_SIZES` 扩展到 `[4096, 8192, 16384, 32768]`。
+  - `dbs` 命令解析 16B `DbEntry` / `TableEntry`，输出 `db_page_size`、`format` 与 `page_size`（兼容 8B legacy 条目）。
+- **Phase 3（动态页大小已完成）**：
+  - 4/8/16/32 KiB page crate 构造、查找、分裂测试；变长 PageBuf 与 MemoryManager 4 KiB base unit 组合分配。
+  - DB 级 `page_size` 元数据、同 shard 多 DB 混用、legacy/segment_v2 表、分裂、重开恢复、跨页大小 free chunk 复用、4 KiB 大值 overflow、动态 compact 均有回归测试。
+  - scanner 的定位/读取/decode/export/fix-mate 支持动态页长；`PageIndex` 段定位改为无分配 O(log segments) 查找。
+  - WAL 仍复用既有记录格式；pid 的页大小位随 MetaCache/meta log 原样持久化，旧 16 KiB 目录无需迁移。
 
 ## 11. 验收
 
 - 现有全量测试零回归；
 - 新增测试覆盖：handle 复用/墓碑/日志合并/崩溃恢复、segment A/B 头与 torn tail 恢复、大 value extent、覆盖写不重写 B+Tree 叶页、WAL v2 崩溃重放、范围扫描与 tombstone 过滤、drop 清理、GC 回收；
+- 动态页大小验收：4/8/16/32 KiB 全量测试、同 shard 混用、旧 8 B DB 条目兼容、reopen/compact/scanner 回归通过；
 - 写放大基准对比（Phase 1 收尾补充）。

@@ -1,6 +1,6 @@
 # 灵活内存管理器（分池 + Buddy + 保底/扩容/感知）推进计划
 
-> 状态：M1–M4 已实现并通过 storage/workspace 检查（本计划不涉及磁盘页格式与页大小运行时参数化，后者独立为 Phase 3B）；M5 回归收尾中
+> 状态：M1–M5 已实现并通过 storage/workspace 全量测试与 strict clippy；PageBuf 已支持 4/8/16/32 KiB 运行时页大小
 
 ## 1. 背景与目标
 
@@ -106,7 +106,7 @@ MemorySnapshot {
 
 - page_pool 已改为 MemoryManager 后端：
   - 每线程一个 MemoryManager（默认配置：1 MiB chunk / 64 MiB root 上限 / Index 8 MiB、Data 16 MiB 保底）；
-  - PageBuf 包装 PoolBlock，Deref/DerefMut 到 [u8; PAGE_SIZE]，Drop 自动归还 buddy/pool；旧 Box<[u8; PAGE_SIZE]> 调用方改为 PageBuf，并提供 From<[u8; PAGE_SIZE]> / From<Box<[u8; PAGE_SIZE]>> 兼容转换；
+  - PageBuf 包装 PoolBlock，Deref/DerefMut 到 [u8]，按 4/8/16/32 KiB 变长分配，Drop 自动归还 buddy/pool；旧 Box<[u8; PAGE_SIZE]> 调用方改为 PageBuf，并提供 From<[u8; PAGE_SIZE]> / From<Box<[u8; PAGE_SIZE]>> / From<Vec<u8>> 兼容转换；
   - page_pool::alloc()/alloc_zeroed() 走 Index 池；新增 alloc_data()/alloc_zeroed_data() 走 Data 池，overflow 数据页缓冲已改用 Data 池；
   - 新增 manager_snapshot()/pool_stats()/pressure()/try_alloc_for()；StorageEngine::{memory_snapshot,memory_pressure} 暴露当前 shard 线程的池状态。
 - crates/storage/src/memory_manager.rs 的 M1–M3 单元测试保持 7 passed；page_pool 测试覆盖 Index/Data 池归属、按页计入/归还和请求校验。

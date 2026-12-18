@@ -307,7 +307,7 @@ impl StorageConfig {
                 .collect::<Vec<_>>()
                 .join(",");
             Err(format!(
-                "storage.page_size invalid/unsupported: {} (supported: {supported} bytes; 4/8/32 KiB require runtime page-size parameterization)",
+                "storage.page_size invalid/unsupported: {} (supported: {supported} bytes)",
                 self.page_size
             ))
         }
@@ -420,8 +420,14 @@ num_shards = 2
         assert_eq!(cfg.storage.page_size().unwrap(), 16384);
         cfg.validate().unwrap();
 
+        for page_size in storage::SUPPORTED_PAGE_SIZES {
+            let mut valid = cfg.clone();
+            valid.storage.page_size = *page_size;
+            valid.validate().unwrap();
+        }
+
         let mut bad = cfg.clone();
-        bad.storage.page_size = 8192;
+        bad.storage.page_size = 12 * 1024;
         let err = bad.validate().unwrap_err();
         assert!(err.contains("unsupported"), "{err}");
     }

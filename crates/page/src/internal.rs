@@ -6,7 +6,7 @@ use crate::checkpoint::{
 };
 use crate::error::PageError;
 use crate::header::{
-    PAGE_FOOTER_SIZE, PAGE_HEADER_SIZE, PAGE_SIZE, PageType, page_check_magic, page_free_off,
+    PAGE_FOOTER_SIZE, PAGE_HEADER_SIZE, PAGE_SIZE, PageType, is_supported_page_size, page_check_magic, page_free_off,
     page_init_header, page_key_count, page_set_free_off, page_set_key_count, page_set_vpid,
     page_type, page_vpid,
 };
@@ -17,6 +17,15 @@ use crate::ptr::InternalItemPtr;
 /// 创建空 internal page.
 pub fn internal_new() -> [u8; PAGE_SIZE] {
     let mut page = [0u8; PAGE_SIZE];
+    page_init_header(&mut page, PageType::Internal);
+    write_checkpoint_header(&mut page, CheckpointHeader::default());
+    page
+}
+
+/// Runtime-sized internal page constructor (4/8/16/32 KiB layouts).
+pub fn internal_new_sized(page_size: usize) -> Vec<u8> {
+    assert!(is_supported_page_size(page_size), "unsupported page size: {page_size}");
+    let mut page = vec![0u8; page_size];
     page_init_header(&mut page, PageType::Internal);
     write_checkpoint_header(&mut page, CheckpointHeader::default());
     page
@@ -58,12 +67,7 @@ pub fn internal_child_with_bounds(
     }
 
     let first_child = page_vpid(page);
-    let idx = PageIndex::load(page, ItemKind::Internal).ok()?;
-    if idx.segments.is_empty() {
-        return Some((first_child, None, None));
-    }
-    let seg_idx = idx.locate_segment(key);
-    let seg = &idx.segments[seg_idx];
+    let (seg_idx, seg) = PageIndex::locate_segment_in_place(page, ItemKind::Internal, key)?;
     // 段内顺序扫描
     let mut ptr = InternalItemPtr::new(page, seg.first_item_off as usize).ok()?;
     // cp[0] 段首是哨兵, 跳过
@@ -492,8 +496,8 @@ pub fn internal_delete(page: &mut [u8], key: &[u8]) -> Result<bool, PageError> {
 /// 流程与 `leaf_split` 一致, 但保留 first_child_left / first_child_right.
 /// mid 真实 key 的 child_vpid 移到 right (作为 right 的 first_child).
 pub fn internal_split(
-    left: &mut [u8; PAGE_SIZE],
-    right: &mut [u8; PAGE_SIZE],
+    left: &mut [u8],
+    right: &mut [u8],
 ) -> Result<Vec<u8>, PageError> {
     use crate::dprintln;
     if page_type(left) != PageType::Internal {
@@ -746,7 +750,7 @@ pub fn internal_push_back(
     let total_delta = new_n as isize + k1_delta;
     let new_free = (free_off_before as isize + total_delta) as usize;
     let cp_size = checkpoint_area_size(idx.segments.len());
-    if new_free + cp_size + PAGE_FOOTER_SIZE > PAGE_SIZE {
+    if new_free + cp_size + PAGE_FOOTER_SIZE > page.len() {
         return Err(PageError::PageFull);
     }
 

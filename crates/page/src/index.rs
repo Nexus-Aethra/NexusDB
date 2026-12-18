@@ -12,12 +12,14 @@
 //! segments[0] = cp[0] 段 (包含哨兵 + 真实 items, first_full_key = 空)
 //! segments[1..] = cp[1..] 段 (真实 items)
 
-use crate::checkpoint::{MAX_PER_CHECKPOINT, checkpoint_area_size};
+use crate::checkpoint::{
+    CHECKPOINT_HEADER_SIZE, CHECKPOINT_SIZE, MAX_PER_CHECKPOINT, checkpoint_area_size,
+};
 use crate::dprintln;
 
 use crate::error::PageError;
 use crate::header::{
-    PAGE_FOOTER_SIZE, PAGE_SIZE, page_free_off, page_key_count, page_set_free_off,
+    PAGE_FOOTER_SIZE, PAGE_HEADER_SIZE, page_free_off, page_key_count, page_set_free_off,
 };
 use crate::item::{ItemKind, decode_item, encode_internal_item, encode_leaf_item};
 
@@ -54,10 +56,10 @@ impl PageIndex {
         // `hdr_off-(i+1)*4` usize 下溢, debug/release 均 panic. 先校验
         // 容量上界: 整个 cp 数组必须能放进 [PAGE_HEADER_SIZE,
         // CHECKPOINT_AREA_END) 区间.
-        let cp_capacity = (crate::header::CHECKPOINT_AREA_END
-            - crate::header::PAGE_HEADER_SIZE
-            - crate::checkpoint::CHECKPOINT_HEADER_SIZE)
-            / crate::checkpoint::CHECKPOINT_SIZE;
+        let cp_capacity = (page
+            .len()
+            .saturating_sub(PAGE_HEADER_SIZE + CHECKPOINT_HEADER_SIZE))
+            / CHECKPOINT_SIZE;
         if cp_count > cp_capacity {
             return Err(PageError::InvalidHeader);
         }
@@ -176,6 +178,45 @@ impl PageIndex {
             segments,
             key_count,
         })
+    }
+
+    /// Locate the checkpoint segment for `key` directly in the page bytes.
+    ///
+    /// This is the read-hot-path counterpart of [`Self::load`] +
+    /// [`Self::locate_segment`]: it decodes only O(log segments) segment-head
+    /// items and allocates no `Segment`/key vectors.
+    pub fn locate_segment_in_place(
+        page: &[u8],
+        kind: ItemKind,
+        key: &[u8],
+    ) -> Option<(usize, crate::checkpoint::Checkpoint)> {
+        let (hdr, _) = crate::checkpoint::read_checkpoint_header(page);
+        let cp_count = hdr.checkpoint_count as usize;
+        let cp_capacity = page
+            .len()
+            .saturating_sub(PAGE_HEADER_SIZE + CHECKPOINT_HEADER_SIZE)
+            / CHECKPOINT_SIZE;
+        if cp_count == 0 || cp_count > cp_capacity {
+            return None;
+        }
+        let mut lo = 0usize;
+        let mut hi = cp_count;
+        let mut best: Option<(usize, crate::checkpoint::Checkpoint)> = None;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let cp = crate::checkpoint::read_checkpoint(page, mid);
+            let (item, _) = decode_item(page, cp.first_item_off as usize, kind).ok()?;
+            if item.shared_prefix_len != 0 {
+                return None;
+            }
+            if item.key_unshared <= key {
+                best = Some((mid, cp));
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        best.or_else(|| Some((0, crate::checkpoint::read_checkpoint(page, 0))))
     }
 
     /// 把 PageIndex 写回 page (cp array + header.key_count).
@@ -350,7 +391,7 @@ pub(crate) fn pre_split_fits(page: &[u8], idx: &PageIndex, plan: &PreSplitPlan) 
         return false;
     }
     let cp_size = checkpoint_area_size(idx.segments.len() + 1);
-    new_free as usize + cp_size + PAGE_FOOTER_SIZE <= PAGE_SIZE
+    new_free as usize + cp_size + PAGE_FOOTER_SIZE <= page.len()
 }
 
 /// 只读演算 pre_split: 定位 mid item, 计算 full-key 重编码增量与 k+1 重写计划.

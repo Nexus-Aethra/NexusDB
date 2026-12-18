@@ -7,7 +7,7 @@
 use crate::checkpoint::{Checkpoint, CheckpointHeader, write_checkpoint, write_checkpoint_header};
 use crate::error::PageError;
 use crate::header::{
-    PAGE_HEADER_SIZE, PAGE_SIZE, PageType, page_free_off, page_init_header, page_key_count,
+    PAGE_HEADER_SIZE, PageType, page_free_off, page_init_header, page_key_count,
     page_set_free_off, page_set_key_count, page_type,
 };
 use crate::index::PageIndex;
@@ -109,7 +109,7 @@ fn force_split_segment_at_mid(
 ///
 /// 返回 Some(split_key) 表示成功, None 表示条件不满足 (回退到原始逻辑).
 /// 安全性: 任何内部错误都返回 None (不 panic, 不破坏 page).
-fn try_bulk_leaf_split(left: &mut [u8; PAGE_SIZE], right: &mut [u8; PAGE_SIZE]) -> Option<Vec<u8>> {
+fn try_bulk_leaf_split(left: &mut [u8], right: &mut [u8]) -> Option<Vec<u8>> {
     let mut idx = PageIndex::load(left, ItemKind::Leaf).ok()?;
 
     // 如果只有 1 个段, 强制在段内创建段边界
@@ -221,7 +221,7 @@ fn try_bulk_leaf_split(left: &mut [u8; PAGE_SIZE], right: &mut [u8; PAGE_SIZE]) 
     // ⭐ 审计 P3 (2026-10-17): 16KB 栈缓冲改堆分配 — try_bulk_leaf_split 在
     // 深层 async 调用链里, 每个 16KB 栈帧在深链上叠加曾把默认 8MB 栈打爆
     // (SIGABRT). 堆分配 (vec) 后栈上只剩 Vec 头.
-    let mut first_buf = vec![0u8; PAGE_SIZE];
+    let mut first_buf = vec![0u8; left.len()];
     let first_encoded_n =
         encode_leaf_item(&mut first_buf, &[], &split_key, first_item.value).ok()?;
     right[write_start..write_start + first_encoded_n]
@@ -326,8 +326,8 @@ fn try_bulk_leaf_split(left: &mut [u8; PAGE_SIZE], right: &mut [u8; PAGE_SIZE]) 
 /// 4. 重建双方 cp array
 /// 5. 截断 left, 返回 split_key
 pub fn leaf_split(
-    left: &mut [u8; PAGE_SIZE],
-    right: &mut [u8; PAGE_SIZE],
+    left: &mut [u8],
+    right: &mut [u8],
 ) -> Result<Vec<u8>, PageError> {
     if page_type(left) != PageType::Leaf {
         return Err(PageError::InvalidPageType {
@@ -352,8 +352,8 @@ pub fn leaf_split(
 /// 最小化 split: 用于 real_keys=2~3 的极端情况 (不足以建立段边界).
 /// 按 item 数量中点分割, 逐项重编码后半到 right.
 fn leaf_split_minimal(
-    left: &mut [u8; PAGE_SIZE],
-    right: &mut [u8; PAGE_SIZE],
+    left: &mut [u8],
+    right: &mut [u8],
 ) -> Result<Vec<u8>, PageError> {
     let real_keys = page_key_count(left) as usize;
     let mid = real_keys / 2; // left 保留 mid 个真实 keys

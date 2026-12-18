@@ -159,6 +159,24 @@ mod tests {
     }
 
     #[test]
+    fn create_database_page_size_option() {
+        let SqlStmt::CreateDb { name, page_size } =
+            parse(b"CREATE DATABASE app PAGE_SIZE=4096").unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(name, "app");
+        assert_eq!(page_size, Some(4096));
+
+        let SqlStmt::CreateDb { name, page_size } = parse(b"CREATE DATABASE app").unwrap() else {
+            panic!()
+        };
+        assert_eq!(name, "app");
+        assert_eq!(page_size, None);
+        assert!(parse(b"CREATE DATABASE app PAGE_SIZE=12288").is_err());
+    }
+
+    #[test]
     fn create_if_not_exists() {
         let s = parse(b"CREATE TABLE IF NOT EXISTS users (id INT PRIMARY KEY)").unwrap();
         let SqlStmt::CreateTable {

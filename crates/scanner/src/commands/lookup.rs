@@ -83,7 +83,7 @@ fn lookup_key<W: Write>(
             }
         };
 
-        let page_bytes: &[u8] = &*buf;
+        let page_bytes: &[u8] = &buf;
         let pt = page_type(page_bytes);
 
         match pt {

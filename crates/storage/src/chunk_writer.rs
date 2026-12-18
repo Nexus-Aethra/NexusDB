@@ -23,7 +23,7 @@ use crate::file_at::FileAt;
 use crate::meta_cache::MetaCache;
 use crate::types::{
     BLOCK_SIZE, CHUNK_SIZE, DEFAULT_DB_ID, DbId, PAGE_SIZE, PAGES_PER_CHUNK, PID_ALIVE, PageKey,
-    PidLocation, pid_to_offset,
+    PidLocation, pages_per_chunk_for, pid_to_offset,
 };
 
 /// ⭐ DIAG: NLOG_DIAG=1 启用写入错位/加载追踪探针.
@@ -45,17 +45,21 @@ pub(crate) fn diag_enabled() -> bool {
 #[derive(Clone)]
 struct ChunkBuf {
     data: Box<[u8; CHUNK_SIZE]>,
+    /// Homogeneous runtime page size for this chunk.
+    page_size: u16,
     /// page_idx → vpid. `VPID_UNSET` = 未写 (vpid 0 是 META, 合法值不可作哨兵).
-    vpids: [u64; PAGES_PER_CHUNK],
+    vpids: Vec<u64>,
     /// 已写 page 数 (O(1) is_chunk_full).
-    page_count: u8,
+    page_count: u16,
 }
 
 /// vpids 数组的"未写"哨兵 (vpid 0 合法, 用 u64::MAX).
 const VPID_UNSET: u64 = u64::MAX;
 
 impl ChunkBuf {
-    fn new() -> Self {
+    fn new(page_size: usize) -> Self {
+        assert!(page_size >= PAGE_SIZE || page_size == 4 * 1024 || page_size == 8 * 1024);
+        let capacity = pages_per_chunk_for(page_size);
         Self {
             // ⭐ 修复: `Box::new([0u8; CHUNK_SIZE])` 会在栈上构造 1MB 数组再 memcpy 到堆,
             // 深层 async 调用链 (pager::submit → load_full_view → ChunkBuf::new) 内联叠加时
@@ -65,13 +69,18 @@ impl ChunkBuf {
                 .into_boxed_slice()
                 .try_into()
                 .expect("exact CHUNK_SIZE"),
-            vpids: [VPID_UNSET; PAGES_PER_CHUNK],
+            page_size: page_size as u16,
+            vpids: vec![VPID_UNSET; capacity],
             page_count: 0,
         }
     }
 
+    fn capacity(&self) -> usize {
+        self.vpids.len()
+    }
+
     /// 记录 page_idx 已写 (首次写时 page_count += 1).
-    fn mark_written(&mut self, page_idx: u8, vpid: u64) {
+    fn mark_written(&mut self, page_idx: u16, vpid: u64) {
         let i = page_idx as usize;
         if self.vpids[i] == VPID_UNSET {
             self.page_count += 1;
@@ -79,13 +88,12 @@ impl ChunkBuf {
         self.vpids[i] = vpid;
     }
 
-    /// 把 16KB page 写到 chunk 内 page_idx 位置 (caller 原始字节, 不写 header).
-    fn write_page(&mut self, page_idx: u8, data: &[u8; PAGE_SIZE]) {
-        debug_assert!((page_idx as usize) < PAGES_PER_CHUNK);
-        let off = page_idx as usize * PAGE_SIZE;
-        self.data[off..off + PAGE_SIZE].copy_from_slice(data);
-        // 无 vpid 信息的路径 (测试/底层写): 仍计入 page_count, vpid 置 0
-        // (只影响 drain_vpid_map 输出, 不影响数据).
+    /// 把 runtime-sized page 写到 chunk 内 page_idx 位置 (caller 原始字节, 不写 header).
+    fn write_page(&mut self, page_idx: u16, data: &[u8]) {
+        assert_eq!(data.len(), self.page_size as usize, "chunk/page size mismatch");
+        debug_assert!((page_idx as usize) < self.capacity());
+        let off = page_idx as usize * self.page_size as usize;
+        self.data[off..off + data.len()].copy_from_slice(data);
         let i = page_idx as usize;
         if self.vpids[i] == VPID_UNSET {
             self.page_count += 1;
@@ -114,10 +122,11 @@ impl ChunkBuf {
     ///   page header 由 caller 保证
     /// - **Internal page**: caller 调 `page_set_vpid(page, first_child)` 设置首个子节点
     /// - **Leaf/Meta page**: caller 可选调 `page_set_vpid`, 不设则 Pager 帮忙填
-    fn write_page_with_header(&mut self, page_idx: u8, vpid: u64, data: &[u8; PAGE_SIZE]) {
+    fn write_page_with_header(&mut self, page_idx: u16, vpid: u64, data: &[u8]) {
         use page::PageType;
-        debug_assert!((page_idx as usize) < PAGES_PER_CHUNK);
-        let off = page_idx as usize * PAGE_SIZE;
+        assert_eq!(data.len(), self.page_size as usize, "chunk/page size mismatch");
+        debug_assert!((page_idx as usize) < self.capacity());
+        let off = page_idx as usize * self.page_size as usize;
         // ⭐ DIAG: 检测 MetaPage 数据写入非 page_idx 0 (写入错位)
         if diag_enabled() && data[4] == PageType::Meta as u8 && page_idx != 0 {
             eprintln!(
@@ -127,7 +136,7 @@ impl ChunkBuf {
             );
         }
         // 完整 memcpy caller 字节 (含完整 [0..0x28] header)
-        self.data[off..off + PAGE_SIZE].copy_from_slice(data);
+        self.data[off..off + data.len()].copy_from_slice(data);
         // ⭐ 仅当 page_type != Internal 时, 自动覆盖 vpid 字段.
         // Internal page 的 vpid 字段被 page crate 复用作 first_child, 必须保留 caller 设置.
         let page_type_byte = self.data[off + 4];
@@ -138,7 +147,7 @@ impl ChunkBuf {
         // 统一在此计算. 这是页字节进入 chunk 缓冲的唯一入口, 因此所有写路径
         // (insert/update/split/COW/MetaPage) 都自动覆盖; 读路径在磁盘→内存
         // 边界上验证 (见 pager::read).
-        page::page_set_checksum(&mut self.data[off..off + PAGE_SIZE]);
+        page::page_set_checksum(&mut self.data[off..off + data.len()]);
         self.mark_written(page_idx, vpid);
     }
 }
@@ -175,12 +184,12 @@ impl FileBuf {
         self.chunks.get(chunk_idx as usize).and_then(|s| s.as_ref())
     }
 
-    fn slot_mut_or_insert(&mut self, chunk_idx: u8) -> &mut ChunkBuf {
+    fn slot_mut_or_insert(&mut self, chunk_idx: u8, page_size: usize) -> &mut ChunkBuf {
         let i = chunk_idx as usize;
         if self.chunks.len() <= i {
             self.chunks.resize_with(i + 1, || None);
         }
-        self.chunks[i].get_or_insert_with(ChunkBuf::new)
+        self.chunks[i].get_or_insert_with(|| ChunkBuf::new(page_size))
     }
 
     fn take(&mut self, chunk_idx: u8) -> Option<ChunkBuf> {
@@ -212,11 +221,12 @@ impl NowChunks {
         }
     }
 
-    /// 写一个 page 到指定 chunk/page_idx. 不存在的 chunk 自动创建 (lazy alloc).
-    pub fn write_page(&mut self, key: PageKey, page_idx: u8, data: [u8; PAGE_SIZE]) {
+    /// 写一个 runtime-sized page 到指定 chunk/page_idx. 不存在的 chunk 自动创建 (lazy alloc).
+    pub fn write_page(&mut self, key: PageKey, page_idx: u16, data: impl AsRef<[u8]>) {
+        let data = data.as_ref();
         self.file_mut_or_insert(key.file_id)
-            .slot_mut_or_insert(key.chunk_idx)
-            .write_page(page_idx, &data);
+            .slot_mut_or_insert(key.chunk_idx, data.len())
+            .write_page(page_idx, data);
     }
 
     /// ⭐ 写一个 page 同时记录 vpid (用于 flush 时构造 page header).
@@ -232,9 +242,9 @@ impl NowChunks {
     pub fn write_page_with_vpid(
         &mut self,
         key: PageKey,
-        page_idx: u8,
+        page_idx: u16,
         vpid: u64,
-        data: &[u8; PAGE_SIZE],
+        data: &[u8],
     ) {
         // ⭐ DIAG: 检测非 MetaPage 写入 chunk(0,0) page_idx=0 (覆写 MetaPage)
         if diag_enabled() && key.file_id == 0 && key.chunk_idx == 0 && page_idx == 0 && data[4] != 1
@@ -248,8 +258,15 @@ impl NowChunks {
             );
         }
         self.file_mut_or_insert(key.file_id)
-            .slot_mut_or_insert(key.chunk_idx)
+            .slot_mut_or_insert(key.chunk_idx, data.len())
             .write_page_with_header(page_idx, vpid, data);
+    }
+
+    /// Runtime page size recorded for a resident chunk.
+    pub fn chunk_page_size(&self, key: PageKey) -> Option<usize> {
+        self.file(key.file_id)
+            .and_then(|f| f.slot(key.chunk_idx))
+            .map(|c| c.page_size as usize)
     }
 
     /// ⭐ 读 peek: 返回 `Some(&[u8; CHUNK_SIZE])` if chunk 在 nowchunks 内存中, 否则 None.
@@ -286,7 +303,7 @@ impl NowChunks {
     ///
     /// ⭐ 数组化后 vpids 已内联在 ChunkBuf, take_chunk_box 后 chunk 已移除,
     /// 本方法对已 take 的 chunk 返回空 (兼容旧调用顺序: 先 take 后 drain).
-    pub fn drain_vpid_map_for_chunk(&mut self, key: PageKey) -> Vec<(u8, u64)> {
+    pub fn drain_vpid_map_for_chunk(&mut self, key: PageKey) -> Vec<(u16, u64)> {
         match self
             .files
             .iter()
@@ -298,7 +315,7 @@ impl NowChunks {
                 .iter()
                 .enumerate()
                 .filter(|(_, v)| **v != VPID_UNSET)
-                .map(|(i, v)| (i as u8, *v))
+                .map(|(i, v)| (i as u16, *v))
                 .collect(),
             None => Vec::new(),
         }
@@ -347,9 +364,11 @@ impl NowChunks {
             .map_or(0, |c| c.page_count as usize)
     }
 
-    /// 检查 chunk 是否已满 (>= PAGES_PER_CHUNK = 64).
+    /// Check whether a homogeneous chunk has filled all of its runtime slots.
     pub fn is_chunk_full(&self, key: PageKey) -> bool {
-        self.chunk_page_count(key) >= PAGES_PER_CHUNK
+        self.file(key.file_id)
+            .and_then(|f| f.slot(key.chunk_idx))
+            .is_some_and(|c| c.page_count as usize >= c.capacity())
     }
 
     /// 取走整个 chunk 的 owned bytes (兼容接口, 测试用).
@@ -362,25 +381,25 @@ impl NowChunks {
     /// 复用 chunk 的磁盘历史内容全部无效 (全死 + meta 已确认), submit 的
     /// 驻留兜底不应从 disk 加载旧死页视图 (否则 page_count 立刻满 →
     /// 新写无槽可用). 空 ChunkBuf 从零开始增量写.
-    pub fn insert_empty(&mut self, key: PageKey) {
+    pub fn insert_empty(&mut self, key: PageKey, page_size: usize) {
         let file = self.file_mut_or_insert(key.file_id);
         let idx = key.chunk_idx as usize;
         if file.chunks.len() <= idx {
             file.chunks.resize_with(idx + 1, || None);
         }
-        file.chunks[idx] = Some(ChunkBuf::new());
+        file.chunks[idx] = Some(ChunkBuf::new(page_size));
     }
 
     /// ⭐ reopen 兜底: 加载磁盘上半满 chunk 的完整视图, 供后续增量写.
     ///
     /// 扫描 64 个 page header (magic "LCBP" + vpid 字段) 重建 vpids/page_count,
     /// 保证 is_chunk_full 在 reopen 后仍正确 (否则该 chunk 永远不触发满 swap).
-    pub fn load_full_view(&mut self, key: PageKey, data: Vec<u8>) {
+    pub fn load_full_view(&mut self, key: PageKey, data: Vec<u8>, page_size: usize) {
         assert_eq!(data.len(), CHUNK_SIZE, "chunk bytes must be CHUNK_SIZE");
-        let mut buf = ChunkBuf::new();
+        let mut buf = ChunkBuf::new(page_size);
         buf.data.copy_from_slice(&data);
-        for i in 0..PAGES_PER_CHUNK {
-            let off = i * PAGE_SIZE;
+        for i in 0..buf.capacity() {
+            let off = i * page_size;
             // page 自描述: magic "LCBP" 判存在, vpid 在 [0x18..0x20]
             if &buf.data[off..off + 4] == b"LCBP" {
                 let vpid =
@@ -811,7 +830,7 @@ mod tests {
 
     #[test]
     fn chunk_buf_write_page_offset() {
-        let mut c = ChunkBuf::new();
+        let mut c = ChunkBuf::new(PAGE_SIZE);
         let data = [42u8; PAGE_SIZE];
         c.write_page(3, &data);
         assert_eq!(c.page_count, 1);

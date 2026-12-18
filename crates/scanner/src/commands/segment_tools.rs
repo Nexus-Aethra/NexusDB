@@ -588,7 +588,7 @@ pub fn resolve_table_entry(
     find_table_entry(shard, locate, *td_root, table).map(|(_, e)| e)
 }
 
-fn load_page(shard: &ShardDir, locate: &Locate, vpid: u64) -> Option<Box<[u8; PAGE_SIZE]>> {
+fn load_page(shard: &ShardDir, locate: &Locate, vpid: u64) -> Option<Box<[u8]>> {
     let coord = locate.resolve(vpid, Strategy::MateThenArithmetic).ok()?;
     match page_io::read_page(shard, coord) {
         page_io::PageRead::Ok(b) => Some(b),
@@ -826,7 +826,7 @@ fn write_page_in_place(
     shard: &ShardDir,
     locate: &Locate,
     vpid: u64,
-    page_bytes: &[u8; PAGE_SIZE],
+    page_bytes: &[u8],
 ) -> std::result::Result<(), String> {
     let coord = locate
         .resolve(vpid, Strategy::MateThenArithmetic)
@@ -860,7 +860,7 @@ fn hex_db_label(db: &str) -> String {
 type LeafKeyValue = (Vec<u8>, Vec<u8>);
 
 fn read_leaf_items(
-    page_bytes: &[u8; PAGE_SIZE],
+    page_bytes: &[u8],
 ) -> std::result::Result<Vec<LeafKeyValue>, String> {
     let free_off = page_free_off(page_bytes) as usize;
     let mut off = PAGE_HEADER_SIZE;
@@ -886,15 +886,16 @@ fn read_leaf_items(
 fn rebuild_leaf(
     vpid: u64,
     items: &[(Vec<u8>, Vec<u8>)],
-) -> std::result::Result<Box<[u8; PAGE_SIZE]>, String> {
-    let mut new_page = page::leaf_new();
+    page_size: usize,
+) -> std::result::Result<Box<[u8]>, String> {
+    let mut new_page = page::leaf_new_sized(page_size);
     page_set_vpid(&mut new_page, vpid);
     for (k, v) in items {
         page::leaf_insert(&mut new_page, k, v)
             .map_err(|e| format!("rebuild leaf vpid {vpid}: {e:?}"))?;
     }
     page::page_set_checksum(&mut new_page);
-    Ok(Box::new(new_page))
+    Ok(new_page.into_boxed_slice())
 }
 
 pub fn migrate_run<W: Write>(
@@ -1053,7 +1054,7 @@ pub fn migrate_run<W: Write>(
             if rewrite_err.is_some() {
                 break;
             }
-            match rebuild_leaf(leaf_vpid, &new_items) {
+            match rebuild_leaf(leaf_vpid, &new_items, entry.page_size as usize) {
                 Ok(new_page) => {
                     if let Err(e) = write_page_in_place(shard, &locate, leaf_vpid, &new_page) {
                         rewrite_err = Some(e);
@@ -1093,7 +1094,7 @@ pub fn migrate_run<W: Write>(
         let mut new_val = vec![0u8; 16];
         new_val[0..8].copy_from_slice(&entry.root_vpid.to_le_bytes());
         new_val[8] = 1; // TABLE_FORMAT_SEGMENT_V2
-        new_val[9..11].copy_from_slice(&(PAGE_SIZE as u16).to_le_bytes());
+        new_val[9..11].copy_from_slice(&(td_buf.len() as u16).to_le_bytes());
         let mut replaced = false;
         for (k, v) in td_items.iter_mut() {
             if k.as_slice() == table.as_bytes() {
@@ -1107,7 +1108,7 @@ pub fn migrate_run<W: Write>(
             errors += 1;
             continue;
         }
-        match rebuild_leaf(td_leaf_vpid, &td_items) {
+        match rebuild_leaf(td_leaf_vpid, &td_items, td_buf.len()) {
             Ok(new_page) => {
                 if let Err(e) = write_page_in_place(shard, &locate, td_leaf_vpid, &new_page) {
                     emit_bad(&mut out, globals, "MIGRATE", shard.id, &e)?;

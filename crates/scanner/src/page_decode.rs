@@ -18,6 +18,7 @@ use page::dump;
 use page::PageType;
 use page::{decode_item, Item, ItemKind};
 
+#[cfg(test)]
 use crate::page_io::PAGE_SIZE;
 
 /// All fields that any command might want from a page.
@@ -88,7 +89,7 @@ pub enum BadKind {
 impl PageReport {
     /// Decode a raw 16 KiB page. `expected_vpid` is the vpid the locator
     /// handed us; mismatches are recorded but not propagated.
-    pub fn decode(bytes: &[u8; PAGE_SIZE], expected_vpid: u64) -> Self {
+    pub fn decode(bytes: &[u8], expected_vpid: u64) -> Self {
         // 1. magic
         let magic_ok = bytes[0..4] == page::PAGE_MAGIC;
 
@@ -120,7 +121,7 @@ impl PageReport {
 
         // 6. free_off sanity (between header end and before footer)
         let free_off_in_range = free_off >= page::PAGE_HEADER_SIZE as u16
-            && free_off <= (PAGE_SIZE - page::PAGE_FOOTER_SIZE) as u16;
+            && free_off <= (bytes.len() - page::PAGE_FOOTER_SIZE) as u16;
 
         // 7. classify bad-ness
         let bad = if !magic_ok {
@@ -196,7 +197,7 @@ impl PageReport {
 /// item_byte_len)` pair on success. Reserved for callers that want to
 /// enumerate individual items without invoking the full `dump_*` text path.
 pub fn try_decode_item<'a>(
-    page: &'a [u8; PAGE_SIZE],
+    page: &'a [u8],
     item_offset: usize,
     kind: ItemKind,
 ) -> Option<(Item<'a>, usize)> {

@@ -19,7 +19,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::types::{DEFAULT_DB_ID, DbId, PAGE_SIZE, PageKey};
+use crate::types::{DEFAULT_DB_ID, DbId, PageKey, is_supported_page_size};
 
 // =====================================================================
 // ChunkKey: (db, file_id, chunk_idx) 标识一个 chunk (T12.9 per-db)
@@ -102,7 +102,8 @@ pub struct ChunkList {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct PageCacheKey {
     chunk: ChunkKey,
-    page_idx: u8,
+    page_idx: u16,
+    page_size: u16,
 }
 
 struct PageEntry {
@@ -115,11 +116,11 @@ struct PageEntry {
 /// page slots avoids promoting a chunk merely because one hot page was briefly
 /// evicted from the page tier.
 struct PromotionCandidate {
-    seen_pages: u64,
+    seen_pages: HashSet<u16>,
     last_seen_epoch: u64,
 }
 
-/// O(1) true LRU for the 16KiB tier.  Keeping this intrusive list here avoids
+/// O(1) true LRU for the runtime-sized page tier. Keeping this intrusive list here avoids
 /// a second cache owner and avoids `VecDeque::retain` on every page hit.
 struct PageLru {
     entries: HashMap<PageCacheKey, PageEntry>,
@@ -166,7 +167,8 @@ impl PageLru {
     }
 
     fn insert(&mut self, key: PageCacheKey, bytes: &[u8]) {
-        debug_assert_eq!(bytes.len(), PAGE_SIZE);
+        debug_assert!(is_supported_page_size(bytes.len()));
+        debug_assert_eq!(bytes.len(), key.page_size as usize);
         if self.capacity == 0 {
             return;
         }
@@ -180,7 +182,7 @@ impl PageLru {
         {
             self.remove(victim);
         }
-        let mut cached = vec![0u8; PAGE_SIZE].into_boxed_slice();
+        let mut cached = vec![0u8; bytes.len()].into_boxed_slice();
         cached.copy_from_slice(bytes);
         let old_head = self.most_recent;
         self.entries.insert(
@@ -241,10 +243,17 @@ impl PageLru {
     }
 
     fn remove_chunk(&mut self, chunk: ChunkKey) {
-        // A chunk has exactly 64 pages; bounded invalidation keeps the cache
-        // coherent when a newer stable chunk replaces the old one.
-        for page_idx in 0..64 {
-            self.remove(PageCacheKey { chunk, page_idx });
+        // Runtime chunks have 32..256 slots and may be reused with another
+        // page size. Remove exactly the keys that exist instead of assuming a
+        // fixed 64-slot address space.
+        let keys: Vec<PageCacheKey> = self
+            .entries
+            .keys()
+            .filter(|key| key.chunk == chunk)
+            .copied()
+            .collect();
+        for key in keys {
+            self.remove(key);
         }
     }
 }
@@ -266,20 +275,27 @@ impl ChunkList {
 
     /// Page-tier lookup.  The chunk and page tiers share one owner but have
     /// independent LRU chains because their eviction units differ by 64x.
-    pub fn peek_page(&mut self, key: PageKey, page_idx: u8) -> Option<&[u8]> {
+    pub fn peek_page(
+        &mut self,
+        key: PageKey,
+        page_idx: u16,
+        page_size: usize,
+    ) -> Option<&[u8]> {
         self.pages.get(PageCacheKey {
             chunk: key.into(),
             page_idx,
+            page_size: page_size as u16,
         })
     }
 
     /// Admit a page that paid a disk miss.  We do not promote every page from
     /// a chunk hit: that would turn scans into 16KiB allocations.
-    pub fn admit_page(&mut self, key: PageKey, page_idx: u8, bytes: &[u8]) {
+    pub fn admit_page(&mut self, key: PageKey, page_idx: u16, bytes: &[u8]) {
         self.pages.insert(
             PageCacheKey {
                 chunk: key.into(),
                 page_idx,
+                page_size: bytes.len() as u16,
             },
             bytes,
         );
@@ -287,10 +303,16 @@ impl ChunkList {
 
     /// Update a resident page after an in-place nowchunk overwrite.  Returns
     /// false for cold pages so random writes do not allocate cache frames.
-    pub fn refresh_page_if_present(&mut self, key: PageKey, page_idx: u8, bytes: &[u8]) -> bool {
+    pub fn refresh_page_if_present(
+        &mut self,
+        key: PageKey,
+        page_idx: u16,
+        bytes: &[u8],
+    ) -> bool {
         let page = PageCacheKey {
             chunk: key.into(),
             page_idx,
+            page_size: bytes.len() as u16,
         };
         if self.pages.entries.contains_key(&page) {
             self.pages.insert(page, bytes);
@@ -300,17 +322,18 @@ impl ChunkList {
         }
     }
 
-    pub fn invalidate_page(&mut self, key: PageKey, page_idx: u8) {
+    pub fn invalidate_page(&mut self, key: PageKey, page_idx: u16, page_size: usize) {
         self.pages.remove(PageCacheKey {
             chunk: key.into(),
             page_idx,
+            page_size: page_size as u16,
         });
     }
 
     /// Record a page-tier miss.  Candidate age is measured in intervening
     /// misses rather than wall time: an idle shard keeps useful locality
     /// evidence, while a busy random workload naturally ages it out.
-    pub fn note_page_miss(&mut self, key: PageKey, page_idx: u8) {
+    pub fn note_page_miss(&mut self, key: PageKey, page_idx: u16) {
         let chunk: ChunkKey = key.into();
         if self.map.contains_key(&chunk) || self.promotion_pending.contains(&chunk) {
             return;
@@ -339,15 +362,15 @@ impl ChunkList {
             .promotion_misses
             .entry(chunk)
             .or_insert(PromotionCandidate {
-                seen_pages: 0,
+                seen_pages: HashSet::new(),
                 last_seen_epoch: epoch,
             });
         if epoch.wrapping_sub(candidate.last_seen_epoch) > max_gap {
-            candidate.seen_pages = 0;
+            candidate.seen_pages.clear();
         }
-        candidate.seen_pages |= 1u64 << page_idx;
+        candidate.seen_pages.insert(page_idx);
         candidate.last_seen_epoch = epoch;
-        if candidate.seen_pages.count_ones() >= threshold as u32 {
+        if candidate.seen_pages.len() >= threshold as usize {
             self.promotion_misses.remove(&chunk);
             self.promotion_pending.insert(chunk);
             self.promotion_queue.push_back(chunk);
@@ -547,6 +570,7 @@ fn _rc_dummy() -> Rc<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::PAGE_SIZE;
 
     #[test]
     fn chunk_key_roundtrip_with_page_key() {
@@ -572,6 +596,7 @@ mod tests {
             }
             .into(),
             page_idx: 0,
+            page_size: PAGE_SIZE as u16,
         };
         let b = PageCacheKey {
             chunk: PageKey {
@@ -580,6 +605,7 @@ mod tests {
             }
             .into(),
             page_idx: 0,
+            page_size: PAGE_SIZE as u16,
         };
         let c = PageCacheKey {
             chunk: PageKey {
@@ -588,6 +614,7 @@ mod tests {
             }
             .into(),
             page_idx: 0,
+            page_size: PAGE_SIZE as u16,
         };
         let page = vec![7u8; PAGE_SIZE];
         pages.insert(a, &page);

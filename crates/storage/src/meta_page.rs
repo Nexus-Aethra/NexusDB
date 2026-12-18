@@ -41,6 +41,7 @@ use page::{
 };
 
 use crate::db_name_resolver::{DbNameResolver, RESOLVER_HEADER_SIZE};
+use crate::types::is_supported_page_size;
 
 // 重新导出 META_VPID / META_PID (来自 types.rs), 方便用户从 meta_page 模块直接拿
 pub use crate::types::{META_PID, META_VPID};
@@ -67,8 +68,10 @@ pub enum MetaError {
     AlreadyExists(String),
     #[error("non-utf8 db name")]
     NonUtf8Name,
-    #[error("db value should be 8 bytes, got {0}")]
+    #[error("db value should be 8 or 16 bytes, got {0}")]
     BadValueSize(usize),
+    #[error("unsupported db page size: {0}")]
+    UnsupportedPageSize(u16),
     #[error("page full, cannot add more dbs (max ~2000)")]
     PageFull,
 }
@@ -76,6 +79,54 @@ pub enum MetaError {
 impl From<page::PageError> for MetaError {
     fn from(e: page::PageError) -> Self {
         MetaError::PageDecode(format!("{:?}", e))
+    }
+}
+
+/// Legacy MetaPage db value: root vpid only.
+pub const DB_ENTRY_LEGACY_LEN: usize = 8;
+/// New MetaPage db value: root vpid(8) + page_size(2) + reserved(6).
+pub const DB_ENTRY_V2_LEN: usize = 16;
+
+/// Persisted per-db catalog entry. Page size is selected when the db is
+/// created and is immutable afterwards; legacy 8-byte entries mean 16 KiB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DbEntry {
+    pub root_vpid: u64,
+    pub page_size: u16,
+}
+
+impl DbEntry {
+    pub fn legacy(root_vpid: u64) -> Self {
+        Self { root_vpid, page_size: PAGE_SIZE as u16 }
+    }
+
+    pub fn new(root_vpid: u64, page_size: u16) -> Result<Self, MetaError> {
+        if !is_supported_page_size(page_size as usize) {
+            return Err(MetaError::UnsupportedPageSize(page_size));
+        }
+        Ok(Self { root_vpid, page_size })
+    }
+
+    pub fn encode(&self) -> [u8; DB_ENTRY_V2_LEN] {
+        let mut out = [0u8; DB_ENTRY_V2_LEN];
+        out[0..8].copy_from_slice(&self.root_vpid.to_le_bytes());
+        out[8..10].copy_from_slice(&self.page_size.to_le_bytes());
+        out
+    }
+
+    pub fn decode(value: &[u8]) -> Result<Self, MetaError> {
+        match value.len() {
+            DB_ENTRY_LEGACY_LEN => Ok(Self::legacy(
+                u64::from_le_bytes(value[..8].try_into().expect("8B")),
+            )),
+            DB_ENTRY_V2_LEN => {
+                let root_vpid = u64::from_le_bytes(value[0..8].try_into().expect("8B"));
+                let raw_size = u16::from_le_bytes(value[8..10].try_into().expect("2B"));
+                let page_size = if raw_size == 0 { PAGE_SIZE as u16 } else { raw_size };
+                Self::new(root_vpid, page_size)
+            }
+            n => Err(MetaError::BadValueSize(n)),
+        }
     }
 }
 
@@ -93,8 +144,8 @@ impl From<page::PageError> for MetaError {
 /// - `new_empty()` 创建一个空 MetaPage (b 树镜像空, page bytes 是初始空 leaf)
 /// - `load(&page)` 从已存在的 page 字节 (从 disk / pager) 解析
 pub struct MetaPage {
-    /// db_name (UTF-8) → table_dir_root_vpid (u64)
-    pub dbs: BTreeMap<String, u64>,
+    /// db_name (UTF-8) → root vpid + immutable page size.
+    pub dbs: BTreeMap<String, DbEntry>,
     /// ⭐ T12.14 db name ↔ DbId 双向映射, 持久化到 page 头部 [40..104]
     pub resolver: DbNameResolver,
     /// 底层 page 字节副本 (用于 flush 序列化)
@@ -182,13 +233,10 @@ impl MetaPage {
                         ));
                     }
                 } else {
-                    if item.value.len() != 8 {
-                        return Err(MetaError::BadValueSize(item.value.len()));
-                    }
-                    let vpid = u64::from_le_bytes(item.value[..8].try_into().unwrap());
+                    let entry = DbEntry::decode(item.value)?;
                     let name =
                         String::from_utf8(full_key.clone()).map_err(|_| MetaError::NonUtf8Name)?;
-                    dbs.insert(name, vpid);
+                    dbs.insert(name, entry);
                 }
                 prev_key = full_key;
                 off += n;
@@ -218,8 +266,8 @@ impl MetaPage {
         page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + RESOLVER_HEADER_SIZE]
             .copy_from_slice(&resolver_bytes);
         // 按 key 顺序插 (BTreeMap 已排序, 保证确定性)
-        for (name, &vpid) in &self.dbs {
-            leaf_insert(&mut *page, name.as_bytes(), &vpid.to_le_bytes())
+        for (name, entry) in &self.dbs {
+            leaf_insert(&mut page, name.as_bytes(), &entry.encode())
                 .expect("MetaPage flush: leaf_insert failed (page full?)");
         }
         page
@@ -227,6 +275,11 @@ impl MetaPage {
 
     /// 获取 db 对应的 table_dir_root_vpid.
     pub fn get_db(&self, name: &str) -> Option<u64> {
+        self.dbs.get(name).map(|entry| entry.root_vpid)
+    }
+
+    /// Full per-db entry, including its immutable page size.
+    pub fn get_db_entry(&self, name: &str) -> Option<DbEntry> {
         self.dbs.get(name).copied()
     }
 
@@ -234,14 +287,25 @@ impl MetaPage {
     ///
     /// ⭐ T12.14: 同时在 resolver 注册 name → DbId 映射.
     pub fn add_db(&mut self, name: &str, table_dir_root_vpid: u64) -> Result<(), MetaError> {
+        self.add_db_with_page_size(name, table_dir_root_vpid, PAGE_SIZE as u16)
+    }
+
+    /// Add a db with an explicit immutable page size.
+    pub fn add_db_with_page_size(
+        &mut self,
+        name: &str,
+        table_dir_root_vpid: u64,
+        page_size: u16,
+    ) -> Result<(), MetaError> {
         if self.dbs.contains_key(name) {
             return Err(MetaError::AlreadyExists(name.to_string()));
         }
+        let entry = DbEntry::new(table_dir_root_vpid, page_size)?;
         // 同步注册到 resolver
         self.resolver
             .get_or_create(name)
             .map_err(|e| MetaError::PageDecode(format!("resolver get_or_create: {:?}", e)))?;
-        self.dbs.insert(name.to_string(), table_dir_root_vpid);
+        self.dbs.insert(name.to_string(), entry);
         Ok(())
     }
 
@@ -254,7 +318,15 @@ impl MetaPage {
 
     /// 列出所有 db (按 name 升序, BTreeMap 顺序).
     pub fn list_dbs(&self) -> Vec<(String, u64)> {
-        self.dbs.iter().map(|(k, v)| (k.clone(), *v)).collect()
+        self.dbs
+            .iter()
+            .map(|(name, entry)| (name.clone(), entry.root_vpid))
+            .collect()
+    }
+
+    /// Full entries in deterministic db-name order.
+    pub fn list_db_entries(&self) -> Vec<(String, DbEntry)> {
+        self.dbs.iter().map(|(name, entry)| (name.clone(), *entry)).collect()
     }
 
     /// db 总数.
@@ -278,8 +350,8 @@ impl MetaPage {
     }
 
     /// 当前持有的 page 字节 (调试 / 测试用).
-    pub fn page_bytes(&self) -> &[u8; PAGE_SIZE] {
-        &self.page_buf
+    pub fn page_bytes(&self) -> &[u8] {
+        self.page_buf.as_bytes()
     }
 }
 
@@ -429,9 +501,36 @@ mod tests {
         // 1 个 cp 段, 包含哨兵 + 1 db = 2 items
         assert_eq!(idx.segments.len(), 1);
         assert_eq!(idx.segments[0].item_count, 2);
-        // 用 leaf_get 验证能拿回 vpid
+        // 用 leaf_get 验证能拿回 16B db entry (root + page_size).
         let v = leaf_get(&page[..], b"default").unwrap();
-        assert_eq!(v, 1u64.to_le_bytes().to_vec());
+        assert_eq!(v, DbEntry::legacy(1).encode().to_vec());
+    }
+
+    #[test]
+    fn db_entry_roundtrip_preserves_each_page_size() {
+        for page_size in crate::table_directory::SUPPORTED_PAGE_SIZES {
+            let mut meta = MetaPage::new_empty();
+            meta.add_db_with_page_size("db", 42, *page_size).unwrap();
+            let loaded = MetaPage::load(meta.flush().as_bytes()).unwrap();
+            assert_eq!(
+                loaded.get_db_entry("db"),
+                Some(DbEntry { root_vpid: 42, page_size: *page_size })
+            );
+        }
+    }
+
+    #[test]
+    fn meta_page_load_accepts_legacy_8b_db_value() {
+        let mut page = leaf_new_with_vpid(META_VPID);
+        let resolver = DbNameResolver::new();
+        page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + RESOLVER_HEADER_SIZE]
+            .copy_from_slice(&resolver.serialize());
+        leaf_insert(&mut page, b"legacy", &77u64.to_le_bytes()).unwrap();
+        let loaded = MetaPage::load(&page).unwrap();
+        assert_eq!(
+            loaded.get_db_entry("legacy"),
+            Some(DbEntry { root_vpid: 77, page_size: PAGE_SIZE as u16 })
+        );
     }
 
     #[test]

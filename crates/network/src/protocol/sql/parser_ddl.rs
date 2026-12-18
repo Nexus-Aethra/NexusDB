@@ -179,10 +179,26 @@ pub(crate) fn parse_create(p: &mut P) -> Result<SqlStmt, String> {
         return Ok(SqlStmt::DdlStub);
     }
     if p.try_kw("DATABASE") {
-        // ⭐ PG 兼容: CREATE DATABASE name — 真实建库 (worker 走 shard 2PC)
+        // ⭐ PG 兼容: CREATE DATABASE name [PAGE_SIZE=n] — 真实建库 (worker 走 shard 2PC)
         let name = p.ident()?;
+        let mut page_size = None;
+        if p.try_kw("PAGE_SIZE") {
+            if p.peek() == Some(&Tok::Eq) {
+                let _ = p.next()?;
+            }
+            let n = match p.next()? {
+                Tok::Num(n) => n
+                    .parse::<u16>()
+                    .map_err(|_| format!("bad page size: {n}"))?,
+                other => return Err(format!("expected page size number, got {other:?}")),
+            };
+            if !storage::SUPPORTED_PAGE_SIZES.contains(&n) {
+                return Err(format!("unsupported page size: {n}"));
+            }
+            page_size = Some(n);
+        }
         p.done()?;
-        return Ok(SqlStmt::CreateDb { name });
+        return Ok(SqlStmt::CreateDb { name, page_size });
     }
     if p.try_kw("SEQUENCE") || p.try_kw("TYPE") {
         return Ok(SqlStmt::DdlStub);

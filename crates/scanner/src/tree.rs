@@ -36,7 +36,9 @@ use page::{decode_item, page_vpid, PageType};
 
 use crate::dir::ShardDir;
 use crate::page_decode::BadKind;
-use crate::page_io::{self, PAGE_SIZE};
+use crate::page_io;
+#[cfg(test)]
+use crate::page_io::PAGE_SIZE;
 use crate::pid::{DiskCoord, Locate};
 
 /// One page visit during a tree walk.
@@ -233,7 +235,7 @@ fn do_in_order<F>(
             return;
         }
     };
-    let page_bytes: &[u8] = &*buf;
+    let page_bytes: &[u8] = &buf;
     let pt = page::page_type(page_bytes);
     match pt {
         PageType::Leaf => {
@@ -435,7 +437,7 @@ fn read_node(shard: &ShardDir, locate: &Locate, vpid: u64) -> TreeNode {
     }
 }
 
-fn read_buf(shard: &ShardDir, locate: &Locate, vpid: u64) -> Option<Box<[u8; PAGE_SIZE]>> {
+fn read_buf(shard: &ShardDir, locate: &Locate, vpid: u64) -> Option<Box<[u8]>> {
     let coord = locate
         .resolve(vpid, crate::pid::Strategy::MateThenArithmetic)
         .ok()?;
@@ -460,7 +462,7 @@ fn page_read_reason(r: &page_io::PageRead) -> String {
 
 /// Enumerate every child_vpid out of an internal page, in insertion order,
 /// skipping the sentinel at offset 0.
-fn iter_internal_children(buf: &[u8; PAGE_SIZE]) -> Vec<u64> {
+fn iter_internal_children(buf: &[u8]) -> Vec<u64> {
     let mut out = Vec::new();
     // ⭐ 2026-10-17 (审计新 P1-19): internal 页的最左子树 (keys < 首个
     // separator) 的 child 存在**页头 vpid 字段**, 不在任何 item 里

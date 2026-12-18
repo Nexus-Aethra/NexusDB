@@ -110,14 +110,59 @@ impl From<IoBackend> for IoBackendConfig {
     }
 }
 
-/// Page 固定大小, 来自 page crate (16 KiB).
-pub use page::PAGE_SIZE;
+/// Legacy/default page size and supported runtime sizes.
+pub use page::{PAGE_SIZE, is_supported_page_size};
 
 /// Block / Chunk / Mate 容量 (来自 DESIGN §4.3.1).
 pub const CHUNK_SIZE: usize = 1024 * 1024; // 1 MiB
 pub const BLOCK_SIZE: usize = 10 * CHUNK_SIZE; // 10 MiB
 pub const CHUNKS_PER_BLOCK: usize = 10;
+/// Legacy 16 KiB pages per chunk. Runtime code should use
+/// [`pages_per_chunk_for`] with the page size carried by a `PidLocation`.
 pub const PAGES_PER_CHUNK: usize = CHUNK_SIZE / PAGE_SIZE; // 64
+
+/// Number of slots in a homogeneous chunk for a given page size.
+pub const fn pages_per_chunk_for(page_size: usize) -> usize {
+    CHUNK_SIZE / page_size
+}
+
+/// `PidLocation.flags` bits 4..5 carry the runtime page-size code.  Code 0 is
+/// deliberately 16 KiB so all legacy `PID_ALIVE` pids keep their old meaning.
+pub const PID_SIZE_SHIFT: u8 = 4;
+pub const PID_SIZE_MASK: u8 = 0b0011_0000;
+pub const PID_SIZE_16K: u8 = 0;
+pub const PID_SIZE_4K: u8 = 1;
+pub const PID_SIZE_8K: u8 = 2;
+pub const PID_SIZE_32K: u8 = 3;
+
+/// Map a supported page size to its compact `PidLocation` code.
+pub const fn pid_size_code(page_size: usize) -> Option<u8> {
+    match page_size {
+        16_384 => Some(PID_SIZE_16K),
+        4_096 => Some(PID_SIZE_4K),
+        8_192 => Some(PID_SIZE_8K),
+        32_768 => Some(PID_SIZE_32K),
+        _ => None,
+    }
+}
+
+/// Decode the page size carried by a `PidLocation`.
+pub fn pid_page_size(pid: &PidLocation) -> usize {
+    match (pid.flags() & PID_SIZE_MASK) >> PID_SIZE_SHIFT {
+        PID_SIZE_4K => 4 * 1024,
+        PID_SIZE_8K => 8 * 1024,
+        PID_SIZE_32K => 32 * 1024,
+        _ => PAGE_SIZE,
+    }
+}
+
+/// Replace only the page-size bits, preserving ALIVE/IN_TXN/DIRTY/FREED.
+pub fn pid_with_page_size(mut pid: PidLocation, page_size: usize) -> PidLocation {
+    let code = pid_size_code(page_size).expect("unsupported page size");
+    let flags = (pid.flags() & !PID_SIZE_MASK) | (code << PID_SIZE_SHIFT);
+    pid.flags = flags;
+    pid
+}
 
 /// MetaCache 容量 (来自 DESIGN §4.3.4).
 pub const MATE_CACHE_SIZE: usize = 10 * 1024 * 1024; // 10 MiB
@@ -160,7 +205,7 @@ const _: [(); 16] = [(); std::mem::size_of::<VpidLogEntry>()];
 pub fn pid_to_offset(pid: &PidLocation) -> u64 {
     let block_off = (pid.file_id() as u64) * BLOCK_SIZE as u64;
     let chunk_off = (pid.chunk_idx() as u64) * CHUNK_SIZE as u64;
-    let page_off = (pid.page_idx() as u64) * PAGE_SIZE as u64;
+    let page_off = (pid.page_idx() as u64) * pid_page_size(pid) as u64;
     block_off + chunk_off + page_off
 }
 
@@ -171,9 +216,10 @@ pub fn pid_to_offset(pid: &PidLocation) -> u64 {
 /// 截断**并寻址到错误页 (静默数据损坏), 且截断值 >= 64 时
 /// `chunk_bytes[off..off+PAGE_SIZE]` 直接切片越界 panic.
 /// 调用方应将 `None` 转为显式 IO 错误.
-pub fn pid_page_idx_checked(pid: &PidLocation) -> Option<u8> {
+pub fn pid_page_idx_checked(pid: &PidLocation) -> Option<u16> {
     let v = pid.page_idx();
-    (v < PAGES_PER_CHUNK as u16).then_some(v as u8)
+    let capacity = pages_per_chunk_for(pid_page_size(pid)) as u16;
+    (v < capacity).then_some(v)
 }
 
 /// chunk 边界向下取整 (找到该 pid 所在 chunk 的起始 byte 偏移).
@@ -187,7 +233,17 @@ pub fn pid_to_chunk_offset(pid: &PidLocation) -> u64 {
 
 /// 反向: 给 file_id + chunk_idx + page_idx → PidLocation (默认 ALIVE flag).
 pub fn offset_to_pid(file_id: u32, chunk_idx: u8, page_idx: u16) -> PidLocation {
-    PidLocation::from_bytes(&[
+    offset_to_pid_sized(file_id, chunk_idx, page_idx, PAGE_SIZE)
+}
+
+/// Reverse coordinate constructor carrying an explicit runtime page size.
+pub fn offset_to_pid_sized(
+    file_id: u32,
+    chunk_idx: u8,
+    page_idx: u16,
+    page_size: usize,
+) -> PidLocation {
+    let pid = PidLocation::from_bytes(&[
         (file_id & 0xFF) as u8,
         ((file_id >> 8) & 0xFF) as u8,
         ((file_id >> 16) & 0xFF) as u8,
@@ -196,7 +252,8 @@ pub fn offset_to_pid(file_id: u32, chunk_idx: u8, page_idx: u16) -> PidLocation 
         (page_idx & 0xFF) as u8,
         ((page_idx >> 8) & 0xFF) as u8,
         PID_ALIVE,
-    ])
+    ]);
+    pid_with_page_size(pid, page_size)
 }
 
 /// PidLocation 的字节序工具, 集中在此方便 T11 polish 改 layout.
@@ -330,6 +387,28 @@ mod types_tests {
     #[test]
     fn vpid_log_entry_is_16_bytes() {
         assert_eq!(std::mem::size_of::<VpidLogEntry>(), 16);
+    }
+
+    #[test]
+    fn runtime_page_size_codes_offsets_and_bounds() {
+        for page_size in [4096usize, 8192, 16384, 32768] {
+            let capacity = pages_per_chunk_for(page_size);
+            let last = offset_to_pid_sized(2, 3, (capacity - 1) as u16, page_size);
+            assert_eq!(pid_page_size(&last), page_size);
+            assert_eq!(pid_page_idx_checked(&last), Some((capacity - 1) as u16));
+            assert_eq!(
+                pid_to_offset(&last),
+                2 * BLOCK_SIZE as u64 + 3 * CHUNK_SIZE as u64
+                    + (capacity - 1) as u64 * page_size as u64
+            );
+            let overflow = offset_to_pid_sized(2, 3, capacity as u16, page_size);
+            assert_eq!(pid_page_idx_checked(&overflow), None);
+        }
+        let legacy = PidLocation { file_id: 0, chunk_idx: 0, page_idx: 1, flags: PID_ALIVE };
+        assert_eq!(pid_page_size(&legacy), PAGE_SIZE);
+        let flagged = pid_with_page_size(legacy, 8192);
+        assert_eq!(flagged.flags() & PID_ALIVE, PID_ALIVE);
+        assert_eq!(pid_page_size(&flagged), 8192);
     }
 
     #[test]

@@ -6,7 +6,7 @@ use std::io::Write;
 use crate::cli::Globals;
 use crate::dir;
 use crate::error::Result;
-use crate::meta::{TableDirEntry, list_table_dir_entries};
+use crate::meta::{DbEntry, TableDirEntry, decode_meta_entries, list_table_dir_entries};
 use crate::output::{
     format_vpid, human_header, human_row, human_summary, json_row, ColumnName, HumanRow, JsonObject,
 };
@@ -15,7 +15,7 @@ use crate::page_io;
 use crate::pid::Locate;
 
 /// (shard, 该 shard 的 (db, table, root_vpid) 列表).
-type ShardTables<'a> = Vec<(&'a dir::ShardDir, Vec<(String, TableDirEntry)>)>;
+type ShardTables<'a> = Vec<(&'a dir::ShardDir, Vec<(String, u16, TableDirEntry)>)>;
 
 pub fn run<W: Write>(globals: &Globals, mut out: W) -> Result<u8> {
     let layout = dir::inspect(&globals.dir)?;
@@ -49,8 +49,8 @@ pub fn run<W: Write>(globals: &Globals, mut out: W) -> Result<u8> {
             Err(_) => None,
         };
 
-        let dbs: Vec<(String, u64)> = match meta_table_dir {
-            Some(buf) => match crate::meta::decode_meta_page(&buf) {
+        let dbs: Vec<DbEntry> = match meta_table_dir {
+            Some(buf) => match decode_meta_entries(&buf) {
                 Ok(v) => v,
                 Err(e) => {
                     write_bad_meta_page(&mut out, globals, shard.id, 0, &e.to_string())?;
@@ -64,10 +64,12 @@ pub fn run<W: Write>(globals: &Globals, mut out: W) -> Result<u8> {
         };
 
         // 2. For each db, read its table_dir root and list tables.
-        let mut tables: Vec<(String, TableDirEntry)> = Vec::new(); // (db, table entry)
-        for (db, table_dir_vpid) in &dbs {
+        let mut tables: Vec<(String, u16, TableDirEntry)> = Vec::new(); // (db, db_page_size, entry)
+        for db_entry in &dbs {
+            let db = &db_entry.name;
+            let table_dir_vpid = db_entry.root_vpid;
             let coord =
-                match locate.resolve(*table_dir_vpid, crate::pid::Strategy::MateThenArithmetic) {
+                match locate.resolve(table_dir_vpid, crate::pid::Strategy::MateThenArithmetic) {
                     Ok(c) => c,
                     Err(e) => {
                         write_bad_table_dir(
@@ -75,7 +77,7 @@ pub fn run<W: Write>(globals: &Globals, mut out: W) -> Result<u8> {
                             globals,
                             shard.id,
                             db,
-                            *table_dir_vpid,
+                            table_dir_vpid,
                             &e.to_string(),
                         )?;
                         continue;
@@ -89,7 +91,7 @@ pub fn run<W: Write>(globals: &Globals, mut out: W) -> Result<u8> {
                         globals,
                         shard.id,
                         db,
-                        *table_dir_vpid,
+                        table_dir_vpid,
                         &other,
                     )?;
                     continue;
@@ -98,7 +100,7 @@ pub fn run<W: Write>(globals: &Globals, mut out: W) -> Result<u8> {
             match list_table_dir_entries(&buf) {
                 Ok(t) => {
                     for entry in t {
-                        tables.push((db.clone(), entry));
+                        tables.push((db.clone(), db_entry.page_size, entry));
                     }
                 }
                 Err(e) => {
@@ -107,7 +109,7 @@ pub fn run<W: Write>(globals: &Globals, mut out: W) -> Result<u8> {
                         globals,
                         shard.id,
                         db,
-                        *table_dir_vpid,
+                        table_dir_vpid,
                         &e.to_string(),
                     )?;
                 }
@@ -135,12 +137,13 @@ pub fn run<W: Write>(globals: &Globals, mut out: W) -> Result<u8> {
                 "root_vpid",
                 "root_type",
                 "format",
+                "db_page_size",
                 "page_size",
             ];
             human_header(&mut out, columns)?;
             for (shard, tables) in &per_shard {
                 let locate = Locate::open_with_override(shard, globals.block_file_id_override)?;
-                for (db, entry) in tables {
+                for (db, db_page_size, entry) in tables {
                     let root_vpid = entry.root_vpid;
                     let coord =
                         locate.resolve(root_vpid, crate::pid::Strategy::MateThenArithmetic)?;
@@ -160,6 +163,7 @@ pub fn run<W: Write>(globals: &Globals, mut out: W) -> Result<u8> {
                         .field(format_vpid(root_vpid, globals.hex_vpid))
                         .field(root_type)
                         .field(entry.format_name())
+                        .field(db_page_size.to_string())
                         .field(entry.page_size.to_string());
                     human_row(&mut out, &row)?;
                 }
@@ -168,7 +172,7 @@ pub fn run<W: Write>(globals: &Globals, mut out: W) -> Result<u8> {
         crate::output::OutputMode::Json => {
             for (shard, tables) in &per_shard {
                 let locate = Locate::open_with_override(shard, globals.block_file_id_override)?;
-                for (db, entry) in tables {
+                for (db, db_page_size, entry) in tables {
                     let root_vpid = entry.root_vpid;
                     let coord =
                         locate.resolve(root_vpid, crate::pid::Strategy::MateThenArithmetic)?;
@@ -189,6 +193,7 @@ pub fn run<W: Write>(globals: &Globals, mut out: W) -> Result<u8> {
                                 .unwrap_or_else(|| "?".to_string()),
                         )
                         .field("format", entry.format_name())
+                        .field("db_page_size", *db_page_size as u64)
                         .field("page_size", entry.page_size as u64);
                     json_row(&mut out, &obj)?;
                 }

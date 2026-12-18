@@ -89,7 +89,7 @@ pub enum ShardRequest {
         reply: ReplySender,
     },
     /// 在本 shard 创建 db (MVP: 单 shard, 未来 T14 改 2PC 跨 shard).
-    CreateDb { db: String, reply: ReplySender },
+    CreateDb { db: String, page_size: u16, reply: ReplySender },
     /// ⭐ D2 (分库): 读本 shard 的 (DbId, name) 全表 — DbDirView 初始化/刷新用.
     ListDbsWithIds { reply: ReplySender },
     /// ⭐ Q5 (SQL 索引): 设置表 schema (序列化字节) — ShardManager 顺序
@@ -106,6 +106,7 @@ pub enum ShardRequest {
     /// 2PC Prepare: 准备创建 db (尝试执行, 失败可回滚).
     PrepareCreateDb {
         db: String,
+        page_size: u16,
         txn_id: TxnId,
         reply: ReplySender,
     },
@@ -128,7 +129,7 @@ pub enum ShardRequest {
         table: String,
         /// 显式存储格式 (None = 使用 shard 默认表格式).
         format: Option<storage::TableFormat>,
-        /// 显式页大小 (None = 默认 16 KiB).
+        /// 显式页大小 (None = 继承所属 DB 的页大小).
         page_size: Option<u16>,
         txn_id: TxnId,
         reply: ReplySender,
@@ -781,7 +782,7 @@ pub enum BatchOp {
         bytes: Vec<u8>,
         /// CREATE TABLE 可显式指定存储格式；ALTER TABLE 等既有表传 None.
         format: Option<storage::TableFormat>,
-        /// CREATE TABLE 可显式指定页大小；None = 默认 16 KiB.
+        /// CREATE TABLE 可显式指定页大小；None = 继承所属 DB 的页大小。
         page_size: Option<u16>,
     },
     /// ⭐ X2: 读表 schema 字节 (worker 缓存 miss 时定向 shard 0). 回 GetValue.

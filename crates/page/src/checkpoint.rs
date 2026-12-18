@@ -19,7 +19,11 @@
 //!
 //! 段大小 ≤ MAX_PER_CHECKPOINT (32),顺序扫描 O(32) = O(1).
 
-use crate::header::CHECKPOINT_AREA_END;
+use crate::header::PAGE_FOOTER_SIZE;
+
+fn checkpoint_area_end(page: &[u8]) -> usize {
+    page.len().saturating_sub(PAGE_FOOTER_SIZE)
+}
 
 /// Checkpoint index 固定字节数: item_count + first_item_off.
 pub const CHECKPOINT_SIZE: usize = 4;
@@ -65,7 +69,7 @@ pub fn checkpoint_area_size(checkpoint_count: usize) -> usize {
 
 /// 读 cp header.
 pub fn read_checkpoint_header(page: &[u8]) -> (CheckpointHeader, usize) {
-    let hdr_off = CHECKPOINT_AREA_END - CHECKPOINT_HEADER_SIZE;
+    let hdr_off = checkpoint_area_end(page) - CHECKPOINT_HEADER_SIZE;
     let hdr = CheckpointHeader {
         checkpoint_count: u16::from_le_bytes(page[hdr_off..hdr_off + 2].try_into().unwrap()),
         min_per_cp: u16::from_le_bytes(page[hdr_off + 2..hdr_off + 4].try_into().unwrap()),
@@ -77,7 +81,7 @@ pub fn read_checkpoint_header(page: &[u8]) -> (CheckpointHeader, usize) {
 
 /// 写 cp header.
 pub fn write_checkpoint_header(page: &mut [u8], hdr: CheckpointHeader) {
-    let hdr_off = CHECKPOINT_AREA_END - CHECKPOINT_HEADER_SIZE;
+    let hdr_off = checkpoint_area_end(page) - CHECKPOINT_HEADER_SIZE;
     page[hdr_off..hdr_off + 2].copy_from_slice(&hdr.checkpoint_count.to_le_bytes());
     page[hdr_off + 2..hdr_off + 4].copy_from_slice(&hdr.min_per_cp.to_le_bytes());
     page[hdr_off + 4..hdr_off + 6].copy_from_slice(&hdr.max_per_cp.to_le_bytes());
@@ -91,7 +95,7 @@ pub fn write_checkpoint_header(page: &mut [u8], hdr: CheckpointHeader) {
 /// (`PageIndex::load`) 已校验 cp_count 容量上界, 这里兜底返回空 entry
 /// 而非 panic.
 pub fn read_checkpoint(page: &[u8], i: usize) -> Checkpoint {
-    let hdr_off = CHECKPOINT_AREA_END - CHECKPOINT_HEADER_SIZE;
+    let hdr_off = checkpoint_area_end(page) - CHECKPOINT_HEADER_SIZE;
     let over = (i + 1).checked_mul(CHECKPOINT_SIZE);
     let data_start = match over.and_then(|o| hdr_off.checked_sub(o)) {
         Some(d) => d,
@@ -112,7 +116,7 @@ pub fn read_checkpoint(page: &[u8], i: usize) -> Checkpoint {
 
 /// 写第 i 个 cp index entry.
 pub fn write_checkpoint(page: &mut [u8], i: usize, cp: Checkpoint) {
-    let hdr_off = CHECKPOINT_AREA_END - CHECKPOINT_HEADER_SIZE;
+    let hdr_off = checkpoint_area_end(page) - CHECKPOINT_HEADER_SIZE;
     let data_start = hdr_off - (i + 1) * CHECKPOINT_SIZE;
     page[data_start..data_start + 2].copy_from_slice(&cp.item_count.to_le_bytes());
     page[data_start + 2..data_start + 4].copy_from_slice(&cp.first_item_off.to_le_bytes());

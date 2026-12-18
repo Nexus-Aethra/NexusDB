@@ -13,7 +13,7 @@ fn pid_page_idx_checked_bounds() {
         b[7] = 0x01; // ALIVE
         assert_eq!(
             pid_page_idx_checked(&PidLocation::from_bytes(&b)),
-            Some(p as u8),
+            Some(p),
             "page_idx={p} 应合法"
         );
     }

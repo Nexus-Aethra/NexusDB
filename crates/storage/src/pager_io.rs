@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use crate::file_at::FileAt;
 #[cfg(target_os = "linux")]
 use crate::page_pool::RegisteredBufPool;
-use crate::types::{CHUNK_SIZE, IoBackend, IoBackendConfig, PAGE_SIZE, PageKey};
+use crate::types::{CHUNK_SIZE, IoBackend, IoBackendConfig, PageKey};
 
 /// ⭐ Pager 异步 IO 抽象 (T17).
 ///
@@ -43,9 +43,9 @@ pub trait PagerIoBackend: std::fmt::Debug {
     /// 读 1MB chunk 从 `path[off..off+CHUNK_SIZE]`. 返回填充的 vec.
     async fn read_chunk(&self, path: &Path, off: u64) -> io::Result<Vec<u8>>;
 
-    /// Read a single 16KiB page.  Point reads use this to avoid allocating and
-    /// copying a whole 1MiB chunk on a clean-cache miss.
-    async fn read_page(&self, path: &Path, off: u64) -> io::Result<Vec<u8>>;
+    /// Read one runtime-sized page. Point reads avoid allocating/copying a
+    /// whole 1MiB chunk on a clean-cache miss.
+    async fn read_page(&self, path: &Path, off: u64, len: usize) -> io::Result<Vec<u8>>;
 
     /// 写 1MB chunk 到 `path[off..off+data.len()]`.
     async fn write_chunk(&self, path: &Path, off: u64, data: &[u8]) -> io::Result<()>;
@@ -73,9 +73,9 @@ impl PagerIoBackend for StdFsBackend {
         Ok(buf)
     }
 
-    async fn read_page(&self, path: &Path, off: u64) -> io::Result<Vec<u8>> {
+    async fn read_page(&self, path: &Path, off: u64, len: usize) -> io::Result<Vec<u8>> {
         let f = File::open(path)?;
-        let mut buf = vec![0u8; PAGE_SIZE];
+        let mut buf = vec![0u8; len];
         f.read_exact_at(&mut buf, off)?;
         Ok(buf)
     }
@@ -348,23 +348,22 @@ impl PagerIoBackend for IoUringBackend {
         Ok(buf)
     }
 
-    async fn read_page(&self, path: &Path, off: u64) -> io::Result<Vec<u8>> {
+    async fn read_page(&self, path: &Path, off: u64, len: usize) -> io::Result<Vec<u8>> {
         // The registered buffers are 1MiB and O_DIRECT requires stricter
-        // alignment.  Keep those configurations on the established chunk
-        // path; ordinary io_uring point reads use a compact 16KiB buffer.
+        // alignment. Keep those configurations on the established chunk path.
         if self.o_direct {
             let chunk_off = off / CHUNK_SIZE as u64 * CHUNK_SIZE as u64;
             let page_off = (off - chunk_off) as usize;
             let chunk = self.read_chunk(path, chunk_off).await?;
-            return Ok(chunk[page_off..page_off + PAGE_SIZE].to_vec());
+            return Ok(chunk[page_off..page_off + len].to_vec());
         }
         let f = self.open_file(path, false)?;
-        let mut buf = vec![0u8; PAGE_SIZE];
+        let mut buf = vec![0u8; len];
         let n = scheduler::io_ops::read(f.as_raw_fd(), &mut buf, off).await?;
-        if n != PAGE_SIZE {
+        if n != len {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                format!("io_uring page read short: {} of {}", n, PAGE_SIZE),
+                format!("io_uring page read short: {} of {}", n, len),
             ));
         }
         Ok(buf)
@@ -635,8 +634,8 @@ impl PagerIoBackend for IoUringBackend {
     async fn read_chunk(&self, path: &Path, off: u64) -> io::Result<Vec<u8>> {
         self.0.read_chunk(path, off).await
     }
-    async fn read_page(&self, path: &Path, off: u64) -> io::Result<Vec<u8>> {
-        self.0.read_page(path, off).await
+    async fn read_page(&self, path: &Path, off: u64, len: usize) -> io::Result<Vec<u8>> {
+        self.0.read_page(path, off, len).await
     }
     async fn write_chunk(&self, path: &Path, off: u64, data: &[u8]) -> io::Result<()> {
         self.0.write_chunk(path, off, data).await
@@ -697,18 +696,19 @@ impl PagerIo {
         }
     }
 
-    /// Read one physical page by chunk key and page index.
+    /// Read one physical page by chunk key, slot index and runtime page size.
     pub async fn read_page(
         &self,
         block_dir: &Path,
         key: PageKey,
-        page_idx: u8,
+        page_idx: u16,
+        page_size: usize,
     ) -> io::Result<Vec<u8>> {
         let path = self.block_path(block_dir, key.file_id);
-        let off = key.chunk_idx as u64 * CHUNK_SIZE as u64 + page_idx as u64 * PAGE_SIZE as u64;
+        let off = key.chunk_idx as u64 * CHUNK_SIZE as u64 + page_idx as u64 * page_size as u64;
         match self {
-            PagerIo::StdFs(b) => b.read_page(&path, off).await,
-            PagerIo::IoUring(b) => b.read_page(&path, off).await,
+            PagerIo::StdFs(b) => b.read_page(&path, off, page_size).await,
+            PagerIo::IoUring(b) => b.read_page(&path, off, page_size).await,
         }
     }
 
@@ -804,24 +804,26 @@ impl PagerIo {
         }
     }
 
-    /// ⭐ G2: 同 chunk 的 N 个 page (16KB 粒度) 批量写 + 单次 fsync.
+    /// ⭐ G2: 同 chunk 的 N 个 runtime-sized page 批量写 + 单次 fsync.
     ///
     /// compact 死槽填充专用: 只写 dst chunk 的死页槽位, 活页不动 —
-    /// crash 半写死槽无害 (meta 未指向). off = chunk×1MB + page×16KB.
+    /// crash 半写死槽无害 (meta 未指向). Page size is taken from the first
+    /// item; homogeneous-chunk invariant guarantees all items match.
     pub async fn write_pages_batch(
         &self,
         block_dir: &Path,
         key: PageKey,
-        items: &[(u8, &[u8])], // (page_idx, 16KB page 字节)
+        items: &[(u16, &[u8])],
     ) -> io::Result<()> {
         if items.is_empty() {
             return Ok(());
         }
+        let page_size = items[0].1.len();
         let path = self.block_path(block_dir, key.file_id);
         let base = (key.chunk_idx as u64) * CHUNK_SIZE as u64;
         let group: Vec<(u64, &[u8])> = items
             .iter()
-            .map(|(p, d)| (base + (*p as u64) * crate::types::PAGE_SIZE as u64, *d))
+            .map(|(p, d)| (base + (*p as u64) * page_size as u64, *d))
             .collect();
         match self {
             PagerIo::StdFs(b) => b.write_chunks_file_batch(&path, &group).await,

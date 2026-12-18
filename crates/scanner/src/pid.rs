@@ -49,6 +49,8 @@ pub struct DiskCoord {
     pub file_id: u32,
     pub chunk_idx: u8,
     pub page_idx: u16,
+    /// Runtime physical page size. Legacy arithmetic/default coords are 16 KiB.
+    pub page_size: u16,
 }
 
 impl DiskCoord {
@@ -60,13 +62,14 @@ impl DiskCoord {
             file_id: (vpid / PAGES_PER_BLOCK) as u32,
             chunk_idx: (within / PAGES_PER_CHUNK) as u8,
             page_idx: (within % PAGES_PER_CHUNK) as u16,
+            page_size: page::PAGE_SIZE as u16,
         }
     }
 
     /// Offset, in bytes, into the `.block` file where this page sits.
     pub fn file_offset(self) -> u64 {
         let chunk_off = (self.chunk_idx as u64) * 1024 * 1024;
-        let page_off = (self.page_idx as u64) * (16 * 1024);
+        let page_off = (self.page_idx as u64) * self.page_size as u64;
         chunk_off + page_off
     }
 }
@@ -229,10 +232,17 @@ impl Locate {
             });
         }
         let pid = self.mate[idx];
+        let page_size = match (pid.flags() & 0b0011_0000) >> 4 {
+            1 => 4 * 1024,
+            2 => 8 * 1024,
+            3 => 32 * 1024,
+            _ => page::PAGE_SIZE,
+        };
         Ok(DiskCoord {
             file_id: pid.file_id(),
             chunk_idx: pid.chunk_idx(),
             page_idx: pid.page_idx(),
+            page_size: page_size as u16,
         })
     }
 }

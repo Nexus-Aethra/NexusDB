@@ -43,7 +43,7 @@ fn meta_log_merge_bytes() -> u64 {
     static V: OnceLock<u64> = OnceLock::new();
     *V.get_or_init(|| env_u64("NEXUSDB_META_LOG_MERGE_BYTES", META_LOG_MERGE_BYTES))
 }
-use crate::types::{PAGE_SIZE, PAGES_PER_CHUNK, PageKey, PidLocation};
+use crate::types::{PAGE_SIZE, PageKey, PidLocation, pages_per_chunk_for};
 
 impl Pager {
     pub fn take_flush_batches(&mut self) -> Vec<FlushBatch> {
@@ -443,8 +443,17 @@ impl Pager {
     /// META block (file 0) 因 MetaPage 永活天然不会全空.
     pub(crate) fn maybe_drop_free_blocks(&mut self) {
         let (cur_file, _, _) = self.pid_alloc.current();
+        let active_files: std::collections::HashSet<u32> = self
+            .pid_alloc
+            .active_chunks()
+            .into_iter()
+            .map(|(file_id, _)| file_id)
+            .collect();
         for file_id in self.liveness.free_files() {
-            if file_id == cur_file || file_id == self.pid_bump_next.0 {
+            if file_id == cur_file
+                || file_id == self.pid_bump_next.0
+                || active_files.contains(&file_id)
+            {
                 continue;
             }
             if !self.liveness.block_fully_free(file_id) {
@@ -507,6 +516,9 @@ impl Pager {
             file_id: cur_file,
             chunk_idx: cur_chunk,
         });
+        for (file_id, chunk_idx) in self.pid_alloc.active_chunks() {
+            excluded.insert(PageKey { file_id, chunk_idx });
+        }
         excluded.insert(PageKey {
             file_id: 0,
             chunk_idx: 0,
@@ -539,11 +551,12 @@ impl Pager {
                 .pick_src_in_block(f, &|k| excluded.contains(&k))
             {
                 let need = self.liveness.live_pages(src) as usize;
-                // dst: 优先全局死槽宿主 (排除目标 block 自身); 无宿主兑底
-                // 开 bump 新 chunk (fresh: 磁盘无内容, 64 槽全可用)
+                let page_size = self.liveness.chunk_page_size(src).unwrap_or(PAGE_SIZE as u16) as usize;
+                // dst: 优先全局同页大小死槽宿主 (排除目标 block 自身); 无宿主兑底
+                // 开 bump 新 chunk (fresh: 磁盘无内容, 所有槽可用)
                 let (dst, dst_fresh) = match self
                     .liveness
-                    .pick_dst_for(need, &|k| excluded.contains(&k) || k.file_id == f)
+                    .pick_dst_for_page_size(page_size, need, &|k| excluded.contains(&k) || k.file_id == f)
                 {
                     Some(d) => (d, false),
                     None => {
@@ -565,6 +578,7 @@ impl Pager {
                     src,
                     dst_fresh,
                     layout,
+                    page_size,
                     dir: self.block_dir.clone(),
                     io: self.io.clone(),
                 });
@@ -575,6 +589,7 @@ impl Pager {
         let (dst, src) = self
             .liveness
             .pick_compact_victims(COMPACT_LIVE_THRESHOLD, &|k| excluded.contains(&k))?;
+        let page_size = self.liveness.chunk_page_size(src).unwrap_or(PAGE_SIZE as u16) as usize;
         let layout = self.scan_compact_layout(src, dst);
         self.compact_inflight = true;
         Some(CompactReadJob {
@@ -582,6 +597,7 @@ impl Pager {
             src,
             dst_fresh: false,
             layout,
+            page_size,
             dir: self.block_dir.clone(),
             io: self.io.clone(),
         })
@@ -590,8 +606,14 @@ impl Pager {
     /// ⭐ compact 判活布局: 按 per-chunk vpid 槽索引只扫 src/dst 各 64 槽,
     /// 每个 vpid 点查 meta 复核 (防索引滞后/墓碑); 不再全扫整张 meta.
     fn scan_compact_layout(&self, src: PageKey, dst: PageKey) -> CompactLayout {
-        let mut src_live: Vec<(u64, PidLocation, u8)> = Vec::new();
-        let mut dst_alive = [false; PAGES_PER_CHUNK];
+        let page_size = self
+            .liveness
+            .chunk_page_size(src)
+            .or_else(|| self.liveness.chunk_page_size(dst))
+            .unwrap_or(PAGE_SIZE as u16) as usize;
+        let capacity = pages_per_chunk_for(page_size);
+        let mut src_live: Vec<(u64, PidLocation, u16)> = Vec::new();
+        let mut dst_alive = vec![false; capacity];
         for (key, is_src) in [(src, true), (dst, false)] {
             let Some(slots) = self.liveness.vpid_slots(key) else {
                 continue;
@@ -613,7 +635,7 @@ impl Pager {
                     continue; // 索引滞后: 当前映射已不指向该槽
                 }
                 if is_src {
-                    src_live.push((vpid, cur, slot as u8));
+                    src_live.push((vpid, cur, slot as u16));
                 } else {
                     dst_alive[slot] = true;
                 }
@@ -622,6 +644,7 @@ impl Pager {
         CompactLayout {
             src_live,
             dst_alive,
+            page_size,
         }
     }
 
@@ -648,6 +671,7 @@ impl Pager {
         let CompactLayout {
             src_live,
             dst_alive,
+            page_size,
         } = layout;
         if src_pages.len() != src_live.len() {
             self.compact_inflight = false;
@@ -674,23 +698,23 @@ impl Pager {
             return None;
         }
         // dst 死槽 = 布局中未被活页占用的槽 (fresh dst 天然全死槽)
-        let mut dead_slots: Vec<u8> = Vec::new();
+        let mut dead_slots: Vec<u16> = Vec::new();
         for (i, alive) in dst_alive.iter().enumerate() {
             if !alive {
-                dead_slots.push(i as u8);
+                dead_slots.push(i as u16);
             }
         }
         if dead_slots.len() < src_live.len() {
             self.compact_inflight = false;
             return None;
         }
-        let mut moves: Vec<(u64, PidLocation, u8)> = Vec::with_capacity(src_live.len());
-        let mut out_items: Vec<(u8, Vec<u8>)> = Vec::with_capacity(src_live.len());
+        let mut moves: Vec<(u64, PidLocation, u16)> = Vec::with_capacity(src_live.len());
+        let mut out_items: Vec<(u16, Vec<u8>)> = Vec::with_capacity(src_live.len());
         for (((vpid, src_pid, src_slot), dst_slot), (read_slot, bytes)) in
             src_live.into_iter().zip(dead_slots).zip(src_pages)
         {
             debug_assert_eq!(read_slot, src_slot);
-            if bytes.len() != PAGE_SIZE {
+            if bytes.len() != page_size {
                 self.compact_inflight = false;
                 return None;
             }
@@ -717,7 +741,7 @@ impl Pager {
         &mut self,
         dst: PageKey,
         src: PageKey,
-        moves: Vec<(u64, PidLocation, u8)>,
+        moves: Vec<(u64, PidLocation, u16)>,
         result: io::Result<()>,
     ) {
         self.compact_inflight = false;
@@ -733,7 +757,7 @@ impl Pager {
             let dst_pid = PidLocation {
                 file_id: dst.file_id,
                 chunk_idx: dst.chunk_idx,
-                page_idx: dst_slot as u16,
+                page_idx: dst_slot,
                 flags: src_pid.flags(), // 保留原 flags (不改变页状态语义)
             };
             self.meta.write(vpid, dst_pid);
@@ -756,10 +780,19 @@ impl Pager {
         if self.drain_block_target.is_none() {
             let (cur_file, _, _) = self.pid_alloc.current();
             let bump_file = self.pid_bump_next.0;
+            let active_files: std::collections::HashSet<u32> = self
+                .pid_alloc
+                .active_chunks()
+                .into_iter()
+                .map(|(file_id, _)| file_id)
+                .collect();
             self.drain_block_target = self
                 .liveness
                 .pick_block_drain_candidate(BLOCK_DRAIN_ACTIVE_THRESHOLD, &|file| {
-                    file == cur_file || file == bump_file || file == 0
+                    file == cur_file
+                        || file == bump_file
+                        || file == 0
+                        || active_files.contains(&file)
                 });
         }
     }

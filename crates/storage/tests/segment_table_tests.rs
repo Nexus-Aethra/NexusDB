@@ -286,13 +286,13 @@ fn segment_gc_drop_cleanup_and_page_size_validation() {
             .unwrap();
         e.create_db("db1").await.unwrap();
 
-        // Phase 1 explicitly rejects non-16KiB page size.
+        // A table cannot override its db's immutable page size.
         let err = e
             .create_segment_table("db1", "t4k", 4096)
             .await
             .unwrap_err();
         assert!(
-            err.to_string().contains("unsupported page size"),
+            err.to_string().contains("does not match db page size"),
             "unexpected error: {err}"
         );
         e.create_segment_table("db1", "t1", 16384).await.unwrap();

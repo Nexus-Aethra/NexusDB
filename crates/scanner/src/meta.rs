@@ -8,6 +8,7 @@
 
 use page::{ItemKind, PAGE_HEADER_SIZE};
 
+#[cfg(test)]
 use crate::page_io::PAGE_SIZE;
 
 /// MetaPage 的 resolver 段宽度 (引擎 `DbNameResolver::RESOLVER_HEADER_SIZE`).
@@ -17,9 +18,26 @@ use crate::page_io::PAGE_SIZE;
 const RESOLVER_HEADER_SIZE: usize = 1024;
 const META_ITEM_AREA_START: usize = PAGE_HEADER_SIZE + RESOLVER_HEADER_SIZE;
 
-/// Decode the `MetaPage` at vpid 0.
-pub fn decode_meta_page(page: &[u8; PAGE_SIZE]) -> Result<Vec<(String, u64)>, MetaError> {
-    walk_meta_items(page, META_ITEM_AREA_START).map_err(|e| MetaError { reason: e })
+/// One db entry decoded from the engine MetaPage. Legacy 8-byte values
+/// default to 16 KiB; new 16-byte values carry the db's immutable page size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbEntry {
+    pub name: String,
+    pub root_vpid: u64,
+    pub page_size: u16,
+}
+
+/// Decode the `MetaPage` at vpid 0, preserving per-db page sizes.
+pub fn decode_meta_entries(page: &[u8]) -> Result<Vec<DbEntry>, MetaError> {
+    walk_db_entries(page, META_ITEM_AREA_START).map_err(|e| MetaError { reason: e })
+}
+
+/// Compatibility root-only view of the MetaPage.
+pub fn decode_meta_page(page: &[u8]) -> Result<Vec<(String, u64)>, MetaError> {
+    Ok(decode_meta_entries(page)?
+        .into_iter()
+        .map(|entry| (entry.name, entry.root_vpid))
+        .collect())
 }
 
 /// TableDirectory entry decoded by the scanner (legacy 8 B or SegmentV2 16 B).
@@ -44,18 +62,18 @@ impl TableDirEntry {
 
 /// Open a single leaf page as a table directory and list every (table_name,
 /// root_vpid) it contains (legacy and segment_v2 entries).
-pub fn list_table_dir_leaf(page: &[u8; PAGE_SIZE]) -> Result<Vec<(String, u64)>, TableDirError> {
+pub fn list_table_dir_leaf(page: &[u8]) -> Result<Vec<(String, u64)>, TableDirError> {
     list_table_dir_entries(page).map(|v| v.into_iter().map(|e| (e.name, e.root_vpid)).collect())
 }
 
-pub fn list_table_dir_entries(page: &[u8; PAGE_SIZE]) -> Result<Vec<TableDirEntry>, TableDirError> {
+pub fn list_table_dir_entries(page: &[u8]) -> Result<Vec<TableDirEntry>, TableDirError> {
     // table_dir 页无 resolver 段, item 区从 PAGE_HEADER_SIZE 开始.
     walk_meta_entries(page, PAGE_HEADER_SIZE).map_err(|e| TableDirError { reason: e })
 }
 
 /// Walk a meta-like leaf (sentinel at item 0, then `(utf8 name, value)` pairs).
 /// TableDirectory values may be legacy 8B root_vpid or 16B TableEntry.
-fn walk_meta_entries(page: &[u8; PAGE_SIZE], item_start: usize) -> Result<Vec<TableDirEntry>, String> {
+fn walk_meta_entries(page: &[u8], item_start: usize) -> Result<Vec<TableDirEntry>, String> {
     let key_count = page::page_key_count(page) as usize;
     let mut out = Vec::new();
     let mut prev_key: Vec<u8> = Vec::new();
@@ -72,7 +90,8 @@ fn walk_meta_entries(page: &[u8; PAGE_SIZE], item_start: usize) -> Result<Vec<Ta
                 return Err("expected empty sentinel at item 0".into());
             }
         } else {
-            let (root_vpid, format, page_size) = decode_table_value(item.value, i)?;
+            let (root_vpid, format, page_size) =
+                decode_table_value(item.value, i, page.len() as u16)?;
             let name = String::from_utf8(full_key.clone())
                 .map_err(|_| format!("non-utf8 name at item {i}: {full_key:?}"))?;
             out.push(TableDirEntry {
@@ -87,12 +106,16 @@ fn walk_meta_entries(page: &[u8; PAGE_SIZE], item_start: usize) -> Result<Vec<Ta
     Ok(out)
 }
 
-fn decode_table_value(value: &[u8], item_idx: usize) -> Result<(u64, u8, u16), String> {
+fn decode_table_value(
+    value: &[u8],
+    item_idx: usize,
+    default_page_size: u16,
+) -> Result<(u64, u8, u16), String> {
     match value.len() {
         8 => Ok((
             u64::from_le_bytes(value.try_into().expect("8B")),
             0,
-            page::PAGE_SIZE as u16,
+            default_page_size,
         )),
         16 => Ok((
             u64::from_le_bytes(value[0..8].try_into().expect("8B")),
@@ -105,13 +128,47 @@ fn decode_table_value(value: &[u8], item_idx: usize) -> Result<(u64, u8, u16), S
     }
 }
 
-/// Walk a meta-like leaf (sentinel at item 0, then `(utf8 name, 8B vpid)` pairs).
-/// `item_start` = item 区起始偏移 (MetaPage 104 / table_dir 40).
-fn walk_meta_items(
-    page: &[u8; PAGE_SIZE],
-    item_start: usize,
-) -> Result<Vec<(String, u64)>, String> {
-    walk_meta_entries(page, item_start).map(|v| v.into_iter().map(|e| (e.name, e.root_vpid)).collect())
+/// Walk a MetaPage leaf (sentinel at item 0, then db entries).
+fn walk_db_entries(page: &[u8], item_start: usize) -> Result<Vec<DbEntry>, String> {
+    let key_count = page::page_key_count(page) as usize;
+    let mut out = Vec::new();
+    let mut prev_key = Vec::new();
+    let mut off = item_start;
+    for i in 0..key_count + 1 {
+        let (item, n) = page::decode_item(page, off, ItemKind::Leaf)
+            .map_err(|e| format!("decode_item[{i}]: {e:?}"))?;
+        let full_key = item
+            .full_key(&prev_key)
+            .map_err(|e| format!("corrupt item: {e}"))?;
+        off += n;
+        if i == 0 {
+            if !full_key.is_empty() {
+                return Err("expected empty sentinel at item 0".into());
+            }
+        } else {
+            let (root_vpid, page_size) = match item.value.len() {
+                8 => (
+                    u64::from_le_bytes(item.value[..8].try_into().expect("8B")),
+                    page::PAGE_SIZE as u16,
+                ),
+                16 => {
+                    let root = u64::from_le_bytes(item.value[0..8].try_into().expect("8B"));
+                    let raw = u16::from_le_bytes(item.value[8..10].try_into().expect("2B"));
+                    let size = if raw == 0 { page::PAGE_SIZE as u16 } else { raw };
+                    if !page::SUPPORTED_PAGE_SIZES.contains(&(size as usize)) {
+                        return Err(format!("unsupported db page size {size} at item {i}"));
+                    }
+                    (root, size)
+                }
+                n => return Err(format!("db value at item {i} should be 8 or 16 bytes, got {n}")),
+            };
+            let name = String::from_utf8(full_key.clone())
+                .map_err(|_| format!("non-utf8 name at item {i}"))?;
+            out.push(DbEntry { name, root_vpid, page_size });
+        }
+        prev_key = full_key;
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone)]

@@ -47,7 +47,7 @@ pub struct ShardManagerOptions {
     pub wal_mode: storage::wal::WalMode,
     /// Default storage format for tables created on shards (16 KiB index pages).
     pub table_format: storage::TableFormat,
-    /// Default page size for new tables (currently only 16384 is supported).
+    /// Default immutable page size for new dbs/tables (4/8/16/32 KiB).
     pub page_size: u16,
 }
 
@@ -106,6 +106,8 @@ pub struct ShardManager {
     router: Arc<dyn Router>,
     /// num_shards (用于边界检查).
     num_shards: usize,
+    /// Default page size used by `create_db` when none is specified.
+    default_page_size: u16,
     /// ⭐ T14: 2PC 协调器.
     /// 用 `RefCell` 包装, 让 `&self` 方法也能访问 (单线程借用).
     coordinator: std::sync::Mutex<TwoPhaseCoordinator>,
@@ -275,6 +277,7 @@ impl ShardManager {
             threads,
             router,
             num_shards,
+            default_page_size: opts.page_size,
             coordinator: std::sync::Mutex::new(TwoPhaseCoordinator::new()),
             reply_sink: reply_sink_arc,
             reply_bus_set,
@@ -988,8 +991,18 @@ impl ShardManager {
     // ⭐ T14: 2PC 跨 shard 协调
     // =================================================================
 
-    /// **2PC**: 创建 db (跨所有 shard).
+    /// **2PC**: 创建 db (跨所有 shard), using the manager default page size.
     pub fn create_db(&self, db: &str) -> ShardResult<()> {
+        self.create_db_with_page_size(db, self.default_page_size)
+    }
+
+    /// **2PC**: 创建 db with an explicit immutable page size.
+    pub fn create_db_with_page_size(&self, db: &str, page_size: u16) -> ShardResult<()> {
+        if !storage::SUPPORTED_PAGE_SIZES.contains(&page_size) {
+            return Err(ShardError::StorageError(format!(
+                "unsupported page size: {page_size}"
+            )));
+        }
         let num_shards = self.num_shards;
         if num_shards == 0 {
             return Ok(());
@@ -1008,6 +1021,7 @@ impl ShardManager {
             let (tx, fut) = PendingReply::new();
             let req = ShardRequest::PrepareCreateDb {
                 db: db.to_string(),
+                page_size,
                 txn_id,
                 reply: tx,
             };
@@ -1245,8 +1259,23 @@ impl ShardManager {
     // ⭐ T15: 异步 2PC API
     // =================================================================
 
-    /// 异步 2PC create_db.
+    /// 异步 2PC create_db, using the manager default page size.
     pub async fn create_db_async(&self, db: &str) -> ShardResult<()> {
+        self.create_db_async_with_page_size(db, self.default_page_size)
+            .await
+    }
+
+    /// 异步 2PC create_db with an explicit immutable page size.
+    pub async fn create_db_async_with_page_size(
+        &self,
+        db: &str,
+        page_size: u16,
+    ) -> ShardResult<()> {
+        if !storage::SUPPORTED_PAGE_SIZES.contains(&page_size) {
+            return Err(ShardError::StorageError(format!(
+                "unsupported page size: {page_size}"
+            )));
+        }
         let num_shards = self.num_shards;
         if num_shards == 0 {
             return Ok(());
@@ -1263,6 +1292,7 @@ impl ShardManager {
             let (tx, fut) = PendingReply::new();
             let req = ShardRequest::PrepareCreateDb {
                 db: db.to_string(),
+                page_size,
                 txn_id,
                 reply: tx,
             };
@@ -1657,7 +1687,7 @@ pub(crate) enum FlushDone {
     CompactWrite(
         storage::PageKey,
         storage::PageKey,
-        Vec<(u64, storage::PidLocation, u8)>,
+        Vec<(u64, storage::PidLocation, u16)>,
         std::io::Result<()>,
     ),
     /// Low-priority read-ahead triggered by repeated page-tier misses.

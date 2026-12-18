@@ -536,8 +536,11 @@ fn sql_dispatch_stmt_inner(
             }
         }
         // ⭐ PG 兼容: CREATE DATABASE — 集群控制面 2PC 建库 (同步低频)
-        SqlStmt::CreateDb { name } => match conn.sql_shared.cluster_ctl() {
-            Some(mgr) => match mgr.create_db(&name) {
+        SqlStmt::CreateDb { name, page_size } => match conn.sql_shared.cluster_ctl() {
+            Some(mgr) => match match page_size {
+                Some(page_size) => mgr.create_db_with_page_size(&name, page_size),
+                None => mgr.create_db(&name),
+            } {
                 Ok(()) => conn.resp_complete(seq, sql_ok_bytes(conn.proto, 0)),
                 Err(e) => conn.resp_complete(
                     seq,

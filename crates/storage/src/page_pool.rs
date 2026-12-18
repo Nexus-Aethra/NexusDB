@@ -15,7 +15,7 @@ pub use crate::memory_manager::{
     MemoryConfig, MemoryError, MemoryPressure, MemorySnapshot, PoolKind, PoolStats,
 };
 use crate::memory_manager::{MemoryManager, PoolBlock};
-use crate::types::PAGE_SIZE;
+use crate::types::{PAGE_SIZE, is_supported_page_size};
 #[cfg(target_os = "linux")]
 use crate::types::CHUNK_SIZE;
 
@@ -39,8 +39,26 @@ impl PageBuf {
     }
 
     fn alloc_from(pool: PoolKind) -> Self {
+        Self::alloc_sized_from(pool, PAGE_SIZE)
+    }
+
+    /// Allocate a runtime-sized page buffer (4/8/16/32 KiB).
+    pub fn alloc_sized(page_size: usize) -> Self {
+        Self::alloc_sized_from(PoolKind::Index, page_size)
+    }
+
+    /// Allocate a runtime-sized page buffer from the Data pool.
+    pub fn alloc_data_sized(page_size: usize) -> Self {
+        Self::alloc_sized_from(PoolKind::Data, page_size)
+    }
+
+    fn alloc_sized_from(pool: PoolKind, page_size: usize) -> Self {
+        assert!(
+            is_supported_page_size(page_size),
+            "unsupported page buffer size: {page_size}"
+        );
         let block = PAGE_MANAGER.with(|mgr| {
-            mgr.alloc(pool, PAGE_SIZE)
+            mgr.alloc(pool, page_size)
                 .expect("page buffer allocation failed (memory pool exhausted)")
         });
         Self { block }
@@ -57,12 +75,30 @@ impl PageBuf {
         self.block.pool()
     }
 
-    pub fn as_bytes(&self) -> &[u8; PAGE_SIZE] {
-        unsafe { &*(self.block.as_slice().as_ptr() as *const [u8; PAGE_SIZE]) }
+    pub fn page_size(&self) -> usize {
+        self.block.len()
     }
 
-    pub fn as_bytes_mut(&mut self) -> &mut [u8; PAGE_SIZE] {
-        unsafe { &mut *(self.block.as_mut_slice().as_mut_ptr() as *mut [u8; PAGE_SIZE]) }
+    pub fn as_bytes(&self) -> &[u8] {
+        self.block.as_slice()
+    }
+
+    pub fn as_bytes_mut(&mut self) -> &mut [u8] {
+        self.block.as_mut_slice()
+    }
+
+    /// Copy a runtime-sized page into a new pooled buffer.
+    pub fn from_vec(data: Vec<u8>) -> Self {
+        let mut buf = Self::alloc_sized(data.len());
+        buf.as_bytes_mut().copy_from_slice(&data);
+        buf
+    }
+
+    /// Copy a runtime-sized page into a new Data-pool buffer.
+    pub fn from_vec_data(data: Vec<u8>) -> Self {
+        let mut buf = Self::alloc_data_sized(data.len());
+        buf.as_bytes_mut().copy_from_slice(&data);
+        buf
     }
 }
 
@@ -73,7 +109,7 @@ impl Default for PageBuf {
 }
 
 impl Deref for PageBuf {
-    type Target = [u8; PAGE_SIZE];
+    type Target = [u8];
     fn deref(&self) -> &Self::Target {
         self.as_bytes()
     }
@@ -93,9 +129,13 @@ impl From<[u8; PAGE_SIZE]> for PageBuf {
 
 impl From<Box<[u8; PAGE_SIZE]>> for PageBuf {
     fn from(data: Box<[u8; PAGE_SIZE]>) -> Self {
-        let mut buf = Self::new();
-        buf.as_bytes_mut().copy_from_slice(&data[..]);
-        buf
+        Self::from_array(*data)
+    }
+}
+
+impl From<Vec<u8>> for PageBuf {
+    fn from(data: Vec<u8>) -> Self {
+        Self::from_vec(data)
     }
 }
 
@@ -103,7 +143,7 @@ impl std::fmt::Debug for PageBuf {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PageBuf")
             .field("pool", &self.pool())
-            .field("len", &PAGE_SIZE)
+            .field("len", &self.block.len())
             .finish()
     }
 }
@@ -118,9 +158,33 @@ pub fn alloc_data() -> PageBuf {
     PageBuf::new_data()
 }
 
+/// Allocate an Index-pool page buffer of a supported runtime size.
+pub fn alloc_sized(page_size: usize) -> PageBuf {
+    PageBuf::alloc_sized(page_size)
+}
+
+/// Allocate a Data-pool page buffer of a supported runtime size.
+pub fn alloc_data_sized(page_size: usize) -> PageBuf {
+    PageBuf::alloc_data_sized(page_size)
+}
+
 /// Allocate an Index-pool page buffer and zero it.
 pub fn alloc_zeroed() -> PageBuf {
     let mut b = alloc();
+    b.as_bytes_mut().fill(0);
+    b
+}
+
+/// Allocate and zero an Index-pool page buffer of a supported runtime size.
+pub fn alloc_zeroed_sized(page_size: usize) -> PageBuf {
+    let mut b = alloc_sized(page_size);
+    b.as_bytes_mut().fill(0);
+    b
+}
+
+/// Allocate and zero a Data-pool page buffer of a supported runtime size.
+pub fn alloc_zeroed_data_sized(page_size: usize) -> PageBuf {
+    let mut b = alloc_data_sized(page_size);
     b.as_bytes_mut().fill(0);
     b
 }
@@ -308,6 +372,22 @@ mod tests {
         assert_eq!(pool_stats(PoolKind::Index).used_bytes, before + 4 * PAGE_SIZE);
         bufs[0].as_bytes_mut()[0] = 0xAA;
         assert_eq!(bufs[0][0], 0xAA);
+        drop(bufs);
+        assert_eq!(pool_stats(PoolKind::Index).used_bytes, before);
+    }
+
+    #[test]
+    fn runtime_sized_allocations_use_requested_bytes_and_return_on_drop() {
+        clear();
+        let before = pool_stats(PoolKind::Index).used_bytes;
+        let mut bufs = Vec::new();
+        for page_size in [4096usize, 8192, 16384, 32768] {
+            let buf = alloc_sized(page_size);
+            assert_eq!(buf.len(), page_size);
+            assert_eq!(buf.page_size(), page_size);
+            bufs.push(buf);
+        }
+        assert_eq!(pool_stats(PoolKind::Index).used_bytes, before + 4096 + 8192 + 16384 + 32768);
         drop(bufs);
         assert_eq!(pool_stats(PoolKind::Index).used_bytes, before);
     }
