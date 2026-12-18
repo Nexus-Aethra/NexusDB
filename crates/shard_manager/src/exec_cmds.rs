@@ -318,8 +318,9 @@ pub(crate) fn exec_scan_keys(
     //    正确性 — 几十到几百条规模下 cost 忽略).
     let scan_prefix = [storage::keyspace::KIND_STRING];
     let mut keys: Vec<Vec<u8>> = Vec::new();
-    let scan_result = block_on_io(storage::registry::table_scan_prefix(
-        e.pager_mut(),
+    let scan_result = block_on_io(e.table_scan_prefix_engine(
+        db,
+        table,
         root,
         &scan_prefix,
         &mut |pkey, _stored| {
@@ -450,6 +451,66 @@ pub(crate) fn exec_txn_apply(
                     }
                 }
             }
+        }
+    }
+    // --- ⭐ Phase 2: segment-format tables use staged transactional apply
+    // (WAL v2 + TxnCommit barrier before publishing handle/index updates) ---
+    let stage_ops: Option<Vec<storage::segment_txn::TxnWriteOp>> = ops
+        .iter()
+        .map(|op| match op {
+            BatchOp::Put {
+                db,
+                table,
+                key,
+                val,
+            } => Some(storage::segment_txn::TxnWriteOp::Put {
+                db: db.to_string(),
+                table: table.to_string(),
+                key: key.clone(),
+                value: val.clone(),
+            }),
+            BatchOp::Delete { db, table, key } => Some(storage::segment_txn::TxnWriteOp::Delete {
+                db: db.to_string(),
+                table: table.to_string(),
+                key: key.clone(),
+            }),
+            BatchOp::RowPut {
+                db,
+                table,
+                pk,
+                values,
+            } => Some(storage::segment_txn::TxnWriteOp::RowPut {
+                db: db.to_string(),
+                table: table.to_string(),
+                pk: pk.clone(),
+                values: values.clone(),
+            }),
+            BatchOp::RowDelete { db, table, pk } => {
+                Some(storage::segment_txn::TxnWriteOp::RowDelete {
+                    db: db.to_string(),
+                    table: table.to_string(),
+                    pk: pk.clone(),
+                })
+            }
+            BatchOp::RowUpdate {
+                db,
+                table,
+                pk,
+                sets,
+            } => Some(storage::segment_txn::TxnWriteOp::RowUpdate {
+                db: db.to_string(),
+                table: table.to_string(),
+                pk: pk.clone(),
+                sets: sets.clone(),
+            }),
+            _ => None,
+        })
+        .collect();
+    if let Some(stage_ops) = stage_ops {
+        match block_on_io(e.apply_segment_txn(&stage_ops)) {
+            Ok(Some(n)) => return BatchResult::TxnApplied(n),
+            Ok(None) => {} // legacy table(s) → fall through to legacy apply
+            Err(err) => return BatchResult::Error(format!("txn apply failed: {err}")),
         }
     }
     // --- 应用 ---

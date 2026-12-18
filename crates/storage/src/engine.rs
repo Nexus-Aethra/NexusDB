@@ -174,6 +174,12 @@ pub struct StorageEngine {
     pub(crate) wal: Option<crate::wal::WalWriter>,
     /// ⭐ Phase 1: per-(shard, db) segment backends (handles + segments), lazy opened.
     pub(crate) segment_backends: std::collections::HashMap<String, SegmentBackend>,
+    /// ⭐ Phase 2: monotonic transaction id generator for WAL v2 TxnCommit.
+    pub(crate) next_txn_id: u64,
+    /// ⭐ Phase 2: tombstone count per (db, table) for background purge trigger.
+    pub(crate) segment_tombstone_counts: std::collections::HashMap<(String, String), usize>,
+    /// ⭐ Phase 2: last background segment maintenance tick.
+    pub(crate) last_segment_maint: std::time::Instant,
     /// ⭐ M3-1 (CBO 统计): 每 (db, table) 近似行数 (内存增量维护).
     /// put 新 key +1 (覆盖不加, 由 put_physical 返回 existed), delete -1;
     /// put_many 近似 +N (覆盖会高估). 重启后从 0 重算 (持久化 M3-1b).
@@ -403,6 +409,13 @@ impl StorageEngine {
             bloom_skip_count: 0,
             wal: None, // 重放期间保持 None (append 自动跳过)
             segment_backends: std::collections::HashMap::new(),
+            next_txn_id: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(1)
+                .max(1),
+            segment_tombstone_counts: std::collections::HashMap::new(),
+            last_segment_maint: std::time::Instant::now(),
             row_counts: std::collections::HashMap::new(),
             distinct_counts: std::collections::HashMap::new(),
             range_counts: std::collections::HashMap::new(),
@@ -457,6 +470,7 @@ impl StorageEngine {
         let mut applied = 0u64;
         let mut skipped = 0u64;
         let mut errors = 0u64;
+        let mut all: Vec<crate::wal::WalRecord> = Vec::new();
         for seg in segs {
             // ⭐ 2026-10-17 (审计新 P1-2): 段文件读失败必须显式记录.
             let data = match std::fs::read(seg) {
@@ -470,55 +484,71 @@ impl StorageEngine {
                     continue;
                 }
             };
-            for rec in crate::wal::decode_records(&data) {
-                // 惰性建表窗口: 表未持久化时重建 (db 必须存在 —
-                // create_db 路径已强制落盘; 不存在 = 已 drop, 跳过)
-                if self.ensure_table(&rec.db, &rec.table).await.is_err() {
-                    skipped += 1;
-                    continue;
+            all.extend(crate::wal::decode_records(&data));
+        }
+        // Phase 2: only transactions with a durable TxnCommit decision are
+        // replayed; uncommitted tagged records are ignored.
+        let committed: std::collections::HashSet<u64> = all
+            .iter()
+            .filter(|r| r.txn_commit)
+            .map(|r| r.txn_id)
+            .collect();
+        for rec in all {
+            if rec.txn_commit {
+                applied += 1;
+                continue;
+            }
+            if !crate::segment_txn::wal_record_committed(&rec, &committed) {
+                skipped += 1;
+                continue;
+            }
+            // 惰性建表窗口: 表未持久化时重建 (db 必须存在 —
+            // create_db 路径已强制落盘; 不存在 = 已 drop, 跳过)
+            if self.ensure_table(&rec.db, &rec.table).await.is_err() {
+                skipped += 1;
+                continue;
+            }
+            let is_seg = matches!(
+                self.table_entry(&rec.db, &rec.table).await,
+                Ok(Some(e)) if e.format == TABLE_FORMAT_SEGMENT_V2
+            );
+            let r = if is_seg && rec.data_id != 0 {
+                self.replay_segment_wal_record(&rec).await.map(|_| ())
+            } else {
+                match &rec.value {
+                    Some(v) => self
+                        .put_physical(&rec.db, &rec.table, &rec.pkey, v)
+                        .await
+                        .map(|_| ()),
+                    None => self
+                        .delete_physical(&rec.db, &rec.table, &rec.pkey)
+                        .await
+                        .map(|_| ()),
                 }
-                let is_seg = matches!(
-                    self.table_entry(&rec.db, &rec.table).await,
-                    Ok(Some(e)) if e.format == TABLE_FORMAT_SEGMENT_V2
-                );
-                let r = if is_seg && rec.data_id != 0 {
-                    self.replay_segment_wal_record(&rec).await.map(|_| ())
-                } else {
-                    match &rec.value {
-                        Some(v) => self
-                            .put_physical(&rec.db, &rec.table, &rec.pkey, v)
-                            .await
-                            .map(|_| ()),
-                        None => self
-                            .delete_physical(&rec.db, &rec.table, &rec.pkey)
-                            .await
-                            .map(|_| ()),
-                    }
-                };
-                match r {
-                    Ok(()) => applied += 1,
-                    // db/table 已删等陈旧记录 — 预期内, 计次不刷屏
-                    Err(e) if is_stale_replay_err(&e) => {
-                        skipped += 1;
-                    }
-                    // ⭐ 2026-10-17 (审计新 P1-2): 其他错误 (IO/页损坏/解码失败)
-                    // 必须显式记录. 旧实现全部计入 skipped 并归因 "stale db/table",
-                    // 真实故障被静默吞掉 → 数据丢失且无日志无指标.
-                    Err(e) => {
-                        errors += 1;
-                        if errors <= 10 {
-                            eprintln!(
-                                "[storage] WAL replay ERROR: db={} table={} : {e}",
-                                rec.db, rec.table
-                            );
-                        }
+            };
+            match r {
+                Ok(()) => applied += 1,
+                // db/table 已删等陈旧记录 — 预期内, 计次不刷屏
+                Err(e) if is_stale_replay_err(&e) => {
+                    skipped += 1;
+                }
+                // ⭐ 2026-10-17 (审计新 P1-2): 其他错误 (IO/页损坏/解码失败)
+                // 必须显式记录. 旧实现全部计入 skipped 并归因 "stale db/table",
+                // 真实故障被静默吞掉 → 数据丢失且无日志无指标.
+                Err(e) => {
+                    errors += 1;
+                    if errors <= 10 {
+                        eprintln!(
+                            "[storage] WAL replay ERROR: db={} table={} : {e}",
+                            rec.db, rec.table
+                        );
                     }
                 }
             }
         }
         if applied + skipped + errors > 0 {
             eprintln!(
-                "[storage] WAL replay: {applied} applied, {skipped} skipped (stale db/table), {errors} ERRORS"
+                "[storage] WAL replay: {applied} applied, {skipped} skipped (stale/uncommitted), {errors} ERRORS"
             );
         }
     }

@@ -58,6 +58,7 @@ pub mod schema;
 pub mod segment_engine;
 pub mod segment_store;
 pub mod segment_table;
+pub mod segment_txn;
 pub mod sql_rows;
 pub mod table_directory;
 pub mod types;

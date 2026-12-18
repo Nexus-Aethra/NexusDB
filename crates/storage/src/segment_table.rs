@@ -157,6 +157,7 @@ pub async fn seg_table_put_replay(
     key: &[u8],
     value: &[u8],
     data_id: u64,
+    txn_id: u64,
     seq: u64,
     payload_crc: bool,
 ) -> Result<Option<Vpid>, SegmentError> {
@@ -184,7 +185,7 @@ pub async fn seg_table_put_replay(
     backend.handles.ensure_id(target_id);
     let loc = backend
         .segments
-        .write_value(target_id, 0, seq, value, payload_crc)?;
+        .write_value(target_id, txn_id, seq, value, payload_crc)?;
     backend.handles.put(target_id, loc, seq)?;
     if existing.is_none() {
         Ok(btree_insert(pager, root, key, &target_id.to_le_bytes()).await?)
@@ -263,6 +264,7 @@ pub async fn seg_table_delete_replay(
     backend: &mut SegmentBackend,
     key: &[u8],
     data_id: u64,
+    txn_id: u64,
     seq: u64,
 ) -> Result<bool, SegmentError> {
     let Some(id) = lookup_data_id(pager, root, key).await? else {
@@ -280,7 +282,7 @@ pub async fn seg_table_delete_replay(
     }
     let loc = backend
         .segments
-        .append_record(REC_KIND_TOMBSTONE, id, 0, seq, &[], false)?;
+        .append_record(REC_KIND_TOMBSTONE, id, txn_id, seq, &[], false)?;
     backend.handles.tombstone(id, loc, seq)?;
     Ok(true)
 }

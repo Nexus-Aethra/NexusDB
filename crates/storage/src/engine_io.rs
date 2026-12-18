@@ -367,6 +367,12 @@ impl StorageEngine {
             if let (Some((data_id, seq)), Some(w)) = (res, wal.as_mut()) {
                 w.append_del_v2(db, table, pkey, data_id, 0, seq)?;
             }
+            if existed {
+                *self
+                    .segment_tombstone_counts
+                    .entry((db.to_string(), table.to_string()))
+                    .or_insert(0) += 1;
+            }
         } else {
             existed =
                 crate::registry::table_delete(&mut self.pager, entry.root_vpid, pkey).await?;

@@ -101,6 +101,47 @@ impl StorageEngine {
         ))
     }
 
+    /// Background maintenance: purge tombstones for tables with enough
+    /// accumulated deletes, and compact segment stores with multiple segments.
+    /// Throttled to at most once per second.
+    pub async fn maybe_segment_maintenance(&mut self) -> Result<(), RegistryError> {
+        if self.last_segment_maint.elapsed() < std::time::Duration::from_millis(1000) {
+            return Ok(());
+        }
+        self.last_segment_maint = std::time::Instant::now();
+        self.run_segment_maintenance().await
+    }
+
+    /// Run tombstone purge + segment compaction immediately (bypasses the
+    /// once-per-second throttle; exposed for maintenance/tests).
+    pub async fn run_segment_maintenance(&mut self) -> Result<(), RegistryError> {
+        let to_purge: Vec<(String, String)> = self
+            .segment_tombstone_counts
+            .iter()
+            .filter(|(_, n)| **n >= 64)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for (db, table) in to_purge {
+            let purged = self.purge_segment_tombstones(&db, &table).await?;
+            let c = self
+                .segment_tombstone_counts
+                .entry((db.clone(), table.clone()))
+                .or_insert(0);
+            *c = c.saturating_sub(purged);
+        }
+        let dbs: Vec<String> = self.segment_backends.keys().cloned().collect();
+        for db in dbs {
+            let should_gc = self
+                .segment_backends
+                .get(&db)
+                .is_some_and(|b| b.segments.segment_count() >= 3);
+            if should_gc {
+                let _ = self.compact_segment_store(&db).await?;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn compact_segment_store(&mut self, db: &str) -> Result<GcStats, RegistryError> {
         self.ensure_segment_backend(db)?;
         let Self {
@@ -258,6 +299,7 @@ impl StorageEngine {
                         &rec.pkey,
                         v,
                         rec.data_id,
+                        rec.txn_id,
                         rec.seq,
                         false,
                     )
@@ -283,6 +325,7 @@ impl StorageEngine {
                         backend,
                         &rec.pkey,
                         rec.data_id,
+                        rec.txn_id,
                         rec.seq,
                     )
                     .await?;

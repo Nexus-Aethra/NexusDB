@@ -60,12 +60,15 @@ pub struct WalRecord {
     pub data_id: u64,
     pub txn_id: u64,
     pub seq: u64,
+    /// True for an `OP_TXN_COMMIT` decision record.
+    pub txn_commit: bool,
 }
 
 const OP_PUT: u8 = 1;
 const OP_DEL: u8 = 2;
 const OP_PUT_V2: u8 = 3;
 const OP_DEL_V2: u8 = 4;
+const OP_TXN_COMMIT: u8 = 5;
 
 /// CRC32 (IEEE) 查表实现 (零依赖; ⭐ v2/F62 pub — OCC 读集指纹复用).
 pub fn crc32(data: &[u8]) -> u32 {
@@ -243,6 +246,7 @@ fn decode_payload(p: &[u8]) -> Option<WalRecord> {
             data_id,
             txn_id,
             seq,
+            txn_commit: false,
         }),
         OP_DEL | OP_DEL_V2 => Some(WalRecord {
             db,
@@ -252,6 +256,17 @@ fn decode_payload(p: &[u8]) -> Option<WalRecord> {
             data_id,
             txn_id,
             seq,
+            txn_commit: false,
+        }),
+        OP_TXN_COMMIT => Some(WalRecord {
+            db,
+            table,
+            pkey,
+            value: None,
+            data_id: 0,
+            txn_id,
+            seq,
+            txn_commit: true,
         }),
         _ => None,
     }
@@ -387,6 +402,28 @@ impl WalWriter {
             pkey,
             None,
             data_id,
+            txn_id,
+            seq,
+        )
+    }
+
+    /// WAL v2 transaction commit decision: recovery only applies records
+    /// tagged with `txn_id` when this record is present and durable.
+    pub fn append_txn_commit(
+        &mut self,
+        db: &str,
+        table: &str,
+        txn_id: u64,
+        seq: u64,
+    ) -> io::Result<()> {
+        encode_record_v2(
+            &mut self.buf,
+            OP_TXN_COMMIT,
+            db,
+            table,
+            &[],
+            None,
+            0,
             txn_id,
             seq,
         )
