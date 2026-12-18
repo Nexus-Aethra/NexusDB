@@ -134,6 +134,8 @@ pub struct EmbeddedOptions {
     pub chunk_cache_size: usize,
     pub wal_mode: storage::wal::WalMode,
     pub io_backend: EmbeddedIoBackend,
+    /// Default format for tables created through `Database::create_table`.
+    pub table_format: storage::TableFormat,
 }
 
 impl EmbeddedOptions {
@@ -153,6 +155,7 @@ impl Default for EmbeddedOptions {
             chunk_cache_size: 4,
             wal_mode: storage::wal::WalMode::default(),
             io_backend: EmbeddedIoBackend::default(),
+            table_format: storage::TableFormat::Legacy,
         }
     }
 }
@@ -186,6 +189,7 @@ impl NexusDb {
         manager_options.wal_mode = options.wal_mode;
         manager_options.io_backend = options.io_backend.to_storage();
         manager_options.io_config = storage::IoBackendConfig::from(manager_options.io_backend);
+        manager_options.table_format = options.table_format;
         let manager = Arc::new(ShardManager::open(manager_options)?);
         Ok(Self { manager })
     }
@@ -777,6 +781,79 @@ mod tests {
         drop(table);
         drop(database);
         db.close().unwrap();
+    }
+
+    fn has_segment_store(root: &std::path::Path) -> bool {
+        fn walk(dir: &std::path::Path) -> bool {
+            let Ok(rd) = std::fs::read_dir(dir) else {
+                return false;
+            };
+            for ent in rd.flatten() {
+                let path = ent.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                if ent.file_name() == "segments" {
+                    if let Ok(sub) = std::fs::read_dir(&path) {
+                        for s in sub.flatten() {
+                            if s.file_name().to_string_lossy().starts_with("db_")
+                                && s.path().join("handles").join("handle.base").exists()
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                if walk(&path) {
+                    return true;
+                }
+            }
+            false
+        }
+        walk(root)
+    }
+
+    #[test]
+    fn segment_table_format_embedded_roundtrip_and_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut options = EmbeddedOptions::new(temp.path());
+        options.num_shards = 2;
+        options.table_format = storage::TableFormat::SegmentV2;
+        let db = NexusDb::open(options.clone()).unwrap();
+        let app = db.create_database("app").unwrap();
+        let table = app.create_table("cache").unwrap();
+        table.set(b"k1", b"v1").unwrap();
+        table.set(b"k2", b"v2").unwrap();
+        table.set(b"k3", b"v3").unwrap();
+        assert_eq!(table.get(b"k1").unwrap(), Some(b"v1".to_vec()));
+        assert!(table.del(b"k2").unwrap());
+        assert_eq!(table.get(b"k2").unwrap(), None);
+        assert_eq!(
+            table.list().unwrap(),
+            vec![b"k1".to_vec(), b"k3".to_vec()]
+        );
+        // Verify the top-level path really created a segment-format table.
+        assert!(
+            has_segment_store(temp.path()),
+            "embedded create_table with table_format=segment_v2 must create segment store"
+        );
+        drop(table);
+        drop(app);
+        db.close().unwrap();
+
+        // Reopen with same options: data persists from segment store.
+        let reopened = NexusDb::open(options).unwrap();
+        let app = reopened.database("app").unwrap();
+        let table = app.table("cache");
+        assert_eq!(table.get(b"k1").unwrap(), Some(b"v1".to_vec()));
+        assert_eq!(table.get(b"k2").unwrap(), None);
+        assert_eq!(
+            table.list().unwrap(),
+            vec![b"k1".to_vec(), b"k3".to_vec()]
+        );
+        drop(table);
+        drop(app);
+        reopened.close().unwrap();
     }
 
     #[test]

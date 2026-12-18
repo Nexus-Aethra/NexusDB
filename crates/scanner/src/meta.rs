@@ -22,11 +22,87 @@ pub fn decode_meta_page(page: &[u8; PAGE_SIZE]) -> Result<Vec<(String, u64)>, Me
     walk_meta_items(page, META_ITEM_AREA_START).map_err(|e| MetaError { reason: e })
 }
 
+/// TableDirectory entry decoded by the scanner (legacy 8 B or SegmentV2 16 B).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableDirEntry {
+    pub name: String,
+    pub root_vpid: u64,
+    /// 0 = legacy inline page format, 1 = segment_v2.
+    pub format: u8,
+    pub page_size: u16,
+}
+
+impl TableDirEntry {
+    pub fn format_name(&self) -> &'static str {
+        match self.format {
+            0 => "legacy",
+            1 => "segment_v2",
+            _ => "unknown",
+        }
+    }
+}
+
 /// Open a single leaf page as a table directory and list every (table_name,
-/// root_vpid) it contains.
+/// root_vpid) it contains (legacy and segment_v2 entries).
 pub fn list_table_dir_leaf(page: &[u8; PAGE_SIZE]) -> Result<Vec<(String, u64)>, TableDirError> {
+    list_table_dir_entries(page).map(|v| v.into_iter().map(|e| (e.name, e.root_vpid)).collect())
+}
+
+pub fn list_table_dir_entries(page: &[u8; PAGE_SIZE]) -> Result<Vec<TableDirEntry>, TableDirError> {
     // table_dir 页无 resolver 段, item 区从 PAGE_HEADER_SIZE 开始.
-    walk_meta_items(page, PAGE_HEADER_SIZE).map_err(|e| TableDirError { reason: e })
+    walk_meta_entries(page, PAGE_HEADER_SIZE).map_err(|e| TableDirError { reason: e })
+}
+
+/// Walk a meta-like leaf (sentinel at item 0, then `(utf8 name, value)` pairs).
+/// TableDirectory values may be legacy 8B root_vpid or 16B TableEntry.
+fn walk_meta_entries(page: &[u8; PAGE_SIZE], item_start: usize) -> Result<Vec<TableDirEntry>, String> {
+    let key_count = page::page_key_count(page) as usize;
+    let mut out = Vec::new();
+    let mut prev_key: Vec<u8> = Vec::new();
+    let mut off = item_start;
+    for i in 0..key_count + 1 {
+        let (item, n) = page::decode_item(page, off, ItemKind::Leaf)
+            .map_err(|e| format!("decode_item[{i}]: {e:?}"))?;
+        let full_key = item
+            .full_key(&prev_key)
+            .map_err(|e| format!("corrupt item: {e}"))?;
+        off += n;
+        if i == 0 {
+            if !full_key.is_empty() {
+                return Err("expected empty sentinel at item 0".into());
+            }
+        } else {
+            let (root_vpid, format, page_size) = decode_table_value(item.value, i)?;
+            let name = String::from_utf8(full_key.clone())
+                .map_err(|_| format!("non-utf8 name at item {i}: {full_key:?}"))?;
+            out.push(TableDirEntry {
+                name,
+                root_vpid,
+                format,
+                page_size,
+            });
+        }
+        prev_key = full_key;
+    }
+    Ok(out)
+}
+
+fn decode_table_value(value: &[u8], item_idx: usize) -> Result<(u64, u8, u16), String> {
+    match value.len() {
+        8 => Ok((
+            u64::from_le_bytes(value.try_into().expect("8B")),
+            0,
+            page::PAGE_SIZE as u16,
+        )),
+        16 => Ok((
+            u64::from_le_bytes(value[0..8].try_into().expect("8B")),
+            value[8],
+            u16::from_le_bytes(value[9..11].try_into().expect("2B")),
+        )),
+        n => Err(format!(
+            "value at item {item_idx} should be 8 or 16 bytes, got {n}"
+        )),
+    }
 }
 
 /// Walk a meta-like leaf (sentinel at item 0, then `(utf8 name, 8B vpid)` pairs).
@@ -35,39 +111,7 @@ fn walk_meta_items(
     page: &[u8; PAGE_SIZE],
     item_start: usize,
 ) -> Result<Vec<(String, u64)>, String> {
-    let key_count = page::page_key_count(page) as usize;
-    let mut out = Vec::new();
-    let mut prev_key: Vec<u8> = Vec::new();
-    let mut off = item_start;
-
-    for i in 0..key_count + 1 {
-        let (item, n) = page::decode_item(page, off, ItemKind::Leaf)
-            .map_err(|e| format!("decode_item[{i}]: {e:?}"))?;
-        let full_key = item
-            .full_key(&prev_key)
-            .map_err(|e| format!("corrupt item: {e}"))?;
-        off += n;
-
-        if i == 0 {
-            if !full_key.is_empty() {
-                return Err("expected empty sentinel at item 0".into());
-            }
-        } else {
-            if item.value.len() != 8 {
-                return Err(format!(
-                    "value at item {i} should be 8 bytes, got {}",
-                    item.value.len()
-                ));
-            }
-            let vpid = u64::from_le_bytes(item.value[..8].try_into().expect("8B"));
-            let name = String::from_utf8(full_key.clone())
-                .map_err(|_| format!("non-utf8 name at item {i}: {full_key:?}"))?;
-            out.push((name, vpid));
-        }
-        prev_key = full_key;
-    }
-
-    Ok(out)
+    walk_meta_entries(page, item_start).map(|v| v.into_iter().map(|e| (e.name, e.root_vpid)).collect())
 }
 
 #[derive(Debug, Clone)]

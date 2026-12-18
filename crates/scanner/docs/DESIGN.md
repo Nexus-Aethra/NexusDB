@@ -14,6 +14,31 @@
 > - `export-force`: brute-force scan every page in every block, decode Leaf
 >   items, dedup by later-writes-wins, emit in key order. Does not rely on
 >   page.mate correctness — rescues data even when the engine cannot open.
+> - SegmentV2 toolchain (new 16 KiB segment table format):
+>   - `segments`: list `segments/db_<hex>/segments/seg_*.dat` files and their
+>     committed A/B headers (bytes, records, max_lsn, sequence, epoch).
+>   - `segment-dump`: decode committed records (`value`, `tombstone`,
+>     `extent_data`, `extent_manifest`, `txn_commit`) with optional db/shard/
+>     segment filters; payload preview or `--full-hex`.
+>   - `handle-dump`: replay `handle.base` + `handle.log` (+ `handle.meta`
+>     high-water) and list `data_id -> RecordLoc` entries and flags.
+>   - `segment-verify`: validate segment headers/records, payload CRCs, handle
+>     pages/log CRC and every alive handle reference (segment exists, record
+>     data_id matches, value/extent resolves). `--strict` exits non-zero on
+>     any error.
+>   - `export-table`: export one table by name across all shards, from either
+>     format; legacy expands overflow chains, segment_v2 resolves
+>     index `key -> data_id` through the handle table and segment/extent
+>     records.
+>   - `migrate --db <db> --table <table> --out-dir <path>`: offline copy-based
+>     migration of a legacy table to segment_v2. The source directory is never
+>     modified; `--out-dir` must not exist. Writes the segment store + handle
+>     table, rewrites data leaf values to 8-byte `data_id`s and upgrades the
+>     TableDirectory entry to the 16-byte `segment_v2` form. Refuses when the
+>     db already has a segment store or a leaf page cannot hold the compacted
+>     values (export/reimport in that case).
+>   - `dbs` now decodes both 8-byte legacy and 16-byte `TableEntry` values and
+>     reports `format` + `page_size`.
 
 This document is the contract. Implementation PRs (PR1..PR5) are expected to
 honour every "must" clause below. Any deviation needs a written rationale

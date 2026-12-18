@@ -1,7 +1,7 @@
 # 改进文档：索引 B+Tree + Segment 追加数据存储
 
 > 日期：2026-12-18
-> 状态：Phase 1、Phase 2 已完成；Phase 3 待推进
+> 状态：Phase 1、Phase 2、顶层配置接入与离线工具链已完成；Phase 3 待推进
 > 范围：NexusDB 存储层（storage/page/wal/scanner）写放大治理
 
 ## 1. 背景与问题
@@ -174,7 +174,12 @@ B+Tree 索引页（LCB-Tree，COW 页）
   - 后台维护：`maybe_segment_maintenance`（1s 节流）在 tombstone 累计 ≥64 时批量 purge，segment 数 ≥3 时触发 compact；已接入 shard 主循环。
   - drop_db 清理 per-db segment 目录与 backend；drop_table 释放该表 handle。
   - 说明：暂存式事务路径支持 Put/Delete/RowPut/RowDelete/RowUpdate；其他 BatchOp 或含旧格式表的混合事务回退既有顺序 TxnApply 路径（v1 语义不变）；跨 shard 事务仍沿用既有 best-effort 边界。
-- **Phase 3**：索引页大小运行时参数化（4/8/16/32 KiB）、WAL 与 segment 统一评估、MVCC 预留落地、旧表迁移工具、离线 scanner 全格式支持。
+- **顶层配置与离线工具链（已完成）**：
+  - 配置 `storage.table_format = "legacy" | "segment_v2"`（默认 legacy）经 `Config::table_format()` 传入 `ShardManagerOptions.table_format` 与 `EmbeddedOptions.table_format`，最终落到 `StorageEngine::set_default_table_format`；`create_table` / `ensure_table` 按默认格式建表。仅支持 16 KiB 索引页（非 16 KiB 显式报错）。
+  - 端到端测试覆盖 SQL（建表/INSERT/主键与二级索引范围查询/UPDATE 索引移动/DELETE/事务 COMMIT+RYOW、ROLLBACK）、RESP（String/Hash/List/Set/ZSet 及 MSET/MGET/DEL）、Embedded（读写删、reopen）。
+  - `nexusdb-scanner` 工具链：`segments`（段文件与头汇总）、`segment-dump`（记录级 dump）、`handle-dump`（data_id → loc）、`segment-verify`（段/句柄/引用/CRC 校验，`--strict` 非零退出）、`export-table`（新旧格式按表导出，legacy 展开 overflow，新格式走 data_id → handle → segment/extent）、`migrate`（离线复制目录到 `--out-dir`，将指定 legacy 表转为 segment_v2：写 segment store/handle 表、重写数据叶页 value 为 8B data_id、TableDirectory 表项升级为 16B；要求目标 db 无既有 segment store，leaf 放不下 8B data_id 时返回明确错误）。
+  - `dbs` 命令解析 16B `TableEntry`，输出 `format` 与 `page_size`（兼容 8B legacy 表项）。
+- **Phase 3**：索引页大小运行时参数化（4/8/16/32 KiB）、WAL 与 segment 统一评估、MVCC 预留落地。
 
 ## 11. 验收
 

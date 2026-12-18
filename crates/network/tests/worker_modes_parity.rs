@@ -48,6 +48,7 @@ fn open_mgr() -> Arc<ShardManager> {
         // reply_bus slot, 回复会被别的 server 的 worker 吃掉 (随机丢回复).
         reply_bus_count: Some(8),
         wal_mode: Default::default(),
+        table_format: Default::default(),
     };
     let mgr = Arc::new(ShardManager::open(opts).expect("open mgr"));
     mgr.create_db("app").expect("create db");

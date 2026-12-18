@@ -6,7 +6,7 @@ use std::io::Write;
 use crate::cli::Globals;
 use crate::dir;
 use crate::error::Result;
-use crate::meta::list_table_dir_leaf;
+use crate::meta::{TableDirEntry, list_table_dir_entries};
 use crate::output::{
     format_vpid, human_header, human_row, human_summary, json_row, ColumnName, HumanRow, JsonObject,
 };
@@ -15,7 +15,7 @@ use crate::page_io;
 use crate::pid::Locate;
 
 /// (shard, 该 shard 的 (db, table, root_vpid) 列表).
-type ShardTables<'a> = Vec<(&'a dir::ShardDir, Vec<(String, String, u64)>)>;
+type ShardTables<'a> = Vec<(&'a dir::ShardDir, Vec<(String, TableDirEntry)>)>;
 
 pub fn run<W: Write>(globals: &Globals, mut out: W) -> Result<u8> {
     let layout = dir::inspect(&globals.dir)?;
@@ -64,7 +64,7 @@ pub fn run<W: Write>(globals: &Globals, mut out: W) -> Result<u8> {
         };
 
         // 2. For each db, read its table_dir root and list tables.
-        let mut tables: Vec<(String, String, u64)> = Vec::new(); // (db, table, root_vpid)
+        let mut tables: Vec<(String, TableDirEntry)> = Vec::new(); // (db, table entry)
         for (db, table_dir_vpid) in &dbs {
             let coord =
                 match locate.resolve(*table_dir_vpid, crate::pid::Strategy::MateThenArithmetic) {
@@ -95,10 +95,10 @@ pub fn run<W: Write>(globals: &Globals, mut out: W) -> Result<u8> {
                     continue;
                 }
             };
-            match list_table_dir_leaf(&buf) {
+            match list_table_dir_entries(&buf) {
                 Ok(t) => {
-                    for (table, root_vpid) in t {
-                        tables.push((db.clone(), table, root_vpid));
+                    for entry in t {
+                        tables.push((db.clone(), entry));
                     }
                 }
                 Err(e) => {
@@ -128,16 +128,24 @@ pub fn run<W: Write>(globals: &Globals, mut out: W) -> Result<u8> {
     match globals.output_mode() {
         crate::output::OutputMode::Human => {
             human_summary(&mut out, &summary)?;
-            let columns: &[ColumnName] =
-                &["shard", "db_name", "table_name", "root_vpid", "root_type"];
+            let columns: &[ColumnName] = &[
+                "shard",
+                "db_name",
+                "table_name",
+                "root_vpid",
+                "root_type",
+                "format",
+                "page_size",
+            ];
             human_header(&mut out, columns)?;
             for (shard, tables) in &per_shard {
                 let locate = Locate::open_with_override(shard, globals.block_file_id_override)?;
-                for (db, table, root_vpid) in tables {
+                for (db, entry) in tables {
+                    let root_vpid = entry.root_vpid;
                     let coord =
-                        locate.resolve(*root_vpid, crate::pid::Strategy::MateThenArithmetic)?;
+                        locate.resolve(root_vpid, crate::pid::Strategy::MateThenArithmetic)?;
                     let report = match page_io::read_page(shard, coord) {
-                        page_io::PageRead::Ok(buf) => Some(PageReport::decode(&buf, *root_vpid)),
+                        page_io::PageRead::Ok(buf) => Some(PageReport::decode(&buf, root_vpid)),
                         _ => None,
                     };
                     let root_type = report
@@ -148,9 +156,11 @@ pub fn run<W: Write>(globals: &Globals, mut out: W) -> Result<u8> {
                     let row = HumanRow::new()
                         .field(shard.id.to_string())
                         .field(db.clone())
-                        .field(table.clone())
-                        .field(format_vpid(*root_vpid, globals.hex_vpid))
-                        .field(root_type);
+                        .field(entry.name.clone())
+                        .field(format_vpid(root_vpid, globals.hex_vpid))
+                        .field(root_type)
+                        .field(entry.format_name())
+                        .field(entry.page_size.to_string());
                     human_row(&mut out, &row)?;
                 }
             }
@@ -158,25 +168,28 @@ pub fn run<W: Write>(globals: &Globals, mut out: W) -> Result<u8> {
         crate::output::OutputMode::Json => {
             for (shard, tables) in &per_shard {
                 let locate = Locate::open_with_override(shard, globals.block_file_id_override)?;
-                for (db, table, root_vpid) in tables {
+                for (db, entry) in tables {
+                    let root_vpid = entry.root_vpid;
                     let coord =
-                        locate.resolve(*root_vpid, crate::pid::Strategy::MateThenArithmetic)?;
+                        locate.resolve(root_vpid, crate::pid::Strategy::MateThenArithmetic)?;
                     let report = match page_io::read_page(shard, coord) {
-                        page_io::PageRead::Ok(buf) => Some(PageReport::decode(&buf, *root_vpid)),
+                        page_io::PageRead::Ok(buf) => Some(PageReport::decode(&buf, root_vpid)),
                         _ => None,
                     };
                     let obj = JsonObject::new()
                         .field("shard", shard.id as u64)
                         .field("db_name", db.clone())
-                        .field("table_name", table.clone())
-                        .field("root_vpid", *root_vpid)
+                        .field("table_name", entry.name.clone())
+                        .field("root_vpid", root_vpid)
                         .field(
                             "root_type",
                             report
                                 .as_ref()
                                 .map(|r| format!("{:?}", r.page_type))
                                 .unwrap_or_else(|| "?".to_string()),
-                        );
+                        )
+                        .field("format", entry.format_name())
+                        .field("page_size", entry.page_size as u64);
                     json_row(&mut out, &obj)?;
                 }
             }

@@ -38,6 +38,7 @@ fn setup(num_shards: usize) -> Fixture {
         chunk_cache_size: 4,
         reply_bus_count: None,
         wal_mode: Default::default(),
+        table_format: Default::default(),
     };
     let mgr = ShardManager::open(opts).expect("open mgr");
     mgr.create_db("app").expect("create db");

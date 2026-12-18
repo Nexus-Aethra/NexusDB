@@ -39,6 +39,33 @@ use page::{
 use crate::btree::BTreeError;
 use crate::pager::Pager;
 
+/// Table storage format selected at table creation time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TableFormat {
+    /// Legacy 16 KiB page format with inline values.
+    #[default]
+    Legacy,
+    /// Segment data store + B-tree index (`key -> data_id`).
+    SegmentV2,
+}
+
+impl TableFormat {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "legacy" | "" => Some(Self::Legacy),
+            "segment_v2" | "segmentv2" | "segment" => Some(Self::SegmentV2),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::SegmentV2 => "segment_v2",
+        }
+    }
+}
+
 /// Table storage format markers stored in the TableDirectory BTree value.
 pub const TABLE_FORMAT_LEGACY: u8 = 0;
 pub const TABLE_FORMAT_SEGMENT_V2: u8 = 1;

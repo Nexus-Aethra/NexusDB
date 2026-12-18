@@ -88,6 +88,7 @@ fn main() {
         // (worker_id % buses.len()) 导致两个 worker 抢同一 bus, 回包路由错乱/卡住.
         reply_bus_count: Some(num_workers.max(num_shards)),
         wal_mode: Default::default(),
+        table_format: Default::default(),
     };
 
     println!("[setup] opening ShardManager with {num_shards} shards...");

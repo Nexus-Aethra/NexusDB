@@ -45,6 +45,8 @@ pub struct ShardManagerOptions {
     pub reply_bus_count: Option<usize>,
     /// ⭐ WAL (F60): 预写日志档位 (Off / Periodic 默认 / Strict).
     pub wal_mode: storage::wal::WalMode,
+    /// Default storage format for tables created on shards (16 KiB index pages).
+    pub table_format: storage::TableFormat,
 }
 
 /// 扫描结果: (物理 key, value) 对的列表 —— 各 shard 归并后的全局结果.
@@ -62,6 +64,7 @@ impl ShardManagerOptions {
             chunk_cache_size: 4,
             reply_bus_count: None,
             wal_mode: storage::wal::WalMode::default(),
+            table_format: storage::TableFormat::Legacy,
         }
     }
 }
@@ -242,6 +245,7 @@ impl ShardManager {
             let router = router.clone();
             let reply_sink_clone = reply_sink_arc.clone();
             let reply_bus_clone = reply_bus_set.clone();
+            let table_format = opts.table_format;
             let join = thread::Builder::new()
                 .name(format!("shard-{shard_id}"))
                 .stack_size(4 * 1024 * 1024)
@@ -249,6 +253,7 @@ impl ShardManager {
                     shard_thread_main(
                         shard_id,
                         storage_opts,
+                        table_format,
                         router,
                         inbox,
                         task_inbox,

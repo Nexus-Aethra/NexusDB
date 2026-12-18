@@ -31,6 +31,7 @@ fn start_sql_server_with_limits(
         chunk_cache_size: 4,
         reply_bus_count: None,
         wal_mode: Default::default(),
+        table_format: Default::default(),
     };
     let mgr = Arc::new(ShardManager::open(opts).expect("open mgr"));
     mgr.create_db("app").expect("create db");
@@ -54,6 +55,71 @@ fn start_sql_server_with_limits(
     };
     let server = NetworkServer::start(cfg).expect("start server");
     (server, mgr)
+}
+
+fn start_segment_sql_server() -> (NetworkServer, Arc<ShardManager>, tempfile::TempDir) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let opts = ShardManagerOptions {
+        num_shards: 3,
+        block_root: tmp.path().to_path_buf(),
+        create_if_missing: true,
+        io_backend: IoBackend::StdFs,
+        io_config: IoBackendConfig::default(),
+        chunk_cache_size: 4,
+        reply_bus_count: None,
+        wal_mode: Default::default(),
+        table_format: storage::TableFormat::SegmentV2,
+    };
+    let mgr = Arc::new(ShardManager::open(opts).expect("open mgr"));
+    mgr.create_db("app").expect("create db");
+    mgr.create_table("app", "kv").expect("create table");
+    let cfg = NetworkServerConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        shard_manager: mgr.clone(),
+        worker_count: 1,
+        default_db: "app".to_string(),
+        default_table: "kv".to_string(),
+        inbox_capacity: 64,
+        protocol: ProtocolKind::Sql,
+        limits: KvLimits::default(),
+        auth_password: None,
+        worker_id_base: 0,
+        sql_shared: network::new_sql_shared(),
+        tls_config: None,
+        shared_workers: None,
+    };
+    let server = NetworkServer::start(cfg).expect("start server");
+    (server, mgr, tmp)
+}
+
+fn has_segment_store(root: &std::path::Path) -> bool {
+    fn walk(dir: &std::path::Path) -> bool {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        for ent in rd.flatten() {
+            let path = ent.path();
+            if !path.is_dir() {
+                continue;
+            }
+            if ent.file_name() == "segments" {
+                if let Ok(sub) = std::fs::read_dir(&path) {
+                    for s in sub.flatten() {
+                        if s.file_name().to_string_lossy().starts_with("db_")
+                            && s.path().join("handles").join("handle.base").exists()
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            if walk(&path) {
+                return true;
+            }
+        }
+        false
+    }
+    walk(root)
 }
 
 // ===== 最小 MySQL 客户端 =====
@@ -1211,6 +1277,7 @@ fn start_sql_server_n(workers: usize) -> (NetworkServer, Arc<ShardManager>) {
         chunk_cache_size: 4,
         reply_bus_count: Some(workers.max(3)),
         wal_mode: Default::default(),
+        table_format: Default::default(),
     };
     let mgr = Arc::new(ShardManager::open(opts).expect("open mgr"));
     mgr.create_db("app").expect("create db");
@@ -1424,6 +1491,7 @@ fn mysql_txn_unique_single_shard() {
         chunk_cache_size: 4,
         reply_bus_count: Some(3),
         wal_mode: Default::default(),
+        table_format: Default::default(),
     };
     let mgr = Arc::new(ShardManager::open(opts).expect("open mgr"));
     mgr.create_db("app").expect("create db");
@@ -1902,6 +1970,7 @@ fn mysql_plain_unique_unchanged() {
         chunk_cache_size: 4,
         reply_bus_count: Some(3),
         wal_mode: Default::default(),
+        table_format: Default::default(),
     };
     let mgr = Arc::new(ShardManager::open(opts).expect("open mgr"));
     mgr.create_db("app").expect("create db");
@@ -1950,6 +2019,7 @@ fn mysql_composite_unique() {
         chunk_cache_size: 4,
         reply_bus_count: Some(3),
         wal_mode: Default::default(),
+        table_format: Default::default(),
     };
     let mgr = Arc::new(ShardManager::open(opts).expect("open mgr"));
     mgr.create_db("app").expect("create db");
@@ -2006,6 +2076,7 @@ fn mysql_composite_index_query_correctness() {
         chunk_cache_size: 4,
         reply_bus_count: Some(3),
         wal_mode: Default::default(),
+        table_format: Default::default(),
     };
     let mgr = Arc::new(ShardManager::open(opts).expect("open mgr"));
     mgr.create_db("app").expect("create db");
@@ -2090,6 +2161,7 @@ fn mysql_foreign_key_cascade() {
         chunk_cache_size: 4,
         reply_bus_count: Some(3),
         wal_mode: Default::default(),
+        table_format: Default::default(),
     };
     let mgr = Arc::new(ShardManager::open(opts).expect("open mgr"));
     mgr.create_db("app").expect("create db");
@@ -2524,6 +2596,7 @@ fn mysql_update_set_expr() {
         chunk_cache_size: 4,
         reply_bus_count: Some(3),
         wal_mode: Default::default(),
+        table_format: Default::default(),
     };
     let mgr = Arc::new(ShardManager::open(opts).expect("open mgr"));
     mgr.create_db("app").expect("create db");
@@ -2641,6 +2714,7 @@ fn mysql_foreign_key_referential_integrity() {
         chunk_cache_size: 4,
         reply_bus_count: Some(3),
         wal_mode: Default::default(),
+        table_format: Default::default(),
     };
     let mgr = Arc::new(ShardManager::open(opts).expect("open mgr"));
     mgr.create_db("app").expect("create db");
@@ -2713,6 +2787,7 @@ fn mysql_pk_range_scan() {
         chunk_cache_size: 4,
         reply_bus_count: Some(3),
         wal_mode: Default::default(),
+        table_format: Default::default(),
     };
     let mgr = Arc::new(ShardManager::open(opts).expect("open mgr"));
     mgr.create_db("app").expect("create db");
@@ -2788,6 +2863,7 @@ fn mysql_huge_insert_no_deadlock() {
         chunk_cache_size: 4,
         reply_bus_count: Some(3),
         wal_mode: Default::default(),
+        table_format: Default::default(),
     };
     let mgr = Arc::new(ShardManager::open(opts).expect("open mgr"));
     mgr.create_db("app").expect("create db");
@@ -4720,6 +4796,120 @@ fn mysql_top_level_literal_projection() {
     );
 
     drop(c);
+    server.shutdown().unwrap();
+    drop(mgr);
+}
+
+#[test]
+fn mysql_segment_table_format_e2e() {
+    let (server, mgr, tmp) = start_segment_sql_server();
+    let mut c1 = MyConn::handshake_login(&server, "");
+    let mut c2 = MyConn::handshake_login(&server, "");
+
+    // DDL via SQL CREATE TABLE (lazy ensure_table on shards must create segment tables).
+    assert_eq!(
+        c1.query(
+            "CREATE TABLE users (id INT PRIMARY KEY, name TEXT NOT NULL, score DOUBLE, INDEX(name), INDEX(score))"
+        ),
+        QueryResult::Ok { affected: 0 }
+    );
+    for i in 1..=6 {
+        let score = format!("{}.0", i);
+        let name = match i % 3 {
+            0 => "carol",
+            1 => "alice",
+            _ => "bob",
+        };
+        assert_eq!(
+            c1.query(&format!(
+                "INSERT INTO users VALUES ({i}, '{name}', {score})"
+            )),
+            QueryResult::Ok { affected: 1 }
+        );
+    }
+    // Primary key point lookup.
+    assert_eq!(c1.ids("SELECT id FROM users WHERE id = 3"), vec!["3"]);
+    // Secondary index equality + range scans.
+    assert_eq!(
+        c1.ids("SELECT id FROM users WHERE name = 'bob' ORDER BY id"),
+        vec!["2", "5"]
+    );
+    assert_eq!(
+        c1.ids("SELECT id FROM users WHERE score >= 4.0 ORDER BY id"),
+        vec!["4", "5", "6"]
+    );
+    // Row update (secondary index values must move).
+    assert_eq!(
+        c1.query("UPDATE users SET name = 'robert', score = 9.5 WHERE id = 2"),
+        QueryResult::Ok { affected: 1 }
+    );
+    assert_eq!(
+        c1.ids("SELECT id FROM users WHERE name = 'robert' ORDER BY id"),
+        vec!["2"]
+    );
+    assert_eq!(
+        c1.ids("SELECT id FROM users WHERE name = 'bob' ORDER BY id"),
+        vec!["5"]
+    );
+    // Row delete.
+    assert_eq!(
+        c1.query("DELETE FROM users WHERE id = 4"),
+        QueryResult::Ok { affected: 1 }
+    );
+    assert_eq!(
+        c1.query("SELECT id FROM users WHERE id = 4"),
+        QueryResult::Rows(vec![])
+    );
+    // Transaction commit: RYOW + isolation + persisted index updates.
+    assert_eq!(c1.query("BEGIN"), QueryResult::Ok { affected: 0 });
+    assert_eq!(
+        c1.query("INSERT INTO users VALUES (100, 'txn', 7.0)"),
+        QueryResult::Ok { affected: 1 }
+    );
+    assert_eq!(
+        c1.query("UPDATE users SET name = 'txn-upd' WHERE id = 1"),
+        QueryResult::Ok { affected: 1 }
+    );
+    assert_eq!(
+        c1.query("DELETE FROM users WHERE id = 6"),
+        QueryResult::Ok { affected: 1 }
+    );
+    assert_eq!(c1.ids("SELECT id FROM users WHERE id = 100"), vec!["100"]);
+    assert_eq!(
+        c2.query("SELECT id FROM users WHERE id = 100"),
+        QueryResult::Rows(vec![])
+    );
+    assert!(matches!(c1.query("COMMIT"), QueryResult::Ok { .. }));
+    assert_eq!(
+        c2.ids("SELECT id FROM users WHERE name = 'txn-upd' ORDER BY id"),
+        vec!["1"]
+    );
+    assert_eq!(
+        c2.ids("SELECT id FROM users WHERE name = 'txn' ORDER BY id"),
+        vec!["100"]
+    );
+    assert_eq!(
+        c2.query("SELECT id FROM users WHERE id = 6"),
+        QueryResult::Rows(vec![])
+    );
+    // Transaction rollback leaves nothing behind.
+    assert_eq!(c1.query("BEGIN"), QueryResult::Ok { affected: 0 });
+    assert_eq!(
+        c1.query("INSERT INTO users VALUES (101, 'ghost', 1.0)"),
+        QueryResult::Ok { affected: 1 }
+    );
+    assert!(matches!(c1.query("ROLLBACK"), QueryResult::Ok { .. }));
+    assert_eq!(
+        c2.query("SELECT id FROM users WHERE id = 101"),
+        QueryResult::Rows(vec![])
+    );
+    assert!(
+        has_segment_store(tmp.path()),
+        "SQL CREATE TABLE under segment_v2 config must create segment store"
+    );
+
+    drop(c1);
+    drop(c2);
     server.shutdown().unwrap();
     drop(mgr);
 }

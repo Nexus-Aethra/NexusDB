@@ -301,6 +301,72 @@ pub enum Command {
         #[arg(long)]
         ndjson: bool,
     },
+
+    /// List every SegmentV2 segment file and its committed header.
+    Segments,
+
+    /// Dump records decoded from SegmentV2 segment files.
+    SegmentDump {
+        /// Only inspect this logical db.
+        #[arg(long)]
+        db: Option<String>,
+        /// Only inspect this shard id.
+        #[arg(long)]
+        shard: Option<u32>,
+        /// Only dump this segment id.
+        #[arg(long)]
+        segment: Option<u32>,
+        /// Print the full payload hex instead of truncating to 64 bytes.
+        #[arg(long)]
+        full_hex: bool,
+    },
+
+    /// Verify SegmentV2 segment records, handle tables and value references.
+    SegmentVerify {
+        /// Only inspect this logical db.
+        #[arg(long)]
+        db: Option<String>,
+        /// Only inspect this shard id.
+        #[arg(long)]
+        shard: Option<u32>,
+    },
+
+    /// Dump SegmentV2 handle table entries (data_id -> record location).
+    HandleDump {
+        /// Only inspect this logical db.
+        #[arg(long)]
+        db: Option<String>,
+        /// Only inspect this shard id.
+        #[arg(long)]
+        shard: Option<u32>,
+    },
+
+    /// Export one table (legacy inline or segment_v2) across all shards.
+    ExportTable {
+        /// Table name to export.
+        #[arg(long)]
+        table: String,
+        /// Only export from this logical db.
+        #[arg(long)]
+        db: Option<String>,
+        /// Output format: "kv" or "json".
+        #[arg(short, long, default_value = "kv")]
+        format: String,
+    },
+
+    /// Migrate a legacy table to segment_v2 into a copy of the data
+    /// directory (`--out-dir` must not exist).
+    Migrate {
+        /// Logical db name.
+        #[arg(long)]
+        db: String,
+        /// Table name.
+        #[arg(long)]
+        table: String,
+        /// Destination directory for the migrated copy.
+        #[arg(long)]
+        out_dir: std::path::PathBuf,
+    },
 }
 
 impl Command {
@@ -322,6 +388,12 @@ impl Command {
             Command::ExportForce { .. } => "export-force",
             Command::FixMate { .. } => "fix-mate",
             Command::RescueJson { .. } => "rescue-json",
+            Command::Segments => "segments",
+            Command::SegmentDump { .. } => "segment-dump",
+            Command::SegmentVerify { .. } => "segment-verify",
+            Command::HandleDump { .. } => "handle-dump",
+            Command::ExportTable { .. } => "export-table",
+            Command::Migrate { .. } => "migrate",
         }
     }
 }

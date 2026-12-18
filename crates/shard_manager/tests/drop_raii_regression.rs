@@ -39,6 +39,7 @@ fn opts(root: std::path::PathBuf, num_shards: usize) -> ShardManagerOptions {
         chunk_cache_size: 4,
         reply_bus_count: None,
         wal_mode: Default::default(),
+        table_format: Default::default(),
     }
 }
 
