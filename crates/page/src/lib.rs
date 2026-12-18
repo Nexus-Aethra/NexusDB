@@ -76,8 +76,9 @@ pub use header::{
 pub use index::{PageIndex, Segment, pre_split_segment};
 pub use index_merge::{apply_pre_merge, apply_pre_merge_steal, pre_merge_segment};
 pub use internal::{
-    internal_child, internal_child_with_bounds, internal_delete, internal_insert, internal_new,
-    internal_new_sized, internal_push_back, internal_split, internal_update,
+    internal_child, internal_child_with_bounds, internal_delete, internal_insert,
+    internal_insert_or_update, internal_new, internal_new_sized, internal_push_back,
+    internal_split, internal_update,
 };
 pub use item::{Item, ItemKind, decode_item, encode_internal_item, encode_leaf_item};
 pub use leaf::{

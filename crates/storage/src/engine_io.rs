@@ -63,6 +63,28 @@ impl StorageEngine {
         pkey: &[u8],
         value: &[u8],
     ) -> Result<bool, RegistryError> {
+        self.put_physical_impl(db, table, pkey, value, false).await
+    }
+
+    /// WAL 重放专用物理写: 分裂传播允许重复 separator 更新 child。
+    pub(crate) async fn put_physical_replay(
+        &mut self,
+        db: &str,
+        table: &str,
+        pkey: &[u8],
+        value: &[u8],
+    ) -> Result<bool, RegistryError> {
+        self.put_physical_impl(db, table, pkey, value, true).await
+    }
+
+    async fn put_physical_impl(
+        &mut self,
+        db: &str,
+        table: &str,
+        pkey: &[u8],
+        value: &[u8],
+        idempotent_split: bool,
+    ) -> Result<bool, RegistryError> {
         let trace_enabled = self.put_trace_enabled;
         let open_start = trace_enabled.then(std::time::Instant::now);
         let entry = {
@@ -132,8 +154,11 @@ impl StorageEngine {
 
         self.pager.begin_path_trace();
         let btree_start = trace_enabled.then(std::time::Instant::now);
-        let (new_root, existed) =
-            crate::registry::table_put(&mut self.pager, table_vpid, pkey, value).await?;
+        let (new_root, existed) = if idempotent_split {
+            crate::registry::table_put_replay(&mut self.pager, table_vpid, pkey, value).await?
+        } else {
+            crate::registry::table_put(&mut self.pager, table_vpid, pkey, value).await?
+        };
         let btree_ns = btree_start
             .map(|start| start.elapsed().as_nanos() as u64)
             .unwrap_or(0);

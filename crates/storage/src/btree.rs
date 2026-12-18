@@ -529,7 +529,23 @@ pub async fn btree_insert(
     // 2. 读 leaf 字节, 尝试 insert
     let leaf_bytes = pager.read(leaf_vpid).await?;
     btree_insert_from_leaf(
-        pager, root_vpid, key, value, leaf_vpid, leaf_bytes, &mut path,
+        pager, root_vpid, key, value, leaf_vpid, leaf_bytes, &mut path, false,
+    )
+    .await
+}
+
+/// WAL/segment replay variant: split propagation may update an already
+/// persisted separator instead of failing with a duplicate-key error.
+pub async fn btree_insert_replay(
+    pager: &mut Pager,
+    root_vpid: Vpid,
+    key: &[u8],
+    value: &[u8],
+) -> Result<Option<Vpid>, BTreeError> {
+    let (leaf_vpid, mut path) = travel_to_leaf(pager, root_vpid, key).await?;
+    let leaf_bytes = pager.read(leaf_vpid).await?;
+    btree_insert_from_leaf(
+        pager, root_vpid, key, value, leaf_vpid, leaf_bytes, &mut path, true,
     )
     .await
 }
@@ -537,6 +553,7 @@ pub async fn btree_insert(
 /// Insert a new key using a leaf and split path returned by
 /// [`travel_to_leaf_with_path`].  This is the fresh-write fast path used by
 /// `table_put`: it avoids the former second root-to-leaf traversal.
+#[allow(clippy::too_many_arguments)]
 pub async fn btree_insert_from_leaf(
     pager: &mut Pager,
     root_vpid: Vpid,
@@ -545,6 +562,7 @@ pub async fn btree_insert_from_leaf(
     leaf_vpid: Vpid,
     mut leaf_bytes: crate::page_pool::PageBuf,
     path: &mut TravelPath,
+    idempotent_split: bool,
 ) -> Result<Option<Vpid>, BTreeError> {
     let insert_result = leaf_insert(&mut leaf_bytes, key, value);
 
@@ -602,7 +620,14 @@ pub async fn btree_insert_from_leaf(
             // 4d. propagate split up: 处理 parent insert (split_key, right_vpid)
             //     old_root_vpid 用来 root split 时作为新 root 的 first_child
             let new_root = propagate_split_up(
-                pager, path, root_vpid, &split_key, right_vpid, page_size, &mut batch,
+                pager,
+                path,
+                root_vpid,
+                &split_key,
+                right_vpid,
+                page_size,
+                &mut batch,
+                idempotent_split,
             )
             .await?;
             batch.submit(pager).await?;
@@ -653,6 +678,7 @@ pub async fn btree_insert_from_leaf(
 ///
 /// **参数**:
 /// - `old_root_vpid`: 原始 root, 供 root split 时用作 first_child
+#[allow(clippy::too_many_arguments)]
 async fn propagate_split_up(
     pager: &mut Pager,
     path: &mut TravelPath,
@@ -661,6 +687,7 @@ async fn propagate_split_up(
     new_right_vpid: Vpid,
     page_size: usize,
     batch: &mut crate::pager::PageWriteBatch,
+    idempotent_split: bool,
 ) -> Result<Option<Vpid>, BTreeError> {
     let mut current_split_key = split_key.to_vec();
     let mut current_right_vpid = new_right_vpid;
@@ -669,8 +696,18 @@ async fn propagate_split_up(
     while let Some(step) = path.stack.pop() {
         let parent_vpid = step.internal_vpid;
         let mut parent_bytes = pager.read(parent_vpid).await?;
-        // 尝试 insert (current_split_key, current_right_vpid) 到 parent
-        match internal_insert(&mut parent_bytes, &current_split_key, current_right_vpid) {
+        // 尝试 insert (current_split_key, current_right_vpid) 到 parent。
+        // WAL 重放允许 separator 已存在时更新 child，正常写入仍严格拒绝重复。
+        let insert_result = if idempotent_split {
+            page::internal_insert_or_update(
+                &mut parent_bytes,
+                &current_split_key,
+                current_right_vpid,
+            )
+        } else {
+            internal_insert(&mut parent_bytes, &current_split_key, current_right_vpid)
+        };
+        match insert_result {
             Ok(()) => {
                 // 成功: 写回 parent, 返回
                 batch.add(parent_vpid, parent_bytes);
@@ -692,8 +729,22 @@ async fn propagate_split_up(
                 // 之前代码无条件 insert 到 parent_right, 在 current_split_key < new_split_key
                 // 时会错位 (lookup 路由到 parent_right 找不到).
                 if current_split_key.as_slice() >= new_split_key.as_slice() {
-                    page::internal_insert(
-                        &mut parent_right,
+                    if idempotent_split {
+                        page::internal_insert_or_update(
+                            &mut parent_right,
+                            &current_split_key,
+                            current_right_vpid,
+                        )?;
+                    } else {
+                        page::internal_insert(
+                            &mut parent_right,
+                            &current_split_key,
+                            current_right_vpid,
+                        )?;
+                    }
+                } else if idempotent_split {
+                    page::internal_insert_or_update(
+                        &mut parent_bytes,
                         &current_split_key,
                         current_right_vpid,
                     )?;

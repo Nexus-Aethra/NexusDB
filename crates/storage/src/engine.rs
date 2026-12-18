@@ -443,10 +443,11 @@ impl StorageEngine {
             };
             let segs = crate::wal::WalWriter::existing_segments(&wal_dir, shard_id);
             if !segs.is_empty() {
-                engine.replay_wal_segments(&segs).await;
-                // 重放产物立即全量落盘 (数据+meta+segment), 之后段可安全删除
+                let replay_result = engine.replay_wal_segments(&segs).await;
+                // 无论重放是否完整, 已成功的产物先落盘, 保证重试幂等。
                 engine.pager.flush().await?;
                 engine.sync_segment_backends()?;
+                replay_result?;
                 crate::wal::WalWriter::purge_replayed(&segs);
             }
             engine.wal = Some(
@@ -468,7 +469,10 @@ impl StorageEngine {
 
     /// ⭐ WAL (F60): 按段序逐条重放 (幂等: 结果态 put / delete).
     /// db/table 已不存在 (drop 后残留记录) → warn 跳过不 panic.
-    async fn replay_wal_segments(&mut self, segs: &[std::path::PathBuf]) {
+    async fn replay_wal_segments(
+        &mut self,
+        segs: &[std::path::PathBuf],
+    ) -> Result<(), StorageError> {
         let mut applied = 0u64;
         let mut skipped = 0u64;
         let mut errors = 0u64;
@@ -519,7 +523,7 @@ impl StorageEngine {
             } else {
                 match &rec.value {
                     Some(v) => self
-                        .put_physical(&rec.db, &rec.table, &rec.pkey, v)
+                        .put_physical_replay(&rec.db, &rec.table, &rec.pkey, v)
                         .await
                         .map(|_| ()),
                     None => self
@@ -552,6 +556,13 @@ impl StorageEngine {
             eprintln!(
                 "[storage] WAL replay: {applied} applied, {skipped} skipped (stale/uncommitted), {errors} ERRORS"
             );
+        }
+        if errors == 0 {
+            Ok(())
+        } else {
+            Err(StorageError::Io(io::Error::other(format!(
+                "WAL replay failed with {errors} error(s); segments retained for retry"
+            ))))
         }
     }
 
