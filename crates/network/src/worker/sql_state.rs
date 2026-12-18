@@ -72,6 +72,14 @@ pub struct SqlTxnAgg {
     pub error: Option<String>,
 }
 
+/// `information_schema.segment_stats` broadcast aggregation (seq → state).
+pub struct SegStatsAgg {
+    pub spec: super::SysQuerySpec,
+    pub remaining: usize,
+    pub rows: Vec<Vec<ColValue>>,
+    pub error: Option<String>,
+}
+
 /// ⭐ F65: 全局 UNIQUE INSERT 编排状态机 (autocommit 单行).
 /// 顺序推进: 逐列 Reserve → (committed 冲突时) Verify → 写行 → 逐列 Confirm.
 /// 至多一个在途 shard op, 每个 reply 推进一步 (契合 worker 事件驱动).

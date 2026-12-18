@@ -25,6 +25,7 @@ fn start_http_server(token: Option<&str>) -> (NetworkServer, Arc<ShardManager>) 
         reply_bus_count: None,
         wal_mode: Default::default(),
         table_format: Default::default(),
+        page_size: 16384,
     };
     let mgr = Arc::new(ShardManager::open(opts).expect("open mgr"));
     mgr.create_db("app").expect("create db");

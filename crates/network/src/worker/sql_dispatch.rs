@@ -446,9 +446,14 @@ fn sql_dispatch_stmt_inner(
                 offset,
                 exists: false,
             };
-            // 纯 db 列表的虚拟表 (schemata / pg_namespace) → 零任务直接合成;
-            // 需表/列元数据的 → 发 CatalogDump 挂起
-            if spec.needs_catalog() {
+            // Segment store 观测表 (需全 shard 广播聚合, 不是单 shard catalog).
+            if is_segment_stats_spec(&spec) {
+                start_segment_stats_query(
+                    conn, conn_id, seq, worker_id, db, shard_inboxes, num_shards, spec,
+                );
+            } else if spec.needs_catalog() {
+                // 纯 db 列表的虚拟表 (schemata / pg_namespace) → 零任务直接合成;
+                // 需表/列元数据的 → 发 CatalogDump 挂起
                 conn.sql_sysq.insert(seq, spec);
                 let op = BatchOp::CatalogDump { db: db.clone() };
                 let sid = hash_route_key(db, "", &[], num_shards);
@@ -487,7 +492,11 @@ fn sql_dispatch_stmt_inner(
                     offset,
                     exists: true,
                 };
-                if spec.needs_catalog() {
+                if is_segment_stats_spec(&spec) {
+                    start_segment_stats_query(
+                        conn, conn_id, seq, worker_id, db, shard_inboxes, num_shards, spec,
+                    );
+                } else if spec.needs_catalog() {
                     conn.sql_sysq.insert(seq, spec);
                     let op = BatchOp::CatalogDump { db: db.clone() };
                     let sid = hash_route_key(db, "", &[], num_shards);
@@ -552,6 +561,8 @@ fn sql_dispatch_stmt_inner(
             table,
             schema,
             if_not_exists,
+            format,
+            page_size,
         } => {
             // ⭐ IF NOT EXISTS: 表已存在 → 静默跳过 (直接 OK, 不广播)
             if if_not_exists {
@@ -579,6 +590,8 @@ fn sql_dispatch_stmt_inner(
                     db: db.clone(),
                     table: table_arc.clone(),
                     bytes: bytes.clone(),
+                    format,
+                    page_size,
                 };
                 push_task_grouped(conn_id, seq, worker_id, sid as u32, sid, op, shard_inboxes);
             }
@@ -1230,6 +1243,40 @@ pub(crate) fn sql_plan_select(schema: &TableSchema, pred: &Pred<Cond>) -> Result
     // ⭐ S2: 无可用索引 → 全表扫 + 残余过滤 (v1 的报错路径退役)
     Ok(SqlPlan::FullScan)
 }
+fn is_segment_stats_spec(spec: &SysQuerySpec) -> bool {
+    (spec.catalog.eq_ignore_ascii_case("information_schema")
+        || spec.catalog.eq_ignore_ascii_case("__show__"))
+        && spec.table.eq_ignore_ascii_case("segment_stats")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_segment_stats_query(
+    conn: &mut ConnState,
+    conn_id: u64,
+    seq: u64,
+    worker_id: u32,
+    db: &std::sync::Arc<str>,
+    shard_inboxes: &[SharedTaskInbox],
+    num_shards: usize,
+    spec: SysQuerySpec,
+) {
+    conn.sql_seg_stats.insert(
+        seq,
+        SegStatsAgg {
+            spec,
+            remaining: num_shards,
+            rows: Vec::new(),
+            error: None,
+        },
+    );
+    for sid in 0..num_shards {
+        let op = BatchOp::SegmentStats {
+            db: Some(db.clone()),
+        };
+        push_task_grouped(conn_id, seq, worker_id, sid as u32, sid, op, shard_inboxes);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// ⭐ 审计新 P1-9: panic 隔离原语 — panic 必须被捕获为 Err (而非杀死

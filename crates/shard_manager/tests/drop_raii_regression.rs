@@ -40,6 +40,7 @@ fn opts(root: std::path::PathBuf, num_shards: usize) -> ShardManagerOptions {
         reply_bus_count: None,
         wal_mode: Default::default(),
         table_format: Default::default(),
+        page_size: 16384,
     }
 }
 

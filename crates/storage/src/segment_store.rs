@@ -448,6 +448,28 @@ impl SegmentStore {
         self.pending_end <= self.committed_end
     }
 
+    /// Sum of `committed_bytes` across every segment file in the store.
+    pub fn total_committed_bytes(&self) -> io::Result<u64> {
+        let mut sum = 0u64;
+        for id in list_segment_ids(self.dir())? {
+            if let Some(h) = self.segment_header(id)? {
+                sum = sum.saturating_add(h.committed_bytes);
+            }
+        }
+        Ok(sum)
+    }
+
+    /// Sum of committed record counts across every segment file.
+    pub fn total_record_count(&self) -> io::Result<u64> {
+        let mut sum = 0u64;
+        for id in list_segment_ids(self.dir())? {
+            if let Some(h) = self.segment_header(id)? {
+                sum = sum.saturating_add(h.record_count);
+            }
+        }
+        Ok(sum)
+    }
+
     fn segment_path(&self, segment_id: u32) -> PathBuf {
         self.dir.join(seg_file_name(segment_id))
     }

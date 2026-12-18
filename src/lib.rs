@@ -136,6 +136,8 @@ pub struct EmbeddedOptions {
     pub io_backend: EmbeddedIoBackend,
     /// Default format for tables created through `Database::create_table`.
     pub table_format: storage::TableFormat,
+    /// Default page size for new tables (currently only 16384 is supported).
+    pub page_size: u16,
 }
 
 impl EmbeddedOptions {
@@ -156,6 +158,7 @@ impl Default for EmbeddedOptions {
             wal_mode: storage::wal::WalMode::default(),
             io_backend: EmbeddedIoBackend::default(),
             table_format: storage::TableFormat::Legacy,
+            page_size: storage::TABLE_DEFAULT_PAGE_SIZE,
         }
     }
 }
@@ -190,6 +193,7 @@ impl NexusDb {
         manager_options.io_backend = options.io_backend.to_storage();
         manager_options.io_config = storage::IoBackendConfig::from(manager_options.io_backend);
         manager_options.table_format = options.table_format;
+        manager_options.page_size = options.page_size;
         let manager = Arc::new(ShardManager::open(manager_options)?);
         Ok(Self { manager })
     }
@@ -257,6 +261,32 @@ impl Database {
     pub fn create_table(&self, name: impl Into<Arc<str>>) -> EmbeddedResult<Table> {
         let name = name.into();
         self.manager.create_table(&self.name, &name)?;
+        Ok(self.table(name))
+    }
+
+    /// Creates a table with an explicit storage format (overrides
+    /// [`EmbeddedOptions::table_format`]).
+    pub fn create_table_with_format(
+        &self,
+        name: impl Into<Arc<str>>,
+        format: storage::TableFormat,
+    ) -> EmbeddedResult<Table> {
+        let name = name.into();
+        self.manager
+            .create_table_with_format(&self.name, &name, format)?;
+        Ok(self.table(name))
+    }
+
+    /// Creates a table with explicit storage format and page size.
+    pub fn create_table_with_options(
+        &self,
+        name: impl Into<Arc<str>>,
+        format: storage::TableFormat,
+        page_size: u16,
+    ) -> EmbeddedResult<Table> {
+        let name = name.into();
+        self.manager
+            .create_table_with_options(&self.name, &name, format, page_size)?;
         Ok(self.table(name))
     }
 }
@@ -1422,4 +1452,65 @@ mod tests {
         drop(app);
         db.close().unwrap();
     }
+
+    #[test]
+    fn segment_table_format_per_table_selection_embedded() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut options = EmbeddedOptions::new(temp.path());
+        options.num_shards = 2;
+        options.table_format = storage::TableFormat::Legacy;
+        let db = NexusDb::open(options.clone()).unwrap();
+        let app = db.create_database("app").unwrap();
+        let seg = app
+            .create_table_with_format("seg", storage::TableFormat::SegmentV2)
+            .unwrap();
+        let plain = app.create_table("plain").unwrap();
+        seg.set(b"k1", b"v1").unwrap();
+        plain.set(b"k2", b"v2").unwrap();
+        assert_eq!(seg.get(b"k1").unwrap(), Some(b"v1".to_vec()));
+        assert_eq!(plain.get(b"k2").unwrap(), Some(b"v2".to_vec()));
+        assert!(has_segment_store(temp.path()));
+        assert!(
+            app.create_table_with_options("bad", storage::TableFormat::SegmentV2, 8192)
+                .is_err(),
+            "unsupported page size must be rejected at top-level API"
+        );
+        drop(seg);
+        drop(plain);
+        drop(app);
+        db.close().unwrap();
+
+        let reopened = NexusDb::open(options).unwrap();
+        let app = reopened.database("app").unwrap();
+        assert_eq!(
+            app.table("seg").get(b"k1").unwrap(),
+            Some(b"v1".to_vec())
+        );
+        assert_eq!(
+            app.table("plain").get(b"k2").unwrap(),
+            Some(b"v2".to_vec())
+        );
+        drop(app);
+        reopened.close().unwrap();
+    }
+
+
+    #[test]
+    fn embedded_options_unsupported_page_size_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut options = EmbeddedOptions::new(temp.path());
+        options.page_size = 8192;
+        let db = NexusDb::open(options).unwrap();
+        let app = db.create_database("app").unwrap();
+        let res = app.create_table("t");
+        assert!(res.is_err(), "unsupported page size must fail at create_table");
+        let err = res.err().unwrap();
+        assert!(
+            err.to_string().contains("unsupported page size"),
+            "unexpected error: {err}"
+        );
+        drop(app);
+        db.close().unwrap();
+    }
+
 }

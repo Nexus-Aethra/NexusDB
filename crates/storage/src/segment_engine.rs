@@ -21,6 +21,20 @@ fn db_dir_name(db: &str) -> String {
     s
 }
 
+/// Per-(shard, db) segment store observability snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentStoreStats {
+    pub db: String,
+    pub segments: usize,
+    pub committed_bytes: u64,
+    pub records: u64,
+    pub alive_handles: usize,
+    pub tombstone_handles: usize,
+    pub free_handles: usize,
+    pub pending_tombstones: usize,
+    pub clean: bool,
+}
+
 impl StorageEngine {
     pub(crate) fn segment_db_dir(&self, db: &str) -> PathBuf {
         self.pager
@@ -99,6 +113,79 @@ impl StorageEngine {
             b.handles.free_count(),
             b.handles.is_clean() && b.segments.is_clean(),
         ))
+    }
+
+    /// Read-only observability snapshot for segment stores (one row per db).
+    ///
+    /// Only inspects stores already opened or present on disk; never materializes
+    /// an empty store for legacy-only databases.
+    pub fn segment_stats_all(
+        &mut self,
+        db_filter: Option<&str>,
+    ) -> Result<Vec<SegmentStoreStats>, RegistryError> {
+        let dbs: Vec<String> = match db_filter {
+            Some(db) => {
+                if self.list_dbs().iter().any(|d| d == db) {
+                    vec![db.to_string()]
+                } else {
+                    Vec::new()
+                }
+            }
+            None => self.list_dbs(),
+        };
+        let mut out = Vec::new();
+        for db in dbs {
+            if !self.segment_backends.contains_key(&db) {
+                let dir = self.segment_db_dir(&db);
+                if !dir.exists() {
+                    continue;
+                }
+                let backend = crate::segment_table::SegmentBackend::open(&dir)?;
+                self.segment_backends.insert(db.clone(), backend);
+            }
+            let pending_tombstones: usize = self
+                .segment_tombstone_counts
+                .iter()
+                .filter(|((d, _), _)| d == &db)
+                .map(|(_, n)| *n)
+                .sum();
+            let (segments, committed_bytes, records, alive_handles, tombstone_handles, free_handles, clean) = {
+                let Self {
+                    segment_backends, ..
+                } = self;
+                let b = segment_backends.get_mut(&db).unwrap();
+                let segments = b.segments.segment_count();
+                let committed_bytes = b.segments.total_committed_bytes()?;
+                let records = b.segments.total_record_count()?;
+                let live = b.handles.collect_live()?;
+                let alive_handles = live.iter().filter(|(_, e)| e.is_alive()).count();
+                let tombstone_handles = live.iter().filter(|(_, e)| e.is_tombstone()).count();
+                let free_handles = b.handles.free_count();
+                let clean = b.handles.is_clean() && b.segments.is_clean();
+                (
+                    segments,
+                    committed_bytes,
+                    records,
+                    alive_handles,
+                    tombstone_handles,
+                    free_handles,
+                    clean,
+                )
+            };
+            out.push(SegmentStoreStats {
+                db,
+                segments,
+                committed_bytes,
+                records,
+                alive_handles,
+                tombstone_handles,
+                free_handles,
+                pending_tombstones,
+                clean,
+            });
+        }
+        out.sort_by(|a, b| a.db.cmp(&b.db));
+        Ok(out)
     }
 
     /// Background maintenance: purge tombstones for tables with enough

@@ -1319,6 +1319,8 @@ pub(crate) fn sql_run_dml(
                         db: db.clone(),
                         table: table_arc.clone(),
                         bytes: bytes.clone(),
+                        format: None,
+                        page_size: None,
                     };
                     push_task_grouped(conn_id, seq, worker_id, sid as u32, sid, op, shard_inboxes);
                 }
@@ -1370,6 +1372,8 @@ pub(crate) fn sql_run_dml(
                     db: db.clone(),
                     table: table_arc.clone(),
                     bytes: bytes.clone(),
+                    format: None,
+                    page_size: None,
                 };
                 push_task_grouped(conn_id, seq, worker_id, sid as u32, sid, op, shard_inboxes);
             }
@@ -1395,6 +1399,8 @@ pub(crate) fn sql_run_dml(
                     db: db.clone(),
                     table: table_arc.clone(),
                     bytes: bytes.clone(),
+                    format: None,
+                    page_size: None,
                 };
                 push_task_grouped(conn_id, seq, worker_id, sid as u32, sid, op, shard_inboxes);
             }

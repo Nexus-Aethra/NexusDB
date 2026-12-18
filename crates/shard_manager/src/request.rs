@@ -126,6 +126,10 @@ pub enum ShardRequest {
     PrepareCreateTable {
         db: String,
         table: String,
+        /// 显式存储格式 (None = 使用 shard 默认表格式).
+        format: Option<storage::TableFormat>,
+        /// 显式页大小 (None = 默认 16 KiB).
+        page_size: Option<u16>,
         txn_id: TxnId,
         reply: ReplySender,
     },
@@ -755,6 +759,8 @@ pub enum BatchOp {
     /// ⭐ F66: catalog 快照 — 列一个 db 的全部表名 + schema 字节 (任意单 shard,
     /// schema 每 shard 全副本). 回 Catalog(Vec<(table, schema_bytes)>).
     CatalogDump { db: std::sync::Arc<str> },
+    /// 广播 op: 读取本 shard 的 segment store 观测快照 (可选定 db).
+    SegmentStats { db: Option<std::sync::Arc<str>> },
     /// ⭐ 广播 op: caller 对**每个 shard** 各发一份 (不走 hash 路由),
     /// shard 内闭环 "本地索引扫 → 本地回表", 回 Rows; 界为闭区间,
     /// limit 每 shard 本地生效 (0 = 不限), 聚合方归并后截断.
@@ -773,6 +779,10 @@ pub enum BatchOp {
         db: std::sync::Arc<str>,
         table: std::sync::Arc<str>,
         bytes: Vec<u8>,
+        /// CREATE TABLE 可显式指定存储格式；ALTER TABLE 等既有表传 None.
+        format: Option<storage::TableFormat>,
+        /// CREATE TABLE 可显式指定页大小；None = 默认 16 KiB.
+        page_size: Option<u16>,
     },
     /// ⭐ X2: 读表 schema 字节 (worker 缓存 miss 时定向 shard 0). 回 GetValue.
     GetSchemaOp {
@@ -882,6 +892,7 @@ impl BatchOp {
             } => (db.as_ref(), table.as_ref(), enc_val.as_slice()),
             // ⭐ F66: catalog dump 任意单 shard (空 key 路由)
             CatalogDump { db } => (db.as_ref(), "", &[]),
+            SegmentStats { db } => (db.as_deref().unwrap_or(""), "", &[]),
             SetSchemaOp { db, table, .. } | GetSchemaOp { db, table } => {
                 (db.as_ref(), table.as_ref(), &[])
             }
@@ -985,7 +996,7 @@ impl BatchOp {
             | StealUnique { .. }
             | ConfirmUnique { .. }
             | ReleaseUnique { .. } => None,
-            CatalogDump { .. } => None,
+            CatalogDump { .. } | SegmentStats { .. } => None,
         }
     }
 }
@@ -1007,6 +1018,15 @@ pub struct ReadCheck {
 
 /// ⭐ M3-5 (CBO): 索引列 (min, max) 字节边界 (None = 该列无值, 不参与直方图).
 pub type RangeBound = (Option<Vec<u8>>, Option<Vec<u8>>);
+
+/// One table entry in a catalog snapshot (schema + storage metadata).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatalogTable {
+    pub table: String,
+    pub schema: Vec<u8>,
+    pub format: storage::TableFormat,
+    pub page_size: u16,
+}
 
 /// 单个 batch 操作的结果.
 ///
@@ -1046,8 +1066,10 @@ pub enum BatchResult {
         holder_txn: u64,
         holder_pk: Vec<u8>,
     },
-    /// ⭐ F66: catalog 快照 — (table_name, schema_bytes) 列表.
-    Catalog(Vec<(String, Vec<u8>)>),
+    /// ⭐ F66: catalog 快照 — 每表含 schema 与存储格式/页大小元数据.
+    Catalog(Vec<CatalogTable>),
+    /// Segment store 观测快照 (per shard, per db).
+    SegmentStats(Vec<storage::SegmentStoreStats>),
     /// ⭐ F67 (JOIN): ScanFiltered 结果 — 只含投影列值的行 (省带宽, worker 免 decode).
     ProjRows(Vec<Vec<storage::row::ColValue>>),
     /// ⭐ M3-2 (CBO): 表近似行数估计 (EstimateRowCount 响应).

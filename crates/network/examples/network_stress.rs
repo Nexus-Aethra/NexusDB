@@ -89,6 +89,7 @@ fn main() {
         reply_bus_count: Some(num_workers.max(num_shards)),
         wal_mode: Default::default(),
         table_format: Default::default(),
+        page_size: 16384,
     };
 
     println!("[setup] opening ShardManager with {num_shards} shards...");

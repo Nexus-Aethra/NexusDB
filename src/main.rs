@@ -189,6 +189,7 @@ fn main() {
         // ⭐ WAL (F60): off | periodic (默认) | strict (validate 已挡非法值)
         wal_mode: storage::wal::WalMode::parse(&cfg.storage.wal_mode).unwrap_or_default(),
         table_format: cfg.storage.table_format().expect("validated table_format"),
+        page_size: cfg.storage.page_size().expect("validated page_size"),
     };
     let mgr = match ShardManager::open(opts) {
         Ok(m) => Arc::new(m),
@@ -634,6 +635,7 @@ fn main() {
         reply_bus_count: Some(total_workers.max(cfg.storage.num_shards)),
         wal_mode: storage::wal::WalMode::parse(&cfg.storage.wal_mode).unwrap_or_default(),
         table_format: cfg.storage.table_format().expect("validated table_format"),
+        page_size: cfg.storage.page_size().expect("validated page_size"),
     };
     let mgr = match ShardManager::open(opts) {
         Ok(m) => Arc::new(m),
