@@ -1,8 +1,8 @@
 //! Internal Page 集成测试.
 
 use page::{
-    PageType, internal_child, internal_delete, internal_insert, internal_new, internal_split,
-    page_key_count, page_set_vpid, page_type, read_checkpoint_header,
+    PageType, internal_child, internal_delete, internal_insert, internal_insert_or_update,
+    internal_new, internal_split, page_key_count, page_set_vpid, page_type, read_checkpoint_header,
 };
 
 #[test]
@@ -143,4 +143,27 @@ fn routing_uses_checkpoints_when_many_separators() {
     // 跨多个 cp
     assert_eq!(internal_child(&page, b"key_0063").unwrap(), 1000 + 63); // 第二个 cp 内
     assert_eq!(internal_child(&page, b"key_0095").unwrap(), 1000 + 95); // 第三个 cp 内
+}
+
+#[test]
+fn duplicate_separator_updates_child_for_idempotent_replay() {
+    let mut page = internal_new();
+    page_set_vpid(&mut page, 100);
+    internal_insert(&mut page, b"m", 200).unwrap();
+
+    // Crash replay can split a leaf whose parent separator was already
+    // flushed with the pre-split child. The new right page must become
+    // reachable instead of failing with "key exists".
+    internal_insert_or_update(&mut page, b"m", 300).unwrap();
+    assert_eq!(page_key_count(&page), 1);
+    assert_eq!(internal_child(&page, b"m").unwrap(), 300);
+    assert_eq!(internal_child(&page, b"z").unwrap(), 300);
+
+    // Repeating the same separator/child is also idempotent during replay.
+    internal_insert_or_update(&mut page, b"m", 300).unwrap();
+    assert_eq!(page_key_count(&page), 1);
+    assert_eq!(internal_child(&page, b"m").unwrap(), 300);
+
+    // Normal writes retain the original duplicate-separator rejection.
+    assert!(internal_insert(&mut page, b"m", 400).is_err());
 }

@@ -9,7 +9,7 @@
 use std::path::Path;
 
 use storage::engine::OpenOptions;
-use storage::wal::WalMode;
+use storage::wal::{WalMode, WalWriter};
 use storage::{IoBackend, IoBackendConfig, StorageEngine};
 
 mod common;
@@ -147,6 +147,41 @@ fn wal_stale_records_after_drop_table() {
 }
 
 #[test]
+fn wal_replay_error_retains_segments_for_retry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    run_async(async move {
+        let mut e = StorageEngine::open(opts(&root, WalMode::Strict))
+            .await
+            .unwrap();
+        e.create_db("default").await.unwrap();
+        e.create_table("default", "t").await.unwrap();
+        e.flush().await.unwrap();
+        e.close().await.unwrap();
+
+        // Empty physical keys are invalid, so this record deterministically
+        // fails during replay and exercises the retention guard.
+        let mut wal = WalWriter::open(&root, 0, WalMode::Strict, false).unwrap();
+        wal.append_put("default", "t", b"", b"v").unwrap();
+        wal.flush_and_sync().await.unwrap();
+        drop(wal);
+        let segment = WalWriter::existing_segments(&root, 0)
+            .pop()
+            .expect("wal segment");
+
+        let err = StorageEngine::open(opts(&root, WalMode::Strict))
+            .await
+            .err()
+            .expect("failed replay must refuse startup");
+        assert!(err.to_string().contains("WAL replay failed"));
+        assert!(
+            segment.exists(),
+            "failed replay must retain the WAL segment"
+        );
+    });
+}
+
+#[test]
 fn wal_off_no_files() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
@@ -209,6 +244,53 @@ fn wal_append_rejects_overlong_names() {
     // 正常名字不受影响
     assert!(w.append_put("db", "t", b"k", b"v").is_ok());
     assert!(w.append_del("db", "t", b"k").is_ok());
+}
+
+/// 已刷盘旧值 + strict WAL 覆盖写 + crash: 重放必须恢复全部新值.
+#[test]
+fn wal_replay_overwrite_after_flush_survives_crash() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    run_async(async move {
+        let mut open_opts = opts(&root, WalMode::Strict);
+        open_opts.io_backend = IoBackend::IoUring;
+        let mut e = StorageEngine::open(open_opts.clone()).await.unwrap();
+        e.create_db("default").await.unwrap();
+        e.create_table("default", "default").await.unwrap();
+        e.flush().await.unwrap();
+
+        let old_value = vec![b'a'; 128];
+        let new_value = vec![b'b'; 128];
+        for i in 0..20_000u32 {
+            let key = format!("kv_{i:08}");
+            e.table_put("default", "default", key.as_bytes(), &old_value)
+                .await
+                .unwrap();
+        }
+        e.flush().await.unwrap();
+        e.close().await.unwrap();
+
+        let mut e = StorageEngine::open(open_opts.clone()).await.unwrap();
+        for i in 0..20_000u32 {
+            let key = format!("kv_{i:08}");
+            e.table_put("default", "default", key.as_bytes(), &new_value)
+                .await
+                .unwrap();
+        }
+        e.wal_barrier().await.unwrap();
+        simulate_crash(e);
+
+        let mut e2 = StorageEngine::open(open_opts).await.unwrap();
+        for i in 0..20_000u32 {
+            let key = format!("kv_{i:08}");
+            let got = e2
+                .table_get("default", "default", key.as_bytes())
+                .await
+                .unwrap();
+            assert_eq!(got.as_deref(), Some(new_value.as_slice()), "key {key} lost");
+        }
+        e2.close().await.unwrap();
+    });
 }
 
 /// P3 回归: B 树分裂 + 大 value 溢出页 + strict WAL → crash → 重放零丢失.

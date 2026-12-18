@@ -106,6 +106,24 @@ pub fn internal_child_with_bounds(
 /// 在 internal page 中插入 (separator_key, child_vpid).
 /// 使用 PageIndex + push_back (与 leaf_insert 流程一致).
 pub fn internal_insert(page: &mut [u8], sep_key: &[u8], child_vpid: u64) -> Result<(), PageError> {
+    internal_insert_impl(page, sep_key, child_vpid, false)
+}
+
+/// WAL 重放专用: separator 已存在时更新 child, 使部分刷盘状态下的分裂传播幂等。
+pub fn internal_insert_or_update(
+    page: &mut [u8],
+    sep_key: &[u8],
+    child_vpid: u64,
+) -> Result<(), PageError> {
+    internal_insert_impl(page, sep_key, child_vpid, true)
+}
+
+fn internal_insert_impl(
+    page: &mut [u8],
+    sep_key: &[u8],
+    child_vpid: u64,
+    upsert: bool,
+) -> Result<(), PageError> {
     use crate::checkpoint::MAX_PER_CHECKPOINT;
     use crate::index::{apply_pre_split, plan_pre_split, pre_split_fits};
     use crate::ptr::InternalItemPtr;
@@ -192,23 +210,48 @@ pub fn internal_insert(page: &mut [u8], sep_key: &[u8], child_vpid: u64) -> Resu
         }
     }
 
-    // 4. 检查重复 (sep_key 已存在)
-    //    **重要**: pre_split 可能已经修改了 page, 需要 write_back 保存 pre_split 的变更.
+    // 4. 检查重复 (sep_key 已存在). Crash replay can start from a
+    // partially flushed tree where the parent already contains this
+    // separator but still points at the pre-split child. Treat separator
+    // insertion as an upsert so the newly split right page becomes reachable.
     if ptr.key() == sep_key {
+        let existing_child = ptr.child_vpid();
+        drop(ptr);
+        drop(prev_ptr);
         idx.write_back(page)?;
-        return Err(PageError::ItemDecode(
-            "key exists, overwrite not yet supported".into(),
-        ));
+        if !upsert {
+            return Err(PageError::ItemDecode(
+                "key exists, overwrite not yet supported".into(),
+            ));
+        }
+        if existing_child != child_vpid && !internal_update(page, sep_key, child_vpid)? {
+            return Err(PageError::ItemDecode(
+                "internal separator exists but child update failed".into(),
+            ));
+        }
+        return Ok(());
     }
     if let Some(p) = ptr
         .next()
         .map_err(|e| PageError::ItemDecode(format!("next: {e}")))?
         && p.key() == sep_key
     {
+        let existing_child = p.child_vpid();
+        drop(p);
+        drop(ptr);
+        drop(prev_ptr);
         idx.write_back(page)?;
-        return Err(PageError::ItemDecode(
-            "key exists, overwrite not yet supported".into(),
-        ));
+        if !upsert {
+            return Err(PageError::ItemDecode(
+                "key exists, overwrite not yet supported".into(),
+            ));
+        }
+        if existing_child != child_vpid && !internal_update(page, sep_key, child_vpid)? {
+            return Err(PageError::ItemDecode(
+                "internal separator exists but child update failed".into(),
+            ));
+        }
+        return Ok(());
     }
 
     // 5. push_back (用 prev_ptr 而非 ptr, 因为 ptr 可能是新 key 的位置)

@@ -481,6 +481,26 @@ pub async fn table_put(
     key: &[u8],
     value: &[u8],
 ) -> Result<(Option<Vpid>, bool), RegistryError> {
+    table_put_impl(pager, table_root_vpid, key, value, false).await
+}
+
+/// WAL 重放专用: 允许分裂传播对已存在 separator 做 child upsert。
+pub async fn table_put_replay(
+    pager: &mut Pager,
+    table_root_vpid: Vpid,
+    key: &[u8],
+    value: &[u8],
+) -> Result<(Option<Vpid>, bool), RegistryError> {
+    table_put_impl(pager, table_root_vpid, key, value, true).await
+}
+
+async fn table_put_impl(
+    pager: &mut Pager,
+    table_root_vpid: Vpid,
+    key: &[u8],
+    value: &[u8],
+    idempotent_split: bool,
+) -> Result<(Option<Vpid>, bool), RegistryError> {
     use crate::btree::{btree_insert_from_leaf, travel_to_leaf_with_path};
     use crate::overflow;
     use page::{leaf_get_with, leaf_update, leaf_update_with};
@@ -525,6 +545,7 @@ pub async fn table_put(
                     leaf_vpid,
                     leaf_bytes,
                     &mut path,
+                    idempotent_split,
                 )
                 .await?;
                 return Ok((new_root, false));
@@ -579,6 +600,7 @@ pub async fn table_put(
             leaf_vpid,
             leaf_bytes,
             &mut path,
+            idempotent_split,
         )
         .await
     };

@@ -12,7 +12,8 @@ use page::Vpid;
 use page::{ItemKind, PAGE_HEADER_SIZE, decode_item, page_free_off};
 
 use crate::btree::{
-    btree_collect_leaves, btree_delete, btree_insert, btree_lookup, btree_scan_from,
+    btree_collect_leaves, btree_delete, btree_insert, btree_insert_replay, btree_lookup,
+    btree_scan_from,
 };
 use crate::handle_table::{HANDLE_ALIVE, HANDLE_TOMBSTONE, HandleTable};
 use crate::pager::Pager;
@@ -169,7 +170,7 @@ pub async fn seg_table_put_replay(
         let readable = backend.segments.read_kind_value(e.loc()).is_ok();
         if e.seq >= seq && readable {
             if existing.is_none() {
-                return Ok(btree_insert(pager, root, key, &target_id.to_le_bytes()).await?);
+                return Ok(btree_insert_replay(pager, root, key, &target_id.to_le_bytes()).await?);
             }
             return Ok(None);
         }
@@ -180,7 +181,7 @@ pub async fn seg_table_put_replay(
         .write_value(target_id, txn_id, seq, value, payload_crc)?;
     backend.handles.put(target_id, loc, seq)?;
     if existing.is_none() {
-        Ok(btree_insert(pager, root, key, &target_id.to_le_bytes()).await?)
+        Ok(btree_insert_replay(pager, root, key, &target_id.to_le_bytes()).await?)
     } else {
         Ok(None)
     }
