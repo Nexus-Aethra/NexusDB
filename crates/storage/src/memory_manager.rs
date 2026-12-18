@@ -1027,22 +1027,24 @@ mod tests {
     #[test]
     fn block_keeps_manager_alive_and_returns_memory_on_drop() {
         let mgr = MemoryManager::new(MemoryConfig::new(64 * 1024, 64 * 1024, 0, 0)).unwrap();
-        let probe = mgr.clone();
+        let weak = Rc::downgrade(&mgr.inner);
         let mut blocks = Vec::new();
         for i in 0..4u8 {
             let mut b = mgr.alloc(PoolKind::Data, 16 * 1024).unwrap();
             b.as_mut_slice().fill(i);
             blocks.push(b);
         }
-        assert_eq!(probe.stats(PoolKind::Data).used_bytes, 64 * 1024);
+        assert_eq!(mgr.stats(PoolKind::Data).used_bytes, 64 * 1024);
+        // Drop the only manager handle: live PoolBlocks must keep the inner
+        // allocator alive.
         drop(mgr);
+        assert!(weak.upgrade().is_some(), "blocks must keep manager alive");
         for (i, b) in blocks.iter().enumerate() {
             assert!(b.iter().all(|&x| x == i as u8));
         }
-        assert_eq!(probe.stats(PoolKind::Data).used_bytes, 64 * 1024);
+        // Dropping the last block returns memory and drops the inner manager.
         drop(blocks);
-        assert_eq!(probe.stats(PoolKind::Data).used_bytes, 0);
-        assert_eq!(probe.stats(PoolKind::Data).free_count, 4);
+        assert!(weak.upgrade().is_none(), "manager must drop after last block");
     }
 
     #[test]

@@ -75,6 +75,8 @@ MemorySnapshot {
 - 统计可由 shard 维护循环/管理面读取；后续可接入 `information_schema` 或专门的 admin 指标。
 - `trim()` 释放 root 空闲 chunk 的内存，返回释放 chunk 数。
 
+- 块/chunk 复用时不清零（与现有 page_pool 缓冲语义一致）：调用方必须先写满/覆盖后再读；跨池复用 elastic chunk 时也不做清零。
+
 ## 3. 阶段与验收
 
 - **M1 Buddy/Root 核心**：`crates/storage/src/memory_manager.rs` 实现 4 KiB 对齐 chunk、per-order buddy 分裂/合并、真实内存块 `PoolBlock`（`Deref/DerefMut`、Drop 自动归还）；验收：分配非重叠/对齐/分裂合并/回收复用测试。
@@ -98,4 +100,4 @@ MemorySnapshot {
   - `MemoryManager::{alloc, stats, snapshot, pressure, trim}` 与 RAII `PoolBlock`（`Deref/DerefMut`，Drop 时自动归还；持有 manager 克隆保证生命周期）。
   - 严格保底：elastic chunk 总数受 `elastic_cap = max_chunks - reserved_chunks_total` 限制，数据池不能占用索引池预留 chunk；池 `max_bytes` 独立校验。
   - 压力等级按已分配（系统实际申请）chunk 比例计算：Normal/Elevated/Critical；`trim()` 只释放 root 空闲 chunk，不触碰含活块的 chunk。
-- 单元测试（`cargo test -p storage --lib memory_manager`，5 passed）：buddy 分裂/合并/对齐/非重叠/金丝雀写入、Index/Data 保底隔离与 elastic cap、池配额/root 扩容/压力/trim、配置与非法请求校验、块 Drop 归还与 manager 生命周期。
+- 单元测试（`cargo test -p storage --lib memory_manager`，7 passed）：buddy 分裂/合并/对齐/非重叠/金丝雀写入、Index/Data 保底隔离与 elastic cap、池配额/root 扩容/压力/trim、配置与非法请求校验、块 Drop 归还与 manager 生命周期。
