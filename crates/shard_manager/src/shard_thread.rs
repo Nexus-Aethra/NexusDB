@@ -551,6 +551,7 @@ pub(crate) fn shard_thread_main(
     shard_id: usize,
     storage_opts: OpenOptions,
     table_format: storage::TableFormat,
+    page_size: u16,
     _router: Arc<dyn Router>,
     inbox: crate::inbox::SharedInbox,
     task_inbox: crate::task_inbox::SharedTaskInbox,
@@ -582,6 +583,7 @@ pub(crate) fn shard_thread_main(
         match result {
             Ok(mut e) => {
                 e.set_default_table_format(table_format);
+                e.set_default_page_size(page_size);
                 *engine_init.borrow_mut() = Some(e);
                 *init_result_clone.borrow_mut() = Some(Ok(()));
             }
@@ -787,10 +789,27 @@ pub(crate) fn shard_thread_main(
                     if let Some(e) = e_borrow.as_mut() {
                         let mut results = Vec::with_capacity(ops.len());
                         for op in ops {
-                            // ⭐ T1: 惰性建表 (已存在 = registry 纯内存查表)
+                            // ⭐ T1: 惰性建表 (已存在 = registry 纯内存查表);
+                            // SetSchemaOp 显式携带格式/页大小时按显式值建表.
                             {
-                                let (db, table, _) = op.locator();
-                                if let Err(err) = block_on_io(e.ensure_table(db, table)) {
+                                let ensure = match &op {
+                                    crate::request::BatchOp::SetSchemaOp {
+                                        db,
+                                        table,
+                                        format: Some(format),
+                                        page_size,
+                                        ..
+                                    } => {
+                                        let ps = page_size.unwrap_or_else(|| e.default_page_size());
+                                        block_on_io(e.ensure_table_with_options(db, table, *format, ps))
+                                    }
+                                    crate::request::BatchOp::SegmentStats { .. } => Ok(()),
+                                    _ => {
+                                        let (db, table, _) = op.locator();
+                                        block_on_io(e.ensure_table(db, table))
+                                    }
+                                };
+                                if let Err(err) = ensure {
                                     results.push(BatchResult::Error(err.to_string()));
                                     continue;
                                 }
@@ -850,7 +869,8 @@ pub(crate) fn shard_thread_main(
                                 | BatchOp::StealUnique { .. }
                                 | BatchOp::ConfirmUnique { .. }
                                 | BatchOp::ReleaseUnique { .. }
-                                | BatchOp::CatalogDump { .. }) => exec_task_op(e, op),
+                                | BatchOp::CatalogDump { .. }
+                                | BatchOp::SegmentStats { .. }) => exec_task_op(e, op),
                                 BatchOp::Put {
                                     db,
                                     table,
@@ -1500,7 +1520,7 @@ pub(crate) fn shard_thread_main(
                                     limit,
                                     with_rows,
                                 ),
-                                BatchOp::SetSchemaOp { db, table, bytes } => {
+                                BatchOp::SetSchemaOp { db, table, bytes, .. } => {
                                     exec_set_schema(e, &db, &table, &bytes)
                                 }
                                 BatchOp::GetSchemaOp { db, table } => {
@@ -1716,25 +1736,38 @@ pub(crate) fn shard_thread_main(
                     // ⭐ F66: CatalogDump 等无表名的元 op 跳过 (table 空)
                     {
                         let (db, table, _) = op.locator();
-                        if !table.is_empty()
-                            && let Err(err) = block_on_io(e.ensure_table(db, table))
-                        {
-                            reply_bus_set
-                                .get(worker_id)
-                                .push(crate::request::TaskResult {
-                                    conn_id,
-                                    req_id,
-                                    group,
-                                    result: crate::request::BatchResult::Error(err.to_string()),
-                                });
-                            if let Some(start) = task_start {
-                                let elapsed_ns = start.elapsed().as_nanos() as u64;
-                                if crate::PROBE.is_enabled() {
-                                    crate::PROBE.task_exec_ns.record(elapsed_ns);
+                        if !table.is_empty() {
+                            let ensure = match &op {
+                                crate::request::BatchOp::SetSchemaOp {
+                                    db,
+                                    table,
+                                    format: Some(format),
+                                    page_size,
+                                    ..
+                                } => {
+                                    let ps = page_size.unwrap_or_else(|| e.default_page_size());
+                                    block_on_io(e.ensure_table_with_options(db, table, *format, ps))
                                 }
-                                previous_task_was_long = turn_budget.task_is_long(elapsed_ns);
+                                _ => block_on_io(e.ensure_table(db, table)),
+                            };
+                            if let Err(err) = ensure {
+                                reply_bus_set
+                                    .get(worker_id)
+                                    .push(crate::request::TaskResult {
+                                        conn_id,
+                                        req_id,
+                                        group,
+                                        result: crate::request::BatchResult::Error(err.to_string()),
+                                    });
+                                if let Some(start) = task_start {
+                                    let elapsed_ns = start.elapsed().as_nanos() as u64;
+                                    if crate::PROBE.is_enabled() {
+                                        crate::PROBE.task_exec_ns.record(elapsed_ns);
+                                    }
+                                    previous_task_was_long = turn_budget.task_is_long(elapsed_ns);
+                                }
+                                continue;
                             }
-                            continue;
                         }
                     }
                     let is_put = matches!(&op, crate::request::BatchOp::Put { .. });
@@ -2083,8 +2116,18 @@ pub(crate) fn handle_request_blocking(
             let _ = block_on_io(e.drop_db(&db));
             let _ = reply.send(Ok(ShardReply::AbortOk));
         }
-        ShardRequest::PrepareCreateTable { db, table, .. } => {
-            let r = block_on_io(e.create_table(&db, &table));
+        ShardRequest::PrepareCreateTable {
+            db,
+            table,
+            format,
+            page_size,
+            ..
+        } => {
+            let default_format = e.default_table_format();
+            let fmt = format.unwrap_or(default_format);
+            let default_ps = e.default_page_size();
+            let ps = page_size.unwrap_or(default_ps);
+            let r = block_on_io(e.create_table_with_options(&db, &table, fmt, ps));
             // ⭐ WAL (F60): DDL 不进 WAL → 立即落盘 (2PC 生产建表路径)
             if r.is_ok() && e.wal_mode() != storage::wal::WalMode::Off {
                 let _ = block_on_io(e.flush());

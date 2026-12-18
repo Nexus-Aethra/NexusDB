@@ -28,6 +28,7 @@ fn start_server(auth_password: Option<&str>) -> (NetworkServer, Arc<ShardManager
         reply_bus_count: None,
         wal_mode: Default::default(),
         table_format: Default::default(),
+        page_size: 16384,
     };
     let mgr = Arc::new(ShardManager::open(opts).expect("open mgr"));
     mgr.create_db("app").expect("create db");
@@ -154,6 +155,7 @@ fn start_segment_server() -> (NetworkServer, Arc<ShardManager>, tempfile::TempDi
         reply_bus_count: None,
         wal_mode: Default::default(),
         table_format: storage::TableFormat::SegmentV2,
+        page_size: 16384,
     };
     let mgr = Arc::new(ShardManager::open(opts).expect("open mgr"));
     mgr.create_db("app").expect("create db");

@@ -64,7 +64,31 @@ impl TableFormat {
             Self::SegmentV2 => "segment_v2",
         }
     }
+
+    /// Numeric marker stored in `TableEntry::format`.
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Legacy => TABLE_FORMAT_LEGACY,
+            Self::SegmentV2 => TABLE_FORMAT_SEGMENT_V2,
+        }
+    }
+
+    /// Decode a stored `TableEntry::format` marker.
+    pub fn from_code(code: u8) -> Option<Self> {
+        match code {
+            TABLE_FORMAT_LEGACY => Some(Self::Legacy),
+            TABLE_FORMAT_SEGMENT_V2 => Some(Self::SegmentV2),
+            _ => None,
+        }
+    }
 }
+
+/// Default page size for new tables (Phase 1/2: 16 KiB only).
+pub const TABLE_DEFAULT_PAGE_SIZE: u16 = 16 * 1024;
+/// Page sizes currently supported at runtime.
+/// 4/8/32 KiB remain reserved until the page/pager runtime parameterization
+/// (Phase 3) lands; requests outside this list fail loudly.
+pub const SUPPORTED_PAGE_SIZES: &[u16] = &[TABLE_DEFAULT_PAGE_SIZE];
 
 /// Table storage format markers stored in the TableDirectory BTree value.
 pub const TABLE_FORMAT_LEGACY: u8 = 0;

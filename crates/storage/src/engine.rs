@@ -38,7 +38,9 @@ use crate::pager_io::PagerIo;
 use crate::recover::{recover_for_shard_with_log, recover_with_log, shard_dir_path};
 use crate::registry::{DbHandle, DbRegistry, RegistryError};
 use crate::segment_table::SegmentBackend;
-use crate::table_directory::{TABLE_FORMAT_SEGMENT_V2, TableFormat};
+use crate::table_directory::{
+    SUPPORTED_PAGE_SIZES, TABLE_DEFAULT_PAGE_SIZE, TABLE_FORMAT_SEGMENT_V2, TableFormat,
+};
 use crate::table_directory::TableDirectory;
 use crate::types::{
     DEFAULT_DB_ID, DEFAULT_DB_NAME, DEFAULT_SHARD_ID, DbId, IoBackend, IoBackendConfig, PAGE_SIZE,
@@ -178,6 +180,8 @@ pub struct StorageEngine {
     pub(crate) next_txn_id: u64,
     /// Default storage format for tables created via `create_table`/`ensure_table`.
     pub(crate) default_table_format: TableFormat,
+    /// Default page size for tables created without an explicit page size.
+    pub(crate) default_page_size: u16,
     /// ⭐ Phase 2: tombstone count per (db, table) for background purge trigger.
     pub(crate) segment_tombstone_counts: std::collections::HashMap<(String, String), usize>,
     /// ⭐ Phase 2: last background segment maintenance tick.
@@ -417,6 +421,7 @@ impl StorageEngine {
                 .unwrap_or(1)
                 .max(1),
             default_table_format: TableFormat::Legacy,
+            default_page_size: TABLE_DEFAULT_PAGE_SIZE,
             segment_tombstone_counts: std::collections::HashMap::new(),
             last_segment_maint: std::time::Instant::now(),
             row_counts: std::collections::HashMap::new(),
@@ -770,10 +775,61 @@ impl StorageEngine {
         self.default_table_format
     }
 
+    /// Set the default page size for tables created without an explicit page size.
+    pub fn set_default_page_size(&mut self, page_size: u16) {
+        self.default_page_size = page_size;
+    }
+
+    pub fn default_page_size(&self) -> u16 {
+        self.default_page_size
+    }
+
     /// 在指定 db 中创建一张新表. 返回新表的 root_vpid.
     /// Routes to segment format when `default_table_format == SegmentV2`.
     pub async fn create_table(&mut self, db: &str, table: &str) -> Result<u64, RegistryError> {
-        match self.default_table_format {
+        self.create_table_with_options(
+            db,
+            table,
+            self.default_table_format,
+            self.default_page_size,
+        )
+        .await
+    }
+
+    /// 显式指定表存储格式（不受实例默认格式影响）。
+    pub async fn create_table_with_format(
+        &mut self,
+        db: &str,
+        table: &str,
+        format: TableFormat,
+    ) -> Result<u64, RegistryError> {
+        let page_size = self.default_page_size;
+        self.create_table_with_options(db, table, format, page_size)
+            .await
+    }
+
+    /// 显式指定表存储格式与页大小。
+    ///
+    /// Phase 1/2 仅支持 16 KiB（`TABLE_DEFAULT_PAGE_SIZE`）；其他页大小显式报错，
+    /// 不静默回退。后续阶段放开 4/8/32 KiB 时会在此校验支持集合。
+    pub async fn create_table_with_options(
+        &mut self,
+        db: &str,
+        table: &str,
+        format: TableFormat,
+        page_size: u16,
+    ) -> Result<u64, RegistryError> {
+        if !SUPPORTED_PAGE_SIZES.contains(&page_size) {
+            let supported = SUPPORTED_PAGE_SIZES
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            return Err(RegistryError::TableOp(format!(
+                "unsupported page size: {page_size} (supported: {supported} bytes)"
+            )));
+        }
+        match format {
             TableFormat::Legacy => {
                 let db_handle = self.registry.open_db(db)?;
                 db_handle.create_table(&mut self.pager, table).await
@@ -781,7 +837,7 @@ impl StorageEngine {
             TableFormat::SegmentV2 => {
                 let db_handle = self.registry.open_db(db)?;
                 db_handle
-                    .create_table_segment(&mut self.pager, table, PAGE_SIZE as u16)
+                    .create_table_segment(&mut self.pager, table, page_size)
                     .await
             }
         }
@@ -850,6 +906,37 @@ impl StorageEngine {
             Err(RegistryError::TableOp(_)) => Ok(()),
             Err(e) => Err(e),
         }
+    }
+
+    /// 惰性建表，但要求显式格式/页大小；已存在且属性不一致时显式报错。
+    /// 用于 SQL `CREATE TABLE ... STORAGE_FORMAT=segment_v2 PAGE_SIZE=...` 等场景。
+    pub async fn ensure_table_with_options(
+        &mut self,
+        db: &str,
+        table: &str,
+        format: TableFormat,
+        page_size: u16,
+    ) -> Result<(), RegistryError> {
+        if let Some(entry) = self.table_entry(db, table).await? {
+            let existing = TableFormat::from_code(entry.format).unwrap_or_default();
+            if existing != format {
+                return Err(RegistryError::TableOp(format!(
+                    "table {db}.{table} already exists with format {} (requested {})",
+                    existing.as_str(),
+                    format.as_str()
+                )));
+            }
+            if entry.page_size != page_size {
+                return Err(RegistryError::TableOp(format!(
+                    "table {db}.{table} already exists with page_size {} (requested {page_size})",
+                    entry.page_size
+                )));
+            }
+            return Ok(());
+        }
+        self.create_table_with_options(db, table, format, page_size)
+            .await?;
+        Ok(())
     }
 
     /// 列出指定 db 中所有表名 (按 name 升序).

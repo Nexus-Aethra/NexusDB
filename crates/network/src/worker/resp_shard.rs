@@ -516,6 +516,50 @@ pub(crate) fn handle_resp_shard_result(
     ) {
         return;
     }
+    // Segment store 观测聚合 (全 shard 广播: 每 shard 一份 SegmentStoreStats).
+    let mut seg_stats_done = false;
+    if let Some(agg) = conn.sql_seg_stats.get_mut(&seq) {
+        match result {
+            BatchResult::SegmentStats(stats) => {
+                let shard_s = group.to_string();
+                for s in stats {
+                    agg.rows.push(vec![
+                        storage::row::ColValue::Bytes(shard_s.clone().into_bytes()),
+                        storage::row::ColValue::Bytes(s.db.clone().into_bytes()),
+                        storage::row::ColValue::Bytes(s.segments.to_string().into_bytes()),
+                        storage::row::ColValue::Bytes(s.committed_bytes.to_string().into_bytes()),
+                        storage::row::ColValue::Bytes(s.records.to_string().into_bytes()),
+                        storage::row::ColValue::Bytes(s.alive_handles.to_string().into_bytes()),
+                        storage::row::ColValue::Bytes(s.tombstone_handles.to_string().into_bytes()),
+                        storage::row::ColValue::Bytes(s.free_handles.to_string().into_bytes()),
+                        storage::row::ColValue::Bytes(
+                            s.pending_tombstones.to_string().into_bytes(),
+                        ),
+                        storage::row::ColValue::Bytes(
+                            if s.clean { b"true".to_vec() } else { b"false".to_vec() },
+                        ),
+                    ]);
+                }
+            }
+            BatchResult::Error(e) => agg.error = Some(e.clone()),
+            _ => agg.error = Some("unexpected reply".into()),
+        }
+        agg.remaining = agg.remaining.saturating_sub(1);
+        seg_stats_done = agg.remaining == 0;
+    }
+    if seg_stats_done {
+        let agg = conn.sql_seg_stats.remove(&seq).expect("just checked");
+        let bin = conn.mysql_binary.remove(&seq);
+        let bytes = match agg.error {
+            Some(e) => sql_err_bytes(conn.proto, &e),
+            None => sysq_render_segment_stats(conn.proto, bin, &agg.spec, &agg.rows),
+        };
+        conn.resp_complete(seq, bytes);
+        return;
+    }
+    if conn.sql_seg_stats.contains_key(&seq) {
+        return;
+    }
     // ⭐ F66: 系统表 CatalogDump 回调 → 合成虚拟表
     if let Some(spec) = conn.sql_sysq.remove(&seq) {
         let bin = conn.mysql_binary.remove(&seq);
@@ -524,9 +568,29 @@ pub(crate) fn handle_resp_shard_result(
                 // decode schema 字节 (跳过坏的)
                 let decoded: Vec<(String, TableSchema)> = entries
                     .iter()
-                    .filter_map(|(t, b)| TableSchema::decode(b).ok().map(|s| (t.clone(), s)))
+                    .filter_map(|e| {
+                        TableSchema::decode(&e.schema)
+                            .ok()
+                            .map(|s| (e.table.clone(), s))
+                    })
                     .collect();
-                sysq_render_catalog(conn.proto, bin, &spec, &conn.current_db.clone(), &decoded)
+                let meta: std::collections::HashMap<String, (String, u16)> = entries
+                    .iter()
+                    .map(|e| {
+                        (
+                            e.table.clone(),
+                            (e.format.as_str().to_string(), e.page_size),
+                        )
+                    })
+                    .collect();
+                sysq_render_catalog(
+                    conn.proto,
+                    bin,
+                    &spec,
+                    &conn.current_db.clone(),
+                    &decoded,
+                    &meta,
+                )
             }
             BatchResult::Error(e) => sql_err_bytes(conn.proto, e),
             _ => sql_err_bytes(conn.proto, "unexpected catalog reply"),
@@ -1769,6 +1833,7 @@ pub(crate) fn handle_resp_shard_result(
         }
         // ⭐ Q5: Rows 是 SQL 门面专属 (RESP 命令不产生; 防御性兜底)
         BatchResult::Rows(_) => codec.encode_error("row results unsupported on RESP"),
+        BatchResult::SegmentStats(_) => codec.encode_error("segment stats unsupported on RESP"),
         BatchResult::Error(e) => codec.encode_error(e),
     };
     conn.resp_complete(seq, bytes);

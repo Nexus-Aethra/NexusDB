@@ -415,6 +415,11 @@ pub enum SqlStmt {
         table: String,
         schema: TableSchema,
         if_not_exists: bool,
+        /// Optional explicit storage format (`STORAGE_FORMAT=segment_v2` / `FORMAT=...` /
+        /// `ENGINE=segment_v2`). `None` = instance default format.
+        format: Option<storage::TableFormat>,
+        /// Optional explicit page size (`PAGE_SIZE=16384`). `None` = default 16 KiB.
+        page_size: Option<u16>,
     },
     /// INSERT: cols 为空 = 全列序; ⭐ S1: rows 支持多行 VALUES.
     Insert {

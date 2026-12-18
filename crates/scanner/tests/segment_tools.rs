@@ -26,6 +26,7 @@ fn setup_with_format(format: TableFormat, num_shards: usize) -> Fixture {
         reply_bus_count: None,
         wal_mode: Default::default(),
         table_format: format,
+        page_size: 16384,
     };
     let mgr = ShardManager::open(opts).expect("open mgr");
     mgr.create_db("app").expect("create db");
@@ -269,6 +270,7 @@ fn migrate_legacy_table_to_segment_v2_copy() {
         reply_bus_count: None,
         wal_mode: Default::default(),
         table_format: TableFormat::Legacy,
+        page_size: 16384,
     };
     let mgr = ShardManager::open(opts).expect("open migrated dir");
     for (k, v) in &fx.keys {

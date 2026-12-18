@@ -24,6 +24,7 @@ io_backend = "io_uring"        # "stdfs" | "io_uring"
 chunk_cache_size = 16
 wal_mode = "periodic"          # WAL 档位: off (无) | periodic (每秒 fsync, 窗口 ~1s) | strict (回复前 fsync, 零丢失)
 table_format = "legacy"        # 表存储格式: legacy (旧页格式, 默认) | segment_v2 (Segment+LCB-Tree, 16KiB 索引页)
+page_size = 16384            # 默认页大小 (Phase 1/2 仅支持 16384; 4/8/32 KiB 待运行时参数化)
 create_if_missing = true
 default_db = "default"
 default_table = "default"

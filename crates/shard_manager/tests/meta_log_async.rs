@@ -23,6 +23,7 @@ fn opts(root: PathBuf, create: bool) -> ShardManagerOptions {
         reply_bus_count: None,
         wal_mode: WalMode::Off,
         table_format: Default::default(),
+        page_size: 16384,
     }
 }
 

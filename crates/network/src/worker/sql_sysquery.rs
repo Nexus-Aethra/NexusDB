@@ -224,6 +224,32 @@ pub(crate) fn sysq_exists(
     )
 }
 
+/// Render `information_schema.segment_stats` / `SHOW SEGMENT STATS`.
+pub(crate) fn sysq_render_segment_stats(
+    proto: ProtocolKind,
+    binary: bool,
+    spec: &SysQuerySpec,
+    rows: &[Vec<ColValue>],
+) -> Vec<u8> {
+    const COLS: &[&str] = &[
+        "shard",
+        "db",
+        "segments",
+        "committed_bytes",
+        "records",
+        "alive_handles",
+        "tombstone_handles",
+        "free_handles",
+        "pending_tombstones",
+        "clean",
+    ];
+    let rows = rows.to_vec();
+    if spec.exists {
+        return sysq_exists(proto, binary, spec, COLS, rows);
+    }
+    sysq_finish(proto, binary, spec, COLS, rows)
+}
+
 /// ⭐ F66: 需 catalog 快照的虚拟表合成 (tables/columns/key_column_usage/pg_*).
 /// `entries` = CatalogDump 回的 (table_name, TableSchema).
 pub(crate) fn sysq_render_catalog(
@@ -232,6 +258,7 @@ pub(crate) fn sysq_render_catalog(
     spec: &SysQuerySpec,
     db: &str,
     entries: &[(String, TableSchema)],
+    meta: &std::collections::HashMap<String, (String, u16)>,
 ) -> Vec<u8> {
     let key = (spec.catalog.as_str(), spec.table.as_str());
     // ⭐ F66: SHOW TABLES 动态列名 (函数级存活, 避免每次查询泄漏)
@@ -375,26 +402,47 @@ pub(crate) fn sysq_render_catalog(
                         lines.push(format!("  KEY `{cn}` (`{cn}`)"));
                     }
                 }
+                let (fmt, page_size) = meta
+                    .get(t)
+                    .cloned()
+                    .unwrap_or_else(|| ("legacy".to_string(), 16384));
                 let ddl = format!(
-                    "CREATE TABLE `{}` (\n{}\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+                    "CREATE TABLE `{}` (\n{}\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 STORAGE_FORMAT={} PAGE_SIZE={}",
                     t,
-                    lines.join(",\n")
+                    lines.join(",\n"),
+                    fmt,
+                    page_size
                 );
                 rows.push(vec![sbytes(t), sbytes(&ddl)]);
             }
             (vec!["Table", "Create Table"], rows)
         }
         ("information_schema", "tables") => (
-            vec!["table_catalog", "table_schema", "table_name", "table_type"],
+            vec![
+                "table_catalog",
+                "table_schema",
+                "table_name",
+                "table_type",
+                "engine",
+                "table_format",
+                "page_size",
+            ],
             entries
                 .iter()
                 .map(|(t, _)| {
+                    let (fmt, page_size) = meta
+                        .get(t)
+                        .cloned()
+                        .unwrap_or_else(|| ("legacy".to_string(), 16384));
                     // ⭐ PG 兼容: table_schema 固定 'public' (migrator 以 'public' 探表)
                     vec![
                         sbytes("def"),
                         sbytes("public"),
                         sbytes(t),
                         sbytes("BASE TABLE"),
+                        sbytes(&fmt),
+                        sbytes(&fmt),
+                        sbytes(&page_size.to_string()),
                     ]
                 })
                 .collect(),

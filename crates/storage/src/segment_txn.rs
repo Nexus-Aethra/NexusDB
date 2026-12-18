@@ -12,7 +12,7 @@ use crate::engine::StorageEngine;
 use crate::keyspace as ks;
 use crate::registry::RegistryError;
 use crate::row::{self, ColValue, SetVal};
-use crate::schema::TableSchema;
+use crate::schema::{ColType, TableSchema};
 use crate::segment_store::{REC_KIND_TOMBSTONE, RecordLoc};
 use crate::table_directory::{TABLE_FORMAT_SEGMENT_V2, TableEntry};
 use crate::wal::WalRecord;
@@ -48,6 +48,33 @@ pub enum TxnWriteOp {
         pk: Vec<u8>,
         sets: Vec<(u16, SetVal)>,
     },
+    RowUnset {
+        db: String,
+        table: String,
+        pk: Vec<u8>,
+        cols: Vec<u16>,
+    },
+    RowSetNx {
+        db: String,
+        table: String,
+        pk: Vec<u8>,
+        col: u16,
+        val: ColValue,
+    },
+    RowPatchUpsert {
+        db: String,
+        table: String,
+        pk: Vec<u8>,
+        sets: Vec<(u16, SetVal)>,
+        insert_values: Vec<ColValue>,
+    },
+    RowIncr {
+        db: String,
+        table: String,
+        pk: Vec<u8>,
+        col: u16,
+        delta: crate::sql_rows::RowIncrDelta,
+    },
 }
 
 impl TxnWriteOp {
@@ -57,7 +84,11 @@ impl TxnWriteOp {
             | TxnWriteOp::Delete { db, table, .. }
             | TxnWriteOp::RowPut { db, table, .. }
             | TxnWriteOp::RowDelete { db, table, .. }
-            | TxnWriteOp::RowUpdate { db, table, .. } => (db, table),
+            | TxnWriteOp::RowUpdate { db, table, .. }
+            | TxnWriteOp::RowUnset { db, table, .. }
+            | TxnWriteOp::RowSetNx { db, table, .. }
+            | TxnWriteOp::RowPatchUpsert { db, table, .. }
+            | TxnWriteOp::RowIncr { db, table, .. } => (db, table),
         }
     }
 }
@@ -150,8 +181,6 @@ impl StorageEngine {
             .get_schema(db, table)
             .await?
             .ok_or_else(|| schema_err(format!("table {db}.{table} has no schema")))?;
-        // Schema/type/unique check against committed state (plus staged claims below).
-        self.row_put_check(db, table, pk, values).await?;
         let new_bytes = row::encode_row(&schema, values).map_err(schema_err)?;
         let rk = ks::encode_string(pk);
         let old = self.stage_read(stage, db, table, &rk).await?;
@@ -193,6 +222,59 @@ impl StorageEngine {
                     )));
                 }
                 stage.unique_claims.insert(key, pk.to_vec());
+            }
+        }
+
+        // Committed unique values held by *other* rows, excluding rows that
+        // this transaction has already deleted or changed in the staged view.
+        for idx in schema.indexes.iter().filter(|i| i.unique) {
+            let Some(nv) = crate::sql_rows::index_vals_bytes(&schema, idx, values) else {
+                continue;
+            };
+            let Some(root) = self.open_table(db, table).await? else {
+                continue;
+            };
+            let prefix = ks::index_value_prefix(idx.iid, &nv);
+            let mut candidates: Vec<Vec<u8>> = Vec::new();
+            {
+                let mut visit = |k: &[u8], _v: &[u8]| {
+                    if let Some((_, other_pk)) = ks::split_index_val(&k[5..])
+                        && other_pk != pk
+                    {
+                        candidates.push(other_pk.to_vec());
+                    }
+                    std::ops::ControlFlow::Continue(())
+                };
+                self.table_scan_prefix_engine(db, table, root, &prefix, &mut visit)
+                    .await?;
+            }
+            for other_pk in candidates {
+                let other_rk = ks::encode_string(&other_pk);
+                let Some(other_row) = self.stage_read(stage, db, table, &other_rk).await?
+                else {
+                    continue;
+                };
+                if other_row.first() != Some(&row::TAG_ROW) {
+                    continue;
+                }
+                let other_values = row::decode_row(&schema, &other_row).map_err(schema_err)?;
+                if crate::sql_rows::index_vals_bytes(&schema, idx, &other_values)
+                    .as_deref()
+                    == Some(nv.as_slice())
+                {
+                    let colnames = if idx.cols.len() == 1 {
+                        schema.columns[idx.cols[0] as usize].name.clone()
+                    } else {
+                        idx.cols
+                            .iter()
+                            .map(|&c| schema.columns[c as usize].name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    return Err(schema_err(format!(
+                        "duplicate key on unique columns ({colnames})"
+                    )));
+                }
             }
         }
 
@@ -326,6 +408,162 @@ impl StorageEngine {
             .await
     }
 
+    async fn stage_row_unset(
+        &mut self,
+        stage: &mut TxnStage,
+        db: &str,
+        table: &str,
+        pk: &[u8],
+        cols: &[u16],
+    ) -> Result<(), RegistryError> {
+        let schema: Arc<TableSchema> = self
+            .get_schema(db, table)
+            .await?
+            .ok_or_else(|| schema_err(format!("table {db}.{table} has no schema")))?;
+        let rk = ks::encode_string(pk);
+        let Some(old) = self.stage_read(stage, db, table, &rk).await? else {
+            return Ok(());
+        };
+        let mut values = row::decode_row(&schema, &old).map_err(schema_err)?;
+        let mut changed = false;
+        for col in cols {
+            let i = *col as usize;
+            if i >= values.len() || i == schema.pk_col as usize || !schema.columns[i].nullable {
+                return Err(schema_err(format!("bad nullable unset column {col}")));
+            }
+            if !matches!(values[i], ColValue::Null) {
+                values[i] = ColValue::Null;
+                changed = true;
+            }
+        }
+        if changed {
+            self.stage_row_put(stage, db, table, pk, &values, false)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn stage_row_set_nx(
+        &mut self,
+        stage: &mut TxnStage,
+        db: &str,
+        table: &str,
+        pk: &[u8],
+        col: u16,
+        val: &ColValue,
+    ) -> Result<(), RegistryError> {
+        let schema: Arc<TableSchema> = self
+            .get_schema(db, table)
+            .await?
+            .ok_or_else(|| schema_err(format!("table {db}.{table} has no schema")))?;
+        let rk = ks::encode_string(pk);
+        let old = self
+            .stage_read(stage, db, table, &rk)
+            .await?
+            .ok_or_else(|| {
+                schema_err("SQL row does not exist; HSETNX adapter does not create partial rows")
+            })?;
+        let i = col as usize;
+        if i >= schema.columns.len() || i == schema.pk_col as usize {
+            return Err(schema_err(format!("bad conditional update column {col}")));
+        }
+        let mut values = row::decode_row(&schema, &old).map_err(schema_err)?;
+        if !matches!(values[i], ColValue::Null) {
+            return Ok(());
+        }
+        values[i] = val.clone();
+        self.stage_row_put(stage, db, table, pk, &values, false)
+            .await
+    }
+
+    async fn stage_row_patch_upsert(
+        &mut self,
+        stage: &mut TxnStage,
+        db: &str,
+        table: &str,
+        pk: &[u8],
+        sets: &[(u16, SetVal)],
+        insert_values: &[ColValue],
+    ) -> Result<(), RegistryError> {
+        let schema: Arc<TableSchema> = self
+            .get_schema(db, table)
+            .await?
+            .ok_or_else(|| schema_err(format!("table {db}.{table} has no schema")))?;
+        let rk = ks::encode_string(pk);
+        let Some(old) = self.stage_read(stage, db, table, &rk).await? else {
+            return self
+                .stage_row_put(stage, db, table, pk, insert_values, true)
+                .await;
+        };
+        let mut values = row::decode_row(&schema, &old).map_err(schema_err)?;
+        for (col, sv) in sets {
+            let i = *col as usize;
+            if i >= values.len() || i == schema.pk_col as usize {
+                return Err(schema_err(format!("bad update column {col}")));
+            }
+            values[i] = match sv {
+                SetVal::Val(v) => v.clone(),
+                SetVal::Expr(e) => row::eval_row_expr(e, &values),
+            };
+        }
+        self.stage_row_put(stage, db, table, pk, &values, false)
+            .await
+    }
+
+    async fn stage_row_incr(
+        &mut self,
+        stage: &mut TxnStage,
+        db: &str,
+        table: &str,
+        pk: &[u8],
+        col: u16,
+        delta: &crate::sql_rows::RowIncrDelta,
+    ) -> Result<(), RegistryError> {
+        let schema: Arc<TableSchema> = self
+            .get_schema(db, table)
+            .await?
+            .ok_or_else(|| schema_err(format!("table {db}.{table} has no schema")))?;
+        let rk = ks::encode_string(pk);
+        let old = self
+            .stage_read(stage, db, table, &rk)
+            .await?
+            .ok_or_else(|| schema_err("SQL row does not exist"))?;
+        let mut values = row::decode_row(&schema, &old).map_err(schema_err)?;
+        let i = col as usize;
+        if i >= values.len() || i == schema.pk_col as usize {
+            return Err(schema_err(format!("bad increment column {col}")));
+        }
+        let next = match (schema.columns[i].ty, &values[i], delta) {
+            (ColType::I64, ColValue::I64(v), crate::sql_rows::RowIncrDelta::Int(d)) => {
+                ColValue::I64(v.checked_add(*d).ok_or_else(|| schema_err("integer increment overflow"))?)
+            }
+            (ColType::F64, ColValue::F64(v), crate::sql_rows::RowIncrDelta::Float(d)) => {
+                let n = *v + d;
+                if n.is_finite() {
+                    ColValue::F64(n)
+                } else {
+                    return Err(schema_err("float increment overflow"));
+                }
+            }
+            (ColType::F64, ColValue::F64(v), crate::sql_rows::RowIncrDelta::Int(d)) => {
+                let n = *v + *d as f64;
+                if n.is_finite() {
+                    ColValue::F64(n)
+                } else {
+                    return Err(schema_err("float increment overflow"));
+                }
+            }
+            (ColType::I64, _, crate::sql_rows::RowIncrDelta::Float(_)) => {
+                return Err(schema_err("HINCRBYFLOAT requires a double column"));
+            }
+            (_, ColValue::Null, _) => return Err(schema_err("cannot increment NULL SQL column")),
+            _ => return Err(schema_err("increment requires a numeric SQL column")),
+        };
+        values[i] = next;
+        self.stage_row_put(stage, db, table, pk, &values, false)
+            .await
+    }
+
     /// Apply a transaction atomically for segment-format tables.
     ///
     /// Returns:
@@ -424,6 +662,45 @@ impl StorageEngine {
                     sets,
                 } => {
                     self.stage_row_update(&mut stage, db, table, pk, sets)
+                        .await?;
+                }
+                TxnWriteOp::RowUnset {
+                    db,
+                    table,
+                    pk,
+                    cols,
+                } => {
+                    self.stage_row_unset(&mut stage, db, table, pk, cols)
+                        .await?;
+                }
+                TxnWriteOp::RowSetNx {
+                    db,
+                    table,
+                    pk,
+                    col,
+                    val,
+                } => {
+                    self.stage_row_set_nx(&mut stage, db, table, pk, *col, val)
+                        .await?;
+                }
+                TxnWriteOp::RowPatchUpsert {
+                    db,
+                    table,
+                    pk,
+                    sets,
+                    insert_values,
+                } => {
+                    self.stage_row_patch_upsert(&mut stage, db, table, pk, sets, insert_values)
+                        .await?;
+                }
+                TxnWriteOp::RowIncr {
+                    db,
+                    table,
+                    pk,
+                    col,
+                    delta,
+                } => {
+                    self.stage_row_incr(&mut stage, db, table, pk, *col, delta)
                         .await?;
                 }
             }

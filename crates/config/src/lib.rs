@@ -134,6 +134,14 @@ pub struct StorageConfig {
     /// (新表使用 B+Tree 索引 + append-only segment 数据区, 16 KiB 索引页).
     #[serde(default = "default_table_format")]
     pub table_format: String,
+    /// Default index page size for new tables (Phase 1/2 supports 16384 only).
+    #[serde(default = "default_page_size")]
+    pub page_size: u16,
+}
+
+/// ⭐ 页大小缺省: 16 KiB.
+fn default_page_size() -> u16 {
+    storage::TABLE_DEFAULT_PAGE_SIZE
 }
 
 /// ⭐ 表存储格式缺省.
@@ -158,6 +166,7 @@ impl Default for StorageConfig {
             default_table: "default".to_string(),
             wal_mode: default_wal_mode(),
             table_format: default_table_format(),
+            page_size: default_page_size(),
             precreate_dbs: 0,
         }
     }
@@ -214,6 +223,7 @@ impl NexusConfig {
     pub fn validate(&self) -> Result<(), String> {
         self.storage.io_backend()?;
         self.storage.table_format()?;
+        self.storage.page_size()?;
         match self.log.level.to_ascii_lowercase().as_str() {
             "error" | "warn" | "info" | "debug" | "trace" => {}
             other => {
@@ -286,6 +296,23 @@ impl NexusConfig {
 }
 
 impl StorageConfig {
+    /// Validate and return the configured default page size.
+    pub fn page_size(&self) -> Result<u16, String> {
+        if storage::SUPPORTED_PAGE_SIZES.contains(&self.page_size) {
+            Ok(self.page_size)
+        } else {
+            let supported = storage::SUPPORTED_PAGE_SIZES
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            Err(format!(
+                "storage.page_size invalid/unsupported: {} (supported: {supported} bytes; 4/8/32 KiB require runtime page-size parameterization)",
+                self.page_size
+            ))
+        }
+    }
+
     /// io_backend 字符串 → storage::IoBackend.
     pub fn table_format(&self) -> Result<storage::TableFormat, String> {
         storage::TableFormat::parse(&self.table_format).ok_or_else(|| {
@@ -384,6 +411,19 @@ num_shards = 2
         let mut bad = cfg.clone();
         bad.storage.table_format = "bogus".to_string();
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn page_size_default_and_validation() {
+        let cfg = NexusConfig::default();
+        assert_eq!(cfg.storage.page_size, 16384);
+        assert_eq!(cfg.storage.page_size().unwrap(), 16384);
+        cfg.validate().unwrap();
+
+        let mut bad = cfg.clone();
+        bad.storage.page_size = 8192;
+        let err = bad.validate().unwrap_err();
+        assert!(err.contains("unsupported"), "{err}");
     }
 
     #[test]

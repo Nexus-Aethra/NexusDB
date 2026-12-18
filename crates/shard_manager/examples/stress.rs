@@ -59,6 +59,7 @@ fn main() {
         reply_bus_count: None,
         wal_mode: Default::default(),
         table_format: Default::default(),
+        page_size: 16384,
     };
 
     println!("[setup] opening ShardManager with {NUM_SHARDS} shards...");
@@ -208,6 +209,7 @@ fn main() {
                                     | BatchResult::ReserveOk
                                     | BatchResult::ReserveConflict { .. }
                                     | BatchResult::Catalog(_)
+                                    | BatchResult::SegmentStats(_)
                                     | BatchResult::ProjRows(_)
                                     | BatchResult::Double(_)
                                     | BatchResult::Pairs(_)
