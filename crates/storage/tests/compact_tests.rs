@@ -19,8 +19,8 @@ use common::run_async;
 /// 构造带合法 page header 的测试页 (magic "LCBP" + page_type=3;
 /// vpid 字段由 submit 自动覆盖). compact 判活依赖 header 自描述,
 /// 与生产 B+ 树页 (page crate 构造) 同约定.
-fn make_page(fill: u8) -> Box<[u8; PAGE_SIZE]> {
-    let mut p = Box::new([fill; PAGE_SIZE]);
+fn make_page(fill: u8) -> storage::page_pool::PageBuf {
+    let mut p = storage::page_pool::PageBuf::from_array([fill; PAGE_SIZE]);
     p[0..4].copy_from_slice(b"LCBP");
     p[4] = 3; // Leaf
     p
@@ -541,7 +541,7 @@ fn compact_must_migrate_internal_pages() {
         let mut pager = setup_pager(&tmp);
 
         // 造一个 "Internal" 页: header vpid 字段 = first_child (≠ 自身 vpid)
-        let mut internal = Box::new([0u8; PAGE_SIZE]);
+        let mut internal = storage::page_pool::PageBuf::from_array([0u8; PAGE_SIZE]);
         internal[0..4].copy_from_slice(b"LCBP");
         internal[4] = 2; // Internal
         // first_child 指向一个不存在的 vpid (模拟真实 internal 的 child 引用)

@@ -563,11 +563,11 @@ impl StorageEngine {
 
     /// 写一个 page. 分配新 vpid, 走 nowchunks.
     pub async fn put(&mut self, data: [u8; PAGE_SIZE]) -> io::Result<u64> {
-        self.pager.create(Box::new(data)).await
+        self.pager.create(crate::page_pool::PageBuf::from_array(data)).await
     }
 
     /// 读 page 数据. 三源查找.
-    pub async fn get(&mut self, vpid: u64) -> io::Result<Box<[u8; PAGE_SIZE]>> {
+    pub async fn get(&mut self, vpid: u64) -> io::Result<crate::page_pool::PageBuf> {
         self.pager.read(vpid).await
     }
 
@@ -782,6 +782,16 @@ impl StorageEngine {
 
     pub fn default_page_size(&self) -> u16 {
         self.default_page_size
+    }
+
+    /// Snapshot of the current shard thread's flexible memory pools.
+    pub fn memory_snapshot(&self) -> crate::memory_manager::MemorySnapshot {
+        crate::page_pool::manager_snapshot()
+    }
+
+    /// Current memory pressure level for the shard thread's page pools.
+    pub fn memory_pressure(&self) -> crate::memory_manager::MemoryPressure {
+        crate::page_pool::pressure()
     }
 
     /// 在指定 db 中创建一张新表. 返回新表的 root_vpid.

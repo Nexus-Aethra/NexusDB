@@ -166,16 +166,16 @@ fn multiple_batches_accumulate_vpids() {
 
         // 第一批: 3 page
         let mut batch1 = pager.new_write_batch();
-        batch1.add(0, Box::new([0u8; PAGE_SIZE]));
-        batch1.add(1, Box::new([0u8; PAGE_SIZE]));
-        batch1.add(2, Box::new([0u8; PAGE_SIZE]));
+        batch1.add(0, storage::page_pool::PageBuf::from_array([0u8; PAGE_SIZE]));
+        batch1.add(1, storage::page_pool::PageBuf::from_array([0u8; PAGE_SIZE]));
+        batch1.add(2, storage::page_pool::PageBuf::from_array([0u8; PAGE_SIZE]));
         let m1 = batch1.submit(&mut pager).await.unwrap();
         assert_eq!(m1.len(), 3);
 
         // 第二批: 2 page
         let mut batch2 = pager.new_write_batch();
-        batch2.add(3, Box::new([0u8; PAGE_SIZE]));
-        batch2.add(4, Box::new([0u8; PAGE_SIZE]));
+        batch2.add(3, storage::page_pool::PageBuf::from_array([0u8; PAGE_SIZE]));
+        batch2.add(4, storage::page_pool::PageBuf::from_array([0u8; PAGE_SIZE]));
         let m2 = batch2.submit(&mut pager).await.unwrap();
         assert_eq!(m2.len(), 2);
 
@@ -200,7 +200,7 @@ fn batch_max_16_pages_limit() {
         // 16 page 应成功
         let mut batch = pager.new_write_batch();
         for i in 0..16u64 {
-            batch.add(i, Box::new([0u8; PAGE_SIZE]));
+            batch.add(i, storage::page_pool::PageBuf::from_array([0u8; PAGE_SIZE]));
         }
         let mappings = batch.submit(&mut pager).await.unwrap();
         assert_eq!(mappings.len(), 16);
@@ -307,8 +307,8 @@ fn batch_write_does_not_acquire_chunk_lock() {
         assert!(pager.chunk_lock().is_empty(), "初始 chunk_lock 应为空");
 
         let mut batch = pager.new_write_batch();
-        batch.add(0, Box::new([0u8; PAGE_SIZE]));
-        batch.add(1, Box::new([0u8; PAGE_SIZE]));
+        batch.add(0, storage::page_pool::PageBuf::from_array([0u8; PAGE_SIZE]));
+        batch.add(1, storage::page_pool::PageBuf::from_array([0u8; PAGE_SIZE]));
         batch.submit(&mut pager).await.unwrap();
 
         // batch submit 不会触发 chunk_lock acquire (写路径无 pin)
@@ -379,7 +379,7 @@ fn batch_submit_rotates_to_next_chunk_when_full() {
             let mut batch = pager.new_write_batch();
             for j in 0..16u64 {
                 let vpid = batch_no * 16 + j;
-                batch.add(vpid, Box::new([0u8; PAGE_SIZE]));
+                batch.add(vpid, storage::page_pool::PageBuf::from_array([0u8; PAGE_SIZE]));
             }
             let m = batch.submit(&mut pager).await.unwrap();
             assert_eq!(m.len(), 16);
@@ -391,7 +391,7 @@ fn batch_submit_rotates_to_next_chunk_when_full() {
 
         // 第 65 个 page (vpid 64) 应触发 rotate 到 chunk 1
         let mut b5 = pager.new_write_batch();
-        b5.add(64, Box::new([0u8; PAGE_SIZE]));
+        b5.add(64, storage::page_pool::PageBuf::from_array([0u8; PAGE_SIZE]));
         let m5 = b5.submit(&mut pager).await.unwrap();
         assert_eq!(m5[0].1.chunk_idx(), 1, "page 64 应在 chunk 1");
     });
@@ -415,7 +415,7 @@ fn batch_submit_pages_across_chunks_advanced() {
             for j in 0..16u64 {
                 let vpid = batch_no * 16 + j;
                 if vpid < 70 {
-                    batch.add(vpid, Box::new([0u8; PAGE_SIZE]));
+                    batch.add(vpid, storage::page_pool::PageBuf::from_array([0u8; PAGE_SIZE]));
                 }
             }
             let m = batch.submit(&mut pager).await.unwrap();

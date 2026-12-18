@@ -12,7 +12,7 @@ use crate::types::{CHUNK_SIZE, PAGE_SIZE, PageKey, PidLocation};
 
 pub struct PageWriteBatch {
     /// 待提交 (vpid, page_data)
-    pages: Vec<(u64, Box<[u8; PAGE_SIZE]>)>,
+    pages: Vec<(u64, crate::page_pool::PageBuf)>,
 }
 
 /// PageWriteBatch 上限 16 page (256KB). 超过触发 panic (DESIGN §3.0.5).
@@ -24,12 +24,12 @@ impl PageWriteBatch {
     }
 
     /// 加一个 page 进 batch.
-    pub fn add(&mut self, vpid: u64, data: Box<[u8; PAGE_SIZE]>) -> &mut Self {
+    pub fn add(&mut self, vpid: u64, data: impl Into<crate::page_pool::PageBuf>) -> &mut Self {
         assert!(
             self.pages.len() < MAX_BATCH_PAGES,
             "PageWriteBatch 超过 16 page 上限 (256KB), 应 caller 分批"
         );
-        self.pages.push((vpid, data));
+        self.pages.push((vpid, data.into()));
         self
     }
 

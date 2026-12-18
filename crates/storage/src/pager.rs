@@ -641,7 +641,7 @@ impl Pager {
     /// 2. WriteQueue peek (pending 或 completed 中的 chunk 对读路径可见)
     /// 3. peek chunk_list (有 → 切片返回)
     /// 4. miss → load_fn 同步读 .block → 插入 chunk_list → 切片返回
-    pub async fn read(&mut self, vpid: u64) -> io::Result<Box<[u8; PAGE_SIZE]>> {
+    pub async fn read(&mut self, vpid: u64) -> io::Result<crate::page_pool::PageBuf> {
         // 1. meta_cache 拿 pid
         let pid = self.meta.read(vpid).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("vpid {} not mapped", vpid))
@@ -865,7 +865,7 @@ impl Pager {
     /// ⭐ 拿 page 的 owned 副本 (COW). 修改返回的 bytes 不影响 chunk_list 旧值.
     ///
     /// 内部: read 已经返回 Box, 直接转发.
-    pub async fn take_page_for_write(&mut self, vpid: u64) -> io::Result<Box<[u8; PAGE_SIZE]>> {
+    pub async fn take_page_for_write(&mut self, vpid: u64) -> io::Result<crate::page_pool::PageBuf> {
         self.read(vpid).await
     }
 
@@ -894,7 +894,8 @@ impl Pager {
     }
 
     /// 创建新 page. 分配 vpid + 走 nowchunks (单 page 也走 batch).
-    pub async fn create(&mut self, data: Box<[u8; PAGE_SIZE]>) -> io::Result<u64> {
+    pub async fn create(&mut self, data: impl Into<crate::page_pool::PageBuf>) -> io::Result<u64> {
+        let data = data.into();
         let vpid = self.vpid_alloc.alloc(&mut self.meta);
         let mut batch = self.new_write_batch();
         batch.add(vpid, data);
@@ -916,7 +917,8 @@ impl Pager {
     /// 而在 `PageWriteBatch::submit` 内部 `nowchunks.write_page_with_vpid`
     /// 静默写入到错误位置. caller 应保证 vpid 存在 (recover 后从 MetaPage
     /// 拿到的 root_vpid 都已映射).
-    pub async fn write_page(&mut self, vpid: u64, data: Box<[u8; PAGE_SIZE]>) -> io::Result<()> {
+    pub async fn write_page(&mut self, vpid: u64, data: impl Into<crate::page_pool::PageBuf>) -> io::Result<()> {
+        let data = data.into();
         // 验证 vpid 已映射 (防御性)
         if self.meta.read(vpid).is_none() {
             return Err(io::Error::new(
@@ -1247,7 +1249,7 @@ mod tests {
     fn page_write_batch_max_pages_limit() {
         let mut b = PageWriteBatch::new();
         for i in 0..MAX_BATCH_PAGES {
-            b.add(i as u64, Box::new([0u8; PAGE_SIZE]));
+            b.add(i as u64, crate::page_pool::PageBuf::from_array([0u8; PAGE_SIZE]));
         }
         assert_eq!(b.len(), MAX_BATCH_PAGES);
 
@@ -1255,7 +1257,7 @@ mod tests {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut b = PageWriteBatch::new();
             for i in 0..MAX_BATCH_PAGES + 1 {
-                b.add(i as u64, Box::new([0u8; PAGE_SIZE]));
+                b.add(i as u64, crate::page_pool::PageBuf::from_array([0u8; PAGE_SIZE]));
             }
         }));
         assert!(result.is_err(), "超过 16 page 应 panic");

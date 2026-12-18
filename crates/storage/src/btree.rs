@@ -230,7 +230,7 @@ pub async fn travel_to_leaf_with_path(
     pager: &mut Pager,
     root_vpid: Vpid,
     key: &[u8],
-) -> Result<(Vpid, Box<[u8; page::PAGE_SIZE]>, TravelPath), BTreeError> {
+) -> Result<(Vpid, crate::page_pool::PageBuf, TravelPath), BTreeError> {
     let mut path = TravelPath::new();
     let mut current_vpid = root_vpid;
     let mut depth = 0usize;
@@ -274,7 +274,7 @@ pub async fn travel_to_leaf_ro(
     pager: &mut Pager,
     root_vpid: Vpid,
     key: &[u8],
-) -> Result<(Vpid, Box<[u8; page::PAGE_SIZE]>), BTreeError> {
+) -> Result<(Vpid, crate::page_pool::PageBuf), BTreeError> {
     let (guide, bytes) = travel_to_leaf_guided(pager, root_vpid, key).await?;
     Ok((guide.leaf_vpid, bytes))
 }
@@ -316,7 +316,7 @@ pub async fn travel_to_leaf_guided(
     pager: &mut Pager,
     root_vpid: Vpid,
     key: &[u8],
-) -> Result<(LeafGuide, Box<[u8; page::PAGE_SIZE]>), BTreeError> {
+) -> Result<(LeafGuide, crate::page_pool::PageBuf), BTreeError> {
     use page::internal_child_with_bounds;
 
     let mut current_vpid = root_vpid;
@@ -407,7 +407,7 @@ pub async fn btree_lookup_many(
     order.sort_by(|&a, &b| keys[a].cmp(keys[b]));
 
     let mut travels = 0usize;
-    let mut cur: Option<(LeafGuide, Box<[u8; page::PAGE_SIZE]>)> = None;
+    let mut cur: Option<(LeafGuide, crate::page_pool::PageBuf)> = None;
     for &i in &order {
         let key = keys[i];
         let hit = matches!(&cur, Some((g, _)) if g.contains(key));
@@ -543,7 +543,7 @@ pub async fn btree_insert_from_leaf(
     key: &[u8],
     value: &[u8],
     leaf_vpid: Vpid,
-    mut leaf_bytes: Box<[u8; page::PAGE_SIZE]>,
+    mut leaf_bytes: crate::page_pool::PageBuf,
     path: &mut TravelPath,
 ) -> Result<Option<Vpid>, BTreeError> {
     let insert_result = leaf_insert(&mut *leaf_bytes, key, value);
@@ -591,7 +591,7 @@ pub async fn btree_insert_from_leaf(
             }
 
             // 4b. 创建 right vpid (含触发的 key)
-            let right_vpid = pager.create(Box::new(right_bytes)).await?;
+            let right_vpid = pager.create(crate::page_pool::PageBuf::from_array(right_bytes)).await?;
 
             // 4c. add left 写回 (right 已通过 create 持久化, 不能再 add 同一 vpid)
             batch.add(leaf_vpid, leaf_bytes);
@@ -700,7 +700,7 @@ async fn propagate_split_up(
                     )?;
                 }
 
-                let new_parent_right_vpid = pager.create(Box::new(parent_right)).await?;
+                let new_parent_right_vpid = pager.create(crate::page_pool::PageBuf::from_array(parent_right)).await?;
 
                 // 写回 parent (left, 已 add 触发的 current_split_key)
                 batch.add(parent_vpid, parent_bytes);
@@ -753,7 +753,7 @@ async fn create_new_root(
     // 插入 (sep_key, right_child_vpid)
     internal_insert(&mut new_root_bytes, &sep_key, right_child_vpid)?;
     // 分配新 vpid 并持久化
-    let new_root_vpid = pager.create(Box::new(new_root_bytes)).await?;
+    let new_root_vpid = pager.create(crate::page_pool::PageBuf::from_array(new_root_bytes)).await?;
     Ok(new_root_vpid)
 }
 

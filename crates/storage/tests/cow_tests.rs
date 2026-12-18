@@ -408,7 +408,7 @@ fn cow_create_many_pages_pids_increment() {
         let mut pager = new_pager(&tmp, meta);
 
         for i in 0..10u64 {
-            let v = pager.create(Box::new([0u8; PAGE_SIZE])).await.unwrap();
+            let v = pager.create(storage::page_pool::PageBuf::from_array([0u8; PAGE_SIZE])).await.unwrap();
             assert_eq!(v, i, "vpid {} 应等于 loop index", i);
         }
         pager.flush().await.unwrap();
