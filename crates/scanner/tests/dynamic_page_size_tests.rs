@@ -43,7 +43,6 @@ fn scanner_reads_mixed_db_page_sizes() {
         chunk_cache_size: 4,
         reply_bus_count: None,
         wal_mode: Default::default(),
-        table_format: storage::TableFormat::Legacy,
         page_size: 16384,
     };
     let mgr = ShardManager::open(opts).expect("open manager");

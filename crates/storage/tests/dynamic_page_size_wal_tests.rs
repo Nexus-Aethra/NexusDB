@@ -32,7 +32,9 @@ fn opts(root: &Path) -> OpenOptions {
 }
 
 fn key(round: usize) -> Vec<u8> {
-    format!("key-{round:08}").into_bytes()
+    // Long keys force even 32 KiB segment index pages to split without
+    // inflating the WAL fixture to thousands of records.
+    format!("key-{round:08}-{round:064x}").into_bytes()
 }
 
 fn overflow_key(round: usize) -> Vec<u8> {
@@ -187,6 +189,11 @@ fn wal_crash_recovers_mixed_4k_and_32k_databases_without_allocator_regression() 
             assert_eq!(engine.db_page_size(db), Some(page_size));
             assert_page_size(&mut engine, db, "kv", page_size);
             assert_split(&mut engine, db, "kv");
+            let (segments, _, _) = engine
+                .segment_stats(db)
+                .await
+                .expect("segment stats after crash");
+            assert!(segments > 0, "{db} segment store missing after crash");
 
             for round in 0..ROWS {
                 let got = engine

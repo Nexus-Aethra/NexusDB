@@ -56,7 +56,7 @@ pub struct WalRecord {
     pub pkey: Vec<u8>,
     /// Some = put, None = delete.
     pub value: Option<Vec<u8>>,
-    /// v2 fields: segment data_id / txn id / logical seq (0 for legacy v1).
+    /// Segment data_id / txn id / logical seq.
     pub data_id: u64,
     pub txn_id: u64,
     pub seq: u64,
@@ -64,8 +64,6 @@ pub struct WalRecord {
     pub txn_commit: bool,
 }
 
-const OP_PUT: u8 = 1;
-const OP_DEL: u8 = 2;
 const OP_PUT_V2: u8 = 3;
 const OP_DEL_V2: u8 = 4;
 const OP_TXN_COMMIT: u8 = 5;
@@ -96,48 +94,7 @@ pub fn crc32(data: &[u8]) -> u32 {
 }
 
 /// 记录编码进 buf: [u32 len][u32 crc][payload], payload =
-/// [op][u16 db_len][db][u16 tbl_len][tbl][u32 key_len][key][u32 val_len][val].
-fn encode_record(
-    buf: &mut Vec<u8>,
-    db: &str,
-    table: &str,
-    pkey: &[u8],
-    value: Option<&[u8]>,
-) -> io::Result<()> {
-    // ⭐ 审计 P3 (2026-10-17): db/table 名长度显式校验 — 旧实现直接
-    // `as u16`, 超长名被**静默截断** (WAL 重放时写错表). 64KB 的名字本就
-    // 不可信, 显式报错优于静默损坏.
-    if db.len() > u16::MAX as usize || table.len() > u16::MAX as usize {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "WAL record name too long: db={}B table={}B (max 65535)",
-                db.len(),
-                table.len()
-            ),
-        ));
-    }
-    let val = value.unwrap_or(&[]);
-    let payload_len = 1 + 2 + db.len() + 2 + table.len() + 4 + pkey.len() + 4 + val.len();
-    buf.reserve(8 + payload_len);
-    buf.extend_from_slice(&(payload_len as u32).to_le_bytes());
-    let crc_pos = buf.len();
-    buf.extend_from_slice(&[0u8; 4]); // crc 占位
-    let p0 = buf.len();
-    buf.push(if value.is_some() { OP_PUT } else { OP_DEL });
-    buf.extend_from_slice(&(db.len() as u16).to_le_bytes());
-    buf.extend_from_slice(db.as_bytes());
-    buf.extend_from_slice(&(table.len() as u16).to_le_bytes());
-    buf.extend_from_slice(table.as_bytes());
-    buf.extend_from_slice(&(pkey.len() as u32).to_le_bytes());
-    buf.extend_from_slice(pkey);
-    buf.extend_from_slice(&(val.len() as u32).to_le_bytes());
-    buf.extend_from_slice(val);
-    let crc = crc32(&buf[p0..]);
-    buf[crc_pos..crc_pos + 4].copy_from_slice(&crc.to_le_bytes());
-    Ok(())
-}
-
+/// [op][u16 db_len][db][u16 tbl_len][tbl][u32 key_len][key][u64 data_id][u64 txn_id][u64 seq][u32 val_len][val].
 #[allow(clippy::too_many_arguments)]
 fn encode_record_v2(
     buf: &mut Vec<u8>,
@@ -222,22 +179,17 @@ fn decode_payload(p: &[u8]) -> Option<WalRecord> {
     pos += 4;
     let pkey = p.get(pos..pos + key_len)?.to_vec();
     pos += key_len;
-    let (data_id, txn_id, seq) = if op >= OP_PUT_V2 {
-        let data_id = u64::from_le_bytes(p.get(pos..pos + 8)?.try_into().ok()?);
-        pos += 8;
-        let txn_id = u64::from_le_bytes(p.get(pos..pos + 8)?.try_into().ok()?);
-        pos += 8;
-        let seq = u64::from_le_bytes(p.get(pos..pos + 8)?.try_into().ok()?);
-        pos += 8;
-        (data_id, txn_id, seq)
-    } else {
-        (0, 0, 0)
-    };
+    let data_id = u64::from_le_bytes(p.get(pos..pos + 8)?.try_into().ok()?);
+    pos += 8;
+    let txn_id = u64::from_le_bytes(p.get(pos..pos + 8)?.try_into().ok()?);
+    pos += 8;
+    let seq = u64::from_le_bytes(p.get(pos..pos + 8)?.try_into().ok()?);
+    pos += 8;
     let val_len = u32::from_le_bytes(p.get(pos..pos + 4)?.try_into().ok()?) as usize;
     pos += 4;
     let val = p.get(pos..pos + val_len)?.to_vec();
     match op {
-        OP_PUT | OP_PUT_V2 => Some(WalRecord {
+        OP_PUT_V2 => Some(WalRecord {
             db,
             table,
             pkey,
@@ -247,7 +199,7 @@ fn decode_payload(p: &[u8]) -> Option<WalRecord> {
             seq,
             txn_commit: false,
         }),
-        OP_DEL | OP_DEL_V2 => Some(WalRecord {
+        OP_DEL_V2 => Some(WalRecord {
             db,
             table,
             pkey,
@@ -340,22 +292,6 @@ impl WalWriter {
 
     pub fn mode(&self) -> WalMode {
         self.mode
-    }
-
-    /// 记录一次 put (结果态).
-    pub fn append_put(
-        &mut self,
-        db: &str,
-        table: &str,
-        pkey: &[u8],
-        value: &[u8],
-    ) -> io::Result<()> {
-        encode_record(&mut self.buf, db, table, pkey, Some(value))
-    }
-
-    /// 记录一次 delete.
-    pub fn append_del(&mut self, db: &str, table: &str, pkey: &[u8]) -> io::Result<()> {
-        encode_record(&mut self.buf, db, table, pkey, None)
     }
 
     /// WAL v2 put: carries segment data_id / txn_id / seq for idempotent replay.
@@ -523,8 +459,19 @@ mod tests {
     #[test]
     fn record_roundtrip() {
         let mut buf = Vec::new();
-        encode_record(&mut buf, "db1", "t1", b"key-a", Some(b"val-a")).unwrap();
-        encode_record(&mut buf, "db2", "t2", b"key-b", None).unwrap();
+        encode_record_v2(
+            &mut buf,
+            OP_PUT_V2,
+            "db1",
+            "t1",
+            b"key-a",
+            Some(b"val-a"),
+            1,
+            0,
+            1,
+        )
+        .unwrap();
+        encode_record_v2(&mut buf, OP_DEL_V2, "db2", "t2", b"key-b", None, 2, 0, 2).unwrap();
         let recs = decode_records(&buf);
         assert_eq!(recs.len(), 2);
         assert_eq!(recs[0].db, "db1");
@@ -534,30 +481,41 @@ mod tests {
     }
 
     #[test]
-    fn v2_record_roundtrip_and_v1_compat() {
+    fn v2_record_roundtrip() {
         let mut buf = Vec::new();
-        encode_record(&mut buf, "db", "t", b"old", Some(b"v0")).unwrap();
         encode_record_v2(&mut buf, OP_PUT_V2, "db", "t", b"k", Some(b"v1"), 42, 7, 99).unwrap();
         encode_record_v2(&mut buf, OP_DEL_V2, "db", "t", b"k", None, 42, 7, 100).unwrap();
+        encode_record_v2(&mut buf, OP_TXN_COMMIT, "db", "t", b"", None, 0, 7, 101).unwrap();
         let recs = decode_records(&buf);
         assert_eq!(recs.len(), 3);
-        assert_eq!(recs[0].value.as_deref(), Some(b"v0".as_ref()));
-        assert_eq!(recs[0].data_id, 0);
-        assert_eq!(recs[1].value.as_deref(), Some(b"v1".as_ref()));
+        assert_eq!(recs[0].value.as_deref(), Some(b"v1".as_ref()));
+        assert_eq!(recs[0].data_id, 42);
+        assert_eq!(recs[0].txn_id, 7);
+        assert_eq!(recs[0].seq, 99);
+        assert_eq!(recs[1].value, None);
         assert_eq!(recs[1].data_id, 42);
-        assert_eq!(recs[1].txn_id, 7);
-        assert_eq!(recs[1].seq, 99);
-        assert_eq!(recs[2].value, None);
-        assert_eq!(recs[2].data_id, 42);
-        assert_eq!(recs[2].seq, 100);
+        assert_eq!(recs[1].seq, 100);
+        assert!(recs[2].txn_commit);
+        assert_eq!(recs[2].txn_id, 7);
+        assert_eq!(recs[2].seq, 101);
+    }
+
+    #[test]
+    fn v1_opcodes_are_rejected() {
+        let mut buf = Vec::new();
+        encode_record_v2(&mut buf, OP_PUT_V2, "db", "t", b"k", Some(b"v"), 42, 0, 1).unwrap();
+        buf[8] = 1; // legacy OP_PUT
+        let crc = crc32(&buf[8..]);
+        buf[4..8].copy_from_slice(&crc.to_le_bytes());
+        assert!(decode_records(&buf).is_empty());
     }
 
     #[test]
     fn torn_tail_truncates() {
         let mut buf = Vec::new();
-        encode_record(&mut buf, "d", "t", b"k1", Some(b"v1")).unwrap();
+        encode_record_v2(&mut buf, OP_PUT_V2, "d", "t", b"k1", Some(b"v1"), 1, 0, 1).unwrap();
         let good_len = buf.len();
-        encode_record(&mut buf, "d", "t", b"k2", Some(b"v2")).unwrap();
+        encode_record_v2(&mut buf, OP_PUT_V2, "d", "t", b"k2", Some(b"v2"), 2, 0, 2).unwrap();
         // 尾部截一半 = torn write
         buf.truncate(good_len + 5);
         let recs = decode_records(&buf);
@@ -565,9 +523,9 @@ mod tests {
         assert_eq!(recs[0].pkey, b"k1");
         // crc 破坏第二条
         let mut buf2 = Vec::new();
-        encode_record(&mut buf2, "d", "t", b"k1", Some(b"v1")).unwrap();
+        encode_record_v2(&mut buf2, OP_PUT_V2, "d", "t", b"k1", Some(b"v1"), 1, 0, 1).unwrap();
         let p = buf2.len();
-        encode_record(&mut buf2, "d", "t", b"k2", Some(b"v2")).unwrap();
+        encode_record_v2(&mut buf2, OP_PUT_V2, "d", "t", b"k2", Some(b"v2"), 2, 0, 2).unwrap();
         buf2[p + 10] ^= 0xFF;
         assert_eq!(decode_records(&buf2).len(), 1);
     }
@@ -576,10 +534,10 @@ mod tests {
     fn seal_and_segments() {
         let tmp = tempfile::tempdir().unwrap();
         let mut w = WalWriter::open(tmp.path(), 0, WalMode::Periodic, false).unwrap();
-        w.append_put("d", "t", b"k1", b"v1").unwrap();
+        w.append_put_v2("d", "t", b"k1", b"v1", 1, 0, 1).unwrap();
         w.seal().unwrap(); // k1 落入段 1
         assert!(w.sealed_bytes() > 0, "sealed segment bytes");
-        w.append_put("d", "t", b"k2", b"v2").unwrap();
+        w.append_put_v2("d", "t", b"k2", b"v2", 2, 0, 2).unwrap();
         // buf 未 flush 时 crash 模拟: 段 2 空, 段 1 含 k1
         let segs = WalWriter::existing_segments(tmp.path(), 0);
         assert_eq!(segs.len(), 2);

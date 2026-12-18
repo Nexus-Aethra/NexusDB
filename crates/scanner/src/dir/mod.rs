@@ -44,12 +44,6 @@
 //!         pid.state
 //!   shard_<N>.wal.<seq>
 //!
-//! -- L4 (legacy compat: no per-shard subdir) --
-//! <block_root>/
-//!   000001.block
-//!   page.mate
-//!   pid.state
-//!   shard_<N>.wal.<seq>
 //! ```
 //!
 //! # Discovery algorithm
@@ -59,7 +53,6 @@
 //! 2. For each candidate child that is a directory, probe the following
 //!    patterns (in order):
 //!
-//!    - `child/000001.block + child/page.mate`               (L4)
 //!    - `child/shard_<N>/000001.block + page.mate`           (L1)
 //!    - `child/<db_name>/shard_<N>/000001.block`             (L2 / L3)
 //!      The discriminant is the immediate child's basename: if it is
@@ -103,7 +96,7 @@ pub struct DataDir {
     /// WAL segment files at the top level (`block_root/shard_<N>.wal.<seq>`).
     /// (Older compat shapes keep WAL segments here rather than per-shard.)
     pub top_level_wal: Vec<WalSegment>,
-    /// Layout shape matched. `"L1"`, `"L2"`, `"L3"`, `"L4"`, or a `+`-joined
+    /// Layout shape matched. `"L1"`, `"L2"`, `"L3"`, or a `+`-joined
     /// combination when a single directory mixes shapes.
     pub layout_tag: String,
 }
@@ -228,15 +221,6 @@ pub fn inspect(path: &Path) -> Result<DataDir> {
             continue;
         }
 
-        // L4 (sub-dir flavour): <root>/<dir>/000001.block + page.mate
-        // The directory itself is the block_dir and is named anything
-        // other than `shard_<N>`.
-        if let Some(sd) = scan_shard_dir(0, &p)? {
-            shards.push(sd);
-            layout_tags.push(LayoutTag::L4.as_str().into());
-            continue;
-        }
-
         // L2 only: <root>/<db_name>/shard_<N>/ -- nested but with a
         // non-`shard_<N>` outer. (L3 is handled by the fallback branch
         // above when the outer happens to also be `shard_<N>`.)
@@ -248,18 +232,6 @@ pub fn inspect(path: &Path) -> Result<DataDir> {
             // answer is always L2.
             layout_tags.push(LayoutTag::L2.as_str().into());
             continue;
-        }
-    }
-
-    // L4 root-anchored probe: the directory itself is the block_dir. We try
-    // this after enumerating children so that a directory which *also*
-    // contains a `shard_<N>/` subdir with deeper nesting (L3) is not
-    // mistaken for L4. The only case L4-root wins is when no recognisable
-    // children were found above.
-    if shards.is_empty() && top_level_wal.is_empty() {
-        if let Some(sd) = scan_shard_dir(0, path)? {
-            shards.push(sd);
-            layout_tags.push(LayoutTag::L4.as_str().into());
         }
     }
 
@@ -347,19 +319,6 @@ mod tests {
         assert_eq!(layout.shards[0].path, shard);
     }
 
-    /// Layout L4: legacy compat, no per-shard subdirectory.
-    #[test]
-    fn inspect_l4_compat_terminal_layout() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("000001.block"), b"x").unwrap();
-        std::fs::write(dir.path().join("page.mate"), b"y").unwrap();
-        let layout = inspect(dir.path()).unwrap();
-        assert_eq!(layout.layout_tag, "L4");
-        assert_eq!(layout.shards.len(), 1);
-        // Compat shards have id=0 (no shard_<N> directory present).
-        assert_eq!(layout.shards[0].id, 0);
-    }
-
     /// Top-level WAL files must be picked up in any layout.
     #[test]
     fn inspect_finds_top_level_wal() {
@@ -419,24 +378,23 @@ mod tests {
         assert!(matches!(err, ScannerError::EmptyDirectory { .. }));
     }
 
-    /// Mixed layout: one branch is L1, another is L4 (compat side-by-side).
+    /// Mixed layout: one branch is L1, another is L2.
     /// We tag with both shapes joined by `+`.
     #[test]
     fn inspect_records_mixed_tags() {
         let dir = tempfile::tempdir().unwrap();
-        // L1 sibling
         let shard = dir.path().join("shard_0");
         std::fs::create_dir(&shard).unwrap();
         std::fs::write(shard.join("000001.block"), b"x").unwrap();
         std::fs::write(shard.join("page.mate"), b"y").unwrap();
-        // L4 sibling under a fake "compat" name
-        let compat = dir.path().join("compat");
-        std::fs::create_dir(&compat).unwrap();
-        std::fs::write(compat.join("000001.block"), b"x").unwrap();
-        std::fs::write(compat.join("page.mate"), b"y").unwrap();
+        let db = dir.path().join("app");
+        let nested = db.join("shard_1");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("000001.block"), b"x").unwrap();
+        std::fs::write(nested.join("page.mate"), b"y").unwrap();
 
         let layout = inspect(dir.path()).unwrap();
         assert_eq!(layout.shards.len(), 2);
-        assert_eq!(layout.layout_tag, "L1+L4");
+        assert_eq!(layout.layout_tag, "L1+L2");
     }
 }

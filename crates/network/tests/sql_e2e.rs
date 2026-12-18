@@ -31,7 +31,6 @@ fn start_sql_server_with_limits(
         chunk_cache_size: 4,
         reply_bus_count: None,
         wal_mode: Default::default(),
-        table_format: Default::default(),
         page_size: 16384,
     };
     let mgr = Arc::new(ShardManager::open(opts).expect("open mgr"));
@@ -75,43 +74,6 @@ fn start_segment_sql_server_with_shards(
         chunk_cache_size: 4,
         reply_bus_count: None,
         wal_mode: Default::default(),
-        table_format: storage::TableFormat::SegmentV2,
-        page_size: 16384,
-    };
-    let mgr = Arc::new(ShardManager::open(opts).expect("open mgr"));
-    mgr.create_db("app").expect("create db");
-    mgr.create_table("app", "kv").expect("create table");
-    let cfg = NetworkServerConfig {
-        listen_addr: "127.0.0.1:0".parse().unwrap(),
-        shard_manager: mgr.clone(),
-        worker_count: 1,
-        default_db: "app".to_string(),
-        default_table: "kv".to_string(),
-        inbox_capacity: 64,
-        protocol: ProtocolKind::Sql,
-        limits: KvLimits::default(),
-        auth_password: None,
-        worker_id_base: 0,
-        sql_shared: network::new_sql_shared(),
-        tls_config: None,
-        shared_workers: None,
-    };
-    let server = NetworkServer::start(cfg).expect("start server");
-    (server, mgr, tmp)
-}
-
-fn start_mixed_sql_server() -> (NetworkServer, Arc<ShardManager>, tempfile::TempDir) {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let opts = ShardManagerOptions {
-        num_shards: 3,
-        block_root: tmp.path().to_path_buf(),
-        create_if_missing: true,
-        io_backend: IoBackend::StdFs,
-        io_config: IoBackendConfig::default(),
-        chunk_cache_size: 4,
-        reply_bus_count: None,
-        wal_mode: Default::default(),
-        table_format: storage::TableFormat::Legacy,
         page_size: 16384,
     };
     let mgr = Arc::new(ShardManager::open(opts).expect("open mgr"));
@@ -1321,7 +1283,6 @@ fn start_sql_server_n(workers: usize) -> (NetworkServer, Arc<ShardManager>) {
         chunk_cache_size: 4,
         reply_bus_count: Some(workers.max(3)),
         wal_mode: Default::default(),
-        table_format: Default::default(),
         page_size: 16384,
     };
     let mgr = Arc::new(ShardManager::open(opts).expect("open mgr"));
@@ -1536,7 +1497,6 @@ fn mysql_txn_unique_single_shard() {
         chunk_cache_size: 4,
         reply_bus_count: Some(3),
         wal_mode: Default::default(),
-        table_format: Default::default(),
         page_size: 16384,
     };
     let mgr = Arc::new(ShardManager::open(opts).expect("open mgr"));
@@ -2016,7 +1976,6 @@ fn mysql_plain_unique_unchanged() {
         chunk_cache_size: 4,
         reply_bus_count: Some(3),
         wal_mode: Default::default(),
-        table_format: Default::default(),
         page_size: 16384,
     };
     let mgr = Arc::new(ShardManager::open(opts).expect("open mgr"));
@@ -2066,7 +2025,6 @@ fn mysql_composite_unique() {
         chunk_cache_size: 4,
         reply_bus_count: Some(3),
         wal_mode: Default::default(),
-        table_format: Default::default(),
         page_size: 16384,
     };
     let mgr = Arc::new(ShardManager::open(opts).expect("open mgr"));
@@ -2124,7 +2082,6 @@ fn mysql_composite_index_query_correctness() {
         chunk_cache_size: 4,
         reply_bus_count: Some(3),
         wal_mode: Default::default(),
-        table_format: Default::default(),
         page_size: 16384,
     };
     let mgr = Arc::new(ShardManager::open(opts).expect("open mgr"));
@@ -2210,7 +2167,6 @@ fn mysql_foreign_key_cascade() {
         chunk_cache_size: 4,
         reply_bus_count: Some(3),
         wal_mode: Default::default(),
-        table_format: Default::default(),
         page_size: 16384,
     };
     let mgr = Arc::new(ShardManager::open(opts).expect("open mgr"));
@@ -2646,7 +2602,6 @@ fn mysql_update_set_expr() {
         chunk_cache_size: 4,
         reply_bus_count: Some(3),
         wal_mode: Default::default(),
-        table_format: Default::default(),
         page_size: 16384,
     };
     let mgr = Arc::new(ShardManager::open(opts).expect("open mgr"));
@@ -2765,7 +2720,6 @@ fn mysql_foreign_key_referential_integrity() {
         chunk_cache_size: 4,
         reply_bus_count: Some(3),
         wal_mode: Default::default(),
-        table_format: Default::default(),
         page_size: 16384,
     };
     let mgr = Arc::new(ShardManager::open(opts).expect("open mgr"));
@@ -2839,7 +2793,6 @@ fn mysql_pk_range_scan() {
         chunk_cache_size: 4,
         reply_bus_count: Some(3),
         wal_mode: Default::default(),
-        table_format: Default::default(),
         page_size: 16384,
     };
     let mgr = Arc::new(ShardManager::open(opts).expect("open mgr"));
@@ -2916,7 +2869,6 @@ fn mysql_huge_insert_no_deadlock() {
         chunk_cache_size: 4,
         reply_bus_count: Some(3),
         wal_mode: Default::default(),
-        table_format: Default::default(),
         page_size: 16384,
     };
     let mgr = Arc::new(ShardManager::open(opts).expect("open mgr"));
@@ -2969,24 +2921,24 @@ fn mysql_huge_insert_no_deadlock() {
 }
 
 #[test]
-fn mysql_segment_table_format_per_table_selection() {
-    let (server, mgr, tmp) = start_mixed_sql_server();
+fn mysql_segment_table_page_size_options() {
+    let (server, mgr, tmp) = start_segment_sql_server();
     let mut c = MyConn::handshake_login(&server, "");
 
-    // Per-table storage format selection even though the instance default is legacy.
+    // Every table is segment_v2; only page-size and charset options remain.
     assert!(
         matches!(
-            c.query("CREATE TABLE seg_t (id INT PRIMARY KEY, v TEXT) STORAGE_FORMAT=segment_v2"),
+            c.query("CREATE TABLE seg_t (id INT PRIMARY KEY, v TEXT) PAGE_SIZE=16384"),
             QueryResult::Ok { .. }
         ),
-        "CREATE TABLE ... STORAGE_FORMAT=segment_v2 should succeed"
+        "CREATE TABLE ... PAGE_SIZE=16384 should succeed"
     );
     assert!(
         matches!(
-            c.query("CREATE TABLE plain_t (id INT PRIMARY KEY, v TEXT) ENGINE=InnoDB"),
+            c.query("CREATE TABLE plain_t (id INT PRIMARY KEY, v TEXT) DEFAULT CHARSET=utf8mb4"),
             QueryResult::Ok { .. }
         ),
-        "MySQL-style ENGINE=InnoDB should be tolerated"
+        "MySQL-style DEFAULT CHARSET should be tolerated"
     );
     c.query("INSERT INTO seg_t VALUES (1, 'a'), (2, 'b')");
     c.query("INSERT INTO plain_t VALUES (1, 'x')");
@@ -3003,32 +2955,31 @@ fn mysql_segment_table_format_per_table_selection() {
         QueryResult::Rows(rows) => rows[0][1].clone().unwrap(),
         other => panic!("SHOW CREATE TABLE seg_t failed: {other:?}"),
     };
-    assert!(seg_ddl.contains("STORAGE_FORMAT=segment_v2"), "{seg_ddl}");
     assert!(seg_ddl.contains("PAGE_SIZE=16384"), "{seg_ddl}");
+    assert!(!seg_ddl.contains("STORAGE_FORMAT"), "{seg_ddl}");
     let plain_ddl = match c.query("SHOW CREATE TABLE plain_t") {
         QueryResult::Rows(rows) => rows[0][1].clone().unwrap(),
         other => panic!("SHOW CREATE TABLE plain_t failed: {other:?}"),
     };
-    assert!(plain_ddl.contains("STORAGE_FORMAT=legacy"), "{plain_ddl}");
+    assert!(plain_ddl.contains("PAGE_SIZE=16384"), "{plain_ddl}");
+    assert!(!plain_ddl.contains("STORAGE_FORMAT"), "{plain_ddl}");
 
     let meta = c.query(
-        "SELECT table_name, engine, table_format, page_size FROM information_schema.tables WHERE table_name = 'seg_t'",
+        "SELECT table_name, engine, page_size FROM information_schema.tables WHERE table_name = 'seg_t'",
     );
     assert_eq!(
         meta,
         QueryResult::Rows(vec![vec![
             Some("seg_t".into()),
             Some("segment_v2".into()),
-            Some("segment_v2".into()),
             Some("16384".into()),
         ]])
     );
 
-    // Unsupported page sizes and format mismatches fail loudly.
-    let bad_ps = c
-        .query("CREATE TABLE bad_ps (id INT PRIMARY KEY) STORAGE_FORMAT=segment_v2 PAGE_SIZE=8192");
+    // Unsupported page sizes and mismatches with an existing table fail loudly.
+    let bad_ps = c.query("CREATE TABLE bad_ps (id INT PRIMARY KEY) PAGE_SIZE=8192");
     assert!(matches!(bad_ps, QueryResult::Err { .. }), "{bad_ps:?}");
-    let mismatch = c.query("CREATE TABLE seg_t (id INT PRIMARY KEY) STORAGE_FORMAT=legacy");
+    let mismatch = c.query("CREATE TABLE seg_t (id INT PRIMARY KEY) PAGE_SIZE=8192");
     assert!(matches!(mismatch, QueryResult::Err { .. }), "{mismatch:?}");
 
     assert!(
@@ -3042,9 +2993,9 @@ fn mysql_segment_table_format_per_table_selection() {
 
 #[test]
 fn mysql_segment_stats_observability() {
-    let (server, mgr, _tmp) = start_mixed_sql_server();
+    let (server, mgr, _tmp) = start_segment_sql_server();
     let mut c = MyConn::handshake_login(&server, "");
-    c.query("CREATE TABLE seg_s (id INT PRIMARY KEY, v TEXT) STORAGE_FORMAT=segment_v2");
+    c.query("CREATE TABLE seg_s (id INT PRIMARY KEY, v TEXT)");
     for i in 0..20 {
         c.query(&format!("INSERT INTO seg_s VALUES ({i}, 'val{i}')"));
     }
@@ -3207,7 +3158,7 @@ fn mysql_information_schema() {
 
 #[test]
 fn mysql_information_schema_schemata_page_size() {
-    let (server, mgr, _tmp) = start_mixed_sql_server();
+    let (server, mgr, _tmp) = start_segment_sql_server();
     mgr.create_db_with_page_size("db_4k", 4096).unwrap();
     mgr.create_db_with_page_size("db_8k", 8192).unwrap();
     let mut c = MyConn::handshake_login(&server, "");
@@ -5046,7 +4997,7 @@ fn mysql_top_level_literal_projection() {
 }
 
 #[test]
-fn mysql_segment_table_format_e2e() {
+fn mysql_segment_table_e2e() {
     let (server, mgr, tmp) = start_segment_sql_server();
     let mut c1 = MyConn::handshake_login(&server, "");
     let mut c2 = MyConn::handshake_login(&server, "");

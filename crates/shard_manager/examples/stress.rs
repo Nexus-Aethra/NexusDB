@@ -58,7 +58,6 @@ fn main() {
         chunk_cache_size: 16,
         reply_bus_count: None,
         wal_mode: Default::default(),
-        table_format: Default::default(),
         page_size: 16384,
     };
 

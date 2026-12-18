@@ -78,7 +78,7 @@ pub use alloc::{FreePageQueue, PidAllocator, VpidAllocator};
 pub use db_name_resolver::{DbNameResolver, RESOLVER_HEADER_SIZE, ResolverError};
 pub use engine::{OpenOptions, StorageEngine, StorageError};
 pub use meta_cache::{META_WINDOW_SIZE, MetaCache, SLOTS_PER_WINDOW};
-pub use meta_page::{DB_ENTRY_LEGACY_LEN, DB_ENTRY_V2_LEN, DbEntry, MetaError, MetaPage};
+pub use meta_page::{DB_ENTRY_V2_LEN, DbEntry, MetaError, MetaPage};
 pub use overflow::{
     INLINE_LIMIT, MAX_INDEX_ENTRIES, MAX_OVERFLOW_VALUE, encode_descriptor, is_indirect,
     needs_overflow,

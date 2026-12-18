@@ -261,6 +261,9 @@ impl HandleTable {
             let page = self.read_page(page_id)?;
             for slot in 0..HANDLE_SLOTS_PER_PAGE {
                 let id = page_id as u64 * HANDLE_SLOTS_PER_PAGE as u64 + slot as u64;
+                if id == 0 {
+                    continue; // data_id 0 is reserved as the missing/invalid sentinel.
+                }
                 if id >= self.next_id {
                     break;
                 }
@@ -569,6 +572,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut ht = HandleTable::open(tmp.path()).unwrap();
         let id0 = ht.alloc().unwrap();
+        assert_eq!(id0, 1, "data_id 0 is reserved");
         ht.put(id0, loc(1, 8192, 100), 1).unwrap();
         let e = ht.lookup(id0).unwrap().unwrap();
         assert!(e.is_alive());
@@ -585,6 +589,19 @@ mod tests {
         assert_eq!(reused, id0, "free-list should reuse freed data_id");
         ht.put(reused, loc(1, 8400, 20), 3).unwrap();
         assert_eq!(ht.lookup(reused).unwrap().unwrap().offset(), 8400);
+    }
+
+    #[test]
+    fn alloc_after_reopen_skips_reserved_zero() {
+        let tmp = tempfile::tempdir().unwrap();
+        {
+            let mut ht = HandleTable::open(tmp.path()).unwrap();
+            let id = ht.alloc().unwrap();
+            assert_eq!(id, 1);
+            ht.put(id, loc(1, 8192, 64), 1).unwrap();
+        }
+        let mut ht = HandleTable::open(tmp.path()).unwrap();
+        assert_eq!(ht.alloc().unwrap(), 2);
     }
 
     #[test]

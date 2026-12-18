@@ -402,28 +402,11 @@ pub(crate) fn parse_create(p: &mut P) -> Result<SqlStmt, String> {
             other => return Err(format!("expected ',' or ')', got {other:?}")),
         }
     }
-    // Optional table options: ENGINE=..., STORAGE_FORMAT/FORMAT/TABLE_FORMAT=...,
-    // PAGE_SIZE=..., DEFAULT CHARSET=..., CHARSET=... .
-    let mut table_format: Option<storage::TableFormat> = None;
+    // Optional table options: PAGE_SIZE=..., DEFAULT CHARSET=..., CHARSET=... .
+    // All tables use segment_v2; storage format selection is not accepted.
     let mut page_size: Option<u16> = None;
     loop {
-        if p.try_kw("ENGINE") {
-            if p.peek() == Some(&Tok::Eq) {
-                let _ = p.next()?;
-            }
-            let v = ident_or_str(p)?;
-            if let Some(f) = storage::TableFormat::parse(&v) {
-                table_format = Some(f);
-            }
-        } else if p.try_kw("STORAGE_FORMAT") || p.try_kw("TABLE_FORMAT") || p.try_kw("FORMAT") {
-            if p.peek() == Some(&Tok::Eq) {
-                let _ = p.next()?;
-            }
-            let v = ident_or_str(p)?;
-            let f = storage::TableFormat::parse(&v)
-                .ok_or_else(|| format!("unknown table format: {v} (expect legacy|segment_v2)"))?;
-            table_format = Some(f);
-        } else if p.try_kw("PAGE_SIZE") {
+        if p.try_kw("PAGE_SIZE") {
             if p.peek() == Some(&Tok::Eq) {
                 let _ = p.next()?;
             }
@@ -548,7 +531,6 @@ pub(crate) fn parse_create(p: &mut P) -> Result<SqlStmt, String> {
         table,
         schema,
         if_not_exists,
-        format: table_format,
         page_size,
     })
 }

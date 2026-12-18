@@ -415,9 +415,6 @@ pub enum SqlStmt {
         table: String,
         schema: TableSchema,
         if_not_exists: bool,
-        /// Optional explicit storage format (`STORAGE_FORMAT=segment_v2` / `FORMAT=...` /
-        /// `ENGINE=segment_v2`). `None` = instance default format.
-        format: Option<storage::TableFormat>,
         /// Optional explicit page size (`PAGE_SIZE=4096|8192|16384|32768`). `None` = inherit the DB page size.
         page_size: Option<u16>,
     },

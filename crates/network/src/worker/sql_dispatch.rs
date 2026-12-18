@@ -583,7 +583,6 @@ fn sql_dispatch_stmt_inner(
             table,
             schema,
             if_not_exists,
-            format,
             page_size,
         } => {
             // ⭐ IF NOT EXISTS: 表已存在 → 静默跳过 (直接 OK, 不广播)
@@ -612,7 +611,6 @@ fn sql_dispatch_stmt_inner(
                     db: db.clone(),
                     table: table_arc.clone(),
                     bytes: bytes.clone(),
-                    format,
                     page_size,
                 };
                 push_task_grouped(conn_id, seq, worker_id, sid as u32, sid, op, shard_inboxes);

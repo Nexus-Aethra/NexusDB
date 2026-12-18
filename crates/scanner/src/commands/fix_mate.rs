@@ -9,8 +9,8 @@
 //! 1. **Single slot**: `--vpid N --page-idx M [--file-id F] [--page-size BYTES] [--freed]`
 //!    - Rewrite one slot to point at a known-good page. `--page-idx` is a
 //!      file-wide page index and is split using the resolved physical page size.
-//!    - Page size comes from dynamic slot flags, the target page header, or
-//!      consistent block metadata; `--page-size` is required when none is reliable.
+//!    - Page size comes from dynamic slot flags or the target page header;
+//!      `--page-size` is required when neither is reliable.
 //!    - Use this when the user has inspected `map` and `scan` and identified
 //!      exactly which slot is wrong and which page on disk contains the data.
 //!
@@ -388,9 +388,8 @@ fn validate_page_size(page_size: u32) -> Result<usize> {
     }
 }
 
-/// Infer the physical page size without treating legacy size code 0 as proof
-/// that a slot is 16 KiB: dynamic slots may have stale/corrupt flags. A valid
-/// target header is therefore required when the slot has no dynamic size bits.
+/// Infer the physical page size from a valid target header. Size code 0
+/// denotes 16 KiB, but stale or corrupt slot flags are not sufficient proof.
 fn infer_target_page_size(block: &[u8], file_page_idx: u64) -> Option<usize> {
     let mut inferred = None;
     for &page_size in &page::SUPPORTED_PAGE_SIZES {
@@ -414,21 +413,6 @@ fn infer_target_page_size(block: &[u8], file_page_idx: u64) -> Option<usize> {
     inferred
 }
 
-/// A legacy directory may point the slot at an empty target page. When all
-/// valid pages in the block agree on one size, that consensus is reliable
-/// evidence and preserves old 16 KiB invocations without a silent default.
-fn infer_block_page_size(block: &[u8]) -> Option<usize> {
-    let mut inferred = None;
-    for (pid, _) in scan_pages(block, 0) {
-        let page_size = pid_page_size(&pid);
-        if inferred.is_some_and(|size| size != page_size) {
-            return None;
-        }
-        inferred = Some(page_size);
-    }
-    inferred
-}
-
 fn resolve_single_page_size(
     slot: &PidLocation,
     block: Option<&[u8]>,
@@ -438,13 +422,12 @@ fn resolve_single_page_size(
     let explicit = explicit_page_size.map(validate_page_size).transpose()?;
     let flagged = pid_dynamic_page_size(slot);
     let header = block.and_then(|block| infer_target_page_size(block, file_page_idx));
-    let block_size = block.and_then(infer_block_page_size);
-    let inferred = flagged.or(header).or(block_size);
+    let inferred = flagged.or(header);
 
-    for evidence in [flagged, header, block_size].into_iter().flatten() {
+    for evidence in [flagged, header].into_iter().flatten() {
         if Some(evidence) != inferred {
             return Err(ScannerError::InvalidFlags(format!(
-                "page-size evidence conflicts: slot flags={flagged:?}, target header={header:?}, block consensus={block_size:?}"
+                "page-size evidence conflicts: slot flags={flagged:?}, target header={header:?}"
             )));
         }
     }
@@ -693,7 +676,7 @@ mod tests {
         let mut block = vec![0u8; PAGE_SIZE as usize * 128];
         let orphan_off = 71 * PAGE_SIZE as usize;
         block[orphan_off..orphan_off + 4].copy_from_slice(b"LCBP");
-        block[orphan_off + 4] = 3; // Leaf, legacy 16 KiB header
+        block[orphan_off + 4] = 3; // Leaf, 16 KiB header
         block[orphan_off + 0x18..orphan_off + 0x1c].copy_from_slice(&5u32.to_le_bytes());
 
         // mate: vpid 5 的 slot 指向已死的 page 3 (file 1, chunk 0).

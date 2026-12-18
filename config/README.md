@@ -2,6 +2,8 @@
 
 所有 `.toml` 配置集中在这里,避免散落在仓库根或 `scripts/` 里。
 
+存储格式固定为 `segment_v2`，不提供 `storage.table_format` 配置；所有新表（包括 RESP 惰性建表）都使用 Segment 数据区 + LCB-Tree 索引。`storage.page_size` 仍可选 4/8/16/32 KiB，表级 `PAGE_SIZE` 缺省时继承所属 DB。
+
 | 文件 | 用途 | 默认查找顺序 |
 |---|---|---|
 | `nexusdb.toml` | **主配置** (生产/开发)。五协议全开 (`io_uring` 后端),可作为 `nexusdb --config` 的默认。 | Linux: `./nexusdb.toml` → `./config/nexusdb.toml`; Windows: `./config/nexusdb.toml` |

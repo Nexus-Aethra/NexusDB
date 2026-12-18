@@ -38,7 +38,6 @@ fn setup(num_shards: usize) -> Fixture {
         chunk_cache_size: 4,
         reply_bus_count: None,
         wal_mode: Default::default(),
-        table_format: Default::default(),
         page_size: 16384,
     };
     let mgr = ShardManager::open(opts).expect("open mgr");
@@ -178,9 +177,15 @@ fn lookup_finds_key_in_nonzero_shard() {
         "shard {shard} 的键 {key} 应被找到 (修复前只搜 shard_0)"
     );
     let pk = phys_key(key);
-    assert!(
-        stdout.contains(&pk) && stdout.contains(&hex::encode(format!("val{}", &key[3..]))),
-        "命中行应含键与值: {stdout}"
+    let row = stdout
+        .lines()
+        .find(|line| line.contains(&pk))
+        .unwrap_or_else(|| panic!("lookup 命中行缺少键: {stdout}"));
+    let value_hex = row.split('\t').next_back().unwrap_or_default();
+    assert_eq!(
+        hex::decode(value_hex).map(|value| value.len()).unwrap_or(0),
+        8,
+        "segment_v2 索引值应为 8 字节 data_id: {stdout}"
     );
 }
 
@@ -228,7 +233,17 @@ fn fix_mate_refuses_to_guess_shard() {
     let (stdout, code) = scan(
         &fx,
         false,
-        &["fix-mate", "--shard", "1", "--vpid", "5", "--page-idx", "5"],
+        &[
+            "fix-mate",
+            "--shard",
+            "1",
+            "--vpid",
+            "5",
+            "--page-idx",
+            "5",
+            "--page-size",
+            "16384",
+        ],
     );
     assert_eq!(code, 0);
     assert!(stdout.contains("[DRY-RUN]"), "dry-run 应有提示: {stdout}");
@@ -236,7 +251,7 @@ fn fix_mate_refuses_to_guess_shard() {
 
 #[test]
 fn single_shard_dir_still_works() {
-    // 向后兼容: 单 shard 目录 (文档化的 v1 形态) 行为不变
+    // 规范单 shard 目录行为不变
     let fx = setup(1);
     let (stdout, code) = scan(&fx, false, &["export-force", "-f", "kv"]);
     assert_eq!(code, 0);
@@ -250,7 +265,19 @@ fn single_shard_dir_still_works() {
         assert!(keys.contains(&hex::encode(key)), "键 {key} 缺失");
     }
 
-    // 单 shard 下 fix-mate 无需 --shard (旧行为保留)
-    let (_, code) = scan(&fx, false, &["fix-mate", "--vpid", "5", "--page-idx", "5"]);
+    // 单 shard 下 fix-mate 无需 --shard
+    let (_, code) = scan(
+        &fx,
+        false,
+        &[
+            "fix-mate",
+            "--vpid",
+            "5",
+            "--page-idx",
+            "5",
+            "--page-size",
+            "16384",
+        ],
+    );
     assert_eq!(code, 0, "单 shard 目录 fix-mate 应无需 --shard");
 }

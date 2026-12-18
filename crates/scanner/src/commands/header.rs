@@ -82,7 +82,7 @@ fn compute_neighbor_vpids(vpid: u64, page_size: u16) -> Vec<u64> {
         out.push(vpid + 1);
         return out;
     }
-    // Legacy 16 KiB vpid arithmetic keeps the original chunk-neighbour view.
+    // Default 16 KiB vpid arithmetic keeps the original chunk-neighbour view.
     let chunk_start = (vpid / 64) * 64;
     let chunk_end = chunk_start + 64;
     // Add the immediate neighbours

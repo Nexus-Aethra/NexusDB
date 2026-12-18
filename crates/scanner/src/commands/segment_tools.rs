@@ -1,13 +1,8 @@
 //! SegmentV2 toolchain commands (offline inspection, verification, export,
-//! debug dump and legacy -> segment_v2 migration) for `nexusdb-scanner`.
+//! and debug dump) for `nexusdb-scanner`.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::fs;
 use std::io::Write;
-use std::path::Path;
-
-use page::{decode_item, page_free_off, page_set_vpid, ItemKind, PAGE_HEADER_SIZE};
 
 use crate::cli::Globals;
 use crate::commands::export::ExportFormat;
@@ -15,11 +10,9 @@ use crate::dir::{self, ShardDir};
 use crate::error::{Result, ScannerError};
 use crate::meta::{self, TableDirEntry};
 use crate::output::{human_header, human_row, human_summary, json_row, HumanRow, JsonObject};
-use crate::page_io::{self, PAGE_SIZE};
+use crate::page_io;
 use crate::pid::{Locate, Strategy};
-use crate::segment::{
-    self, read_handle_value, HandleEntry, SegmentStoreWriter, StoreDir, HANDLE_ALIVE,
-};
+use crate::segment::{self, read_handle_value, StoreDir, HANDLE_ALIVE};
 use crate::tree;
 
 fn emit_bad<W: Write>(
@@ -578,7 +571,7 @@ pub fn resolve_table_entry(
     let meta_buf = load_page(shard, locate, 0)?;
     let dbs = meta::decode_meta_page(&meta_buf).ok()?;
     let (_, td_root) = dbs.iter().find(|(name, _)| name == db)?;
-    find_table_entry(shard, locate, *td_root, table).map(|(_, e)| e)
+    find_table_entry(shard, locate, *td_root, table)
 }
 
 fn load_page(shard: &ShardDir, locate: &Locate, vpid: u64) -> Option<Box<[u8]>> {
@@ -594,7 +587,7 @@ fn find_table_entry(
     locate: &Locate,
     table_dir_root: u64,
     table: &str,
-) -> Option<(u64, TableDirEntry)> {
+) -> Option<TableDirEntry> {
     let leaves = collect_leaves(shard, locate, table_dir_root);
     for leaf_vpid in leaves {
         let Some(buf) = load_page(shard, locate, leaf_vpid) else {
@@ -602,7 +595,7 @@ fn find_table_entry(
         };
         if let Ok(entries) = meta::list_table_dir_entries(&buf) {
             if let Some(e) = entries.into_iter().find(|e| e.name == table) {
-                return Some((leaf_vpid, e));
+                return Some(e);
             }
         }
     }
@@ -617,49 +610,6 @@ fn collect_leaves(shard: &ShardDir, locate: &Locate, root: u64) -> Vec<u64> {
         }
     });
     leaves
-}
-
-/// Expand legacy overflow descriptor into the real value (no-op for inline).
-fn expand_legacy_value(
-    shard: &ShardDir,
-    locate: &Locate,
-    stored: &[u8],
-) -> std::result::Result<Vec<u8>, String> {
-    if stored.len() != 13 || stored[0] != 0x00 {
-        return Ok(stored.to_vec());
-    }
-    let head_vpid = u64::from_le_bytes(stored[1..9].try_into().unwrap());
-    let total_len = u32::from_le_bytes(stored[9..13].try_into().unwrap()) as usize;
-    let head = load_page(shard, locate, head_vpid)
-        .ok_or_else(|| format!("overflow head vpid {head_vpid} unreadable"))?;
-    if head[4] != 5 {
-        return Err(format!(
-            "overflow head vpid {head_vpid} bad page type {}",
-            head[4]
-        ));
-    }
-    let count = u16::from_le_bytes(
-        head[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + 2]
-            .try_into()
-            .unwrap(),
-    ) as usize;
-    let mut out = Vec::with_capacity(total_len);
-    for i in 0..count {
-        let off = PAGE_HEADER_SIZE + 2 + i * 8;
-        if off + 8 > PAGE_SIZE {
-            break;
-        }
-        let vpid = u64::from_le_bytes(head[off..off + 8].try_into().unwrap());
-        let page = load_page(shard, locate, vpid)
-            .ok_or_else(|| format!("overflow data vpid {vpid} unreadable"))?;
-        let take = (total_len - out.len()).min(PAGE_SIZE - PAGE_HEADER_SIZE);
-        out.extend_from_slice(&page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + take]);
-        if out.len() >= total_len {
-            break;
-        }
-    }
-    out.truncate(total_len);
-    Ok(out)
 }
 
 pub fn export_table_run<W: Write>(
@@ -684,92 +634,63 @@ pub fn export_table_run<W: Write>(
             if db_filter.as_deref().is_some_and(|filter| filter != db) {
                 continue;
             }
-            let Some((_, entry)) = find_table_entry(shard, &locate, td_root, table) else {
+            let Some(entry) = find_table_entry(shard, &locate, td_root, table) else {
                 continue;
             };
             found_table = true;
-            match entry.format {
-                1 => {
-                    let stores = segment::discover_stores(&shard.path);
-                    let Some(store) = stores.iter().find(|s| s.db_name == db) else {
-                        emit_bad(
-                            &mut out,
-                            globals,
-                            "SEGMENT",
-                            shard.id,
-                            &format!("db={db} table={table} segment store missing"),
-                        )?;
-                        continue;
+            let stores = segment::discover_stores(&shard.path);
+            let Some(store) = stores.iter().find(|s| s.db_name == db) else {
+                emit_bad(
+                    &mut out,
+                    globals,
+                    "SEGMENT",
+                    shard.id,
+                    &format!("db={db} table={table} segment store missing"),
+                )?;
+                continue;
+            };
+            let snap =
+                segment::load_handles(&store.handles_dir).map_err(|e| ScannerError::IoError {
+                    path: store.handles_dir.clone(),
+                    source: e,
+                })?;
+            let err_cell: RefCell<Option<String>> = RefCell::new(None);
+            tree::walk_tree_in_order(
+                shard,
+                &locate,
+                entry.root_vpid,
+                globals.is_strict(),
+                |key, value| {
+                    if err_cell.borrow().is_some() {
+                        return;
+                    }
+                    if value.len() != 8 {
+                        *err_cell.borrow_mut() =
+                            Some(format!("index value len {} != 8", value.len()));
+                        return;
+                    }
+                    let data_id = u64::from_le_bytes(value.try_into().unwrap());
+                    let Some(he) = snap.entries.get(&data_id) else {
+                        return;
                     };
-                    let snap = segment::load_handles(&store.handles_dir).map_err(|e| {
-                        ScannerError::IoError {
-                            path: store.handles_dir.clone(),
-                            source: e,
+                    if he.flags != HANDLE_ALIVE {
+                        return;
+                    }
+                    match read_handle_value(store, he) {
+                        Ok(Some(v)) => {
+                            emit_export_row(&mut out, format, key, &v).ok();
+                            rows += 1;
                         }
-                    })?;
-                    let err_cell: RefCell<Option<String>> = RefCell::new(None);
-                    tree::walk_tree_in_order(
-                        shard,
-                        &locate,
-                        entry.root_vpid,
-                        globals.is_strict(),
-                        |key, value| {
-                            if err_cell.borrow().is_some() {
-                                return;
-                            }
-                            if value.len() != 8 {
-                                *err_cell.borrow_mut() =
-                                    Some(format!("index value len {} != 8", value.len()));
-                                return;
-                            }
-                            let data_id = u64::from_le_bytes(value.try_into().unwrap());
-                            let Some(he) = snap.entries.get(&data_id) else {
-                                return;
-                            };
-                            if he.flags != HANDLE_ALIVE {
-                                return;
-                            }
-                            match read_handle_value(store, he) {
-                                Ok(Some(v)) => {
-                                    emit_export_row(&mut out, format, key, &v).ok();
-                                    rows += 1;
-                                }
-                                Ok(None) => {}
-                                Err(e) => {
-                                    *err_cell.borrow_mut() =
-                                        Some(format!("data_id {data_id} value resolve error: {e}"));
-                                }
-                            }
-                        },
-                    );
-                    if let Some(e) = err_cell.into_inner() {
-                        emit_bad(&mut out, globals, "SEGMENT", shard.id, &e)?;
+                        Ok(None) => {}
+                        Err(e) => {
+                            *err_cell.borrow_mut() =
+                                Some(format!("data_id {data_id} value resolve error: {e}"));
+                        }
                     }
-                }
-                _ => {
-                    let err_cell: RefCell<Option<String>> = RefCell::new(None);
-                    tree::walk_tree_in_order(
-                        shard,
-                        &locate,
-                        entry.root_vpid,
-                        globals.is_strict(),
-                        |key, raw| {
-                            if err_cell.borrow().is_some() {
-                                return;
-                            }
-                            match expand_legacy_value(shard, &locate, raw) {
-                                Ok(v) => {
-                                    emit_export_row(&mut out, format, key, &v).ok();
-                                    rows += 1;
-                                }
-                                Err(e) => *err_cell.borrow_mut() = Some(e),
-                            }
-                        },
-                    );
-                    if let Some(e) = err_cell.into_inner() {
-                        emit_bad(&mut out, globals, "SEGMENT", shard.id, &e)?;
-                    }
-                }
+                },
+            );
+            if let Some(e) = err_cell.into_inner() {
+                emit_bad(&mut out, globals, "SEGMENT", shard.id, &e)?;
             }
         }
     }
@@ -801,435 +722,4 @@ fn emit_export_row<W: Write>(
         ExportFormat::Kv => writeln!(out, "{k}\t{v}"),
         ExportFormat::Json => writeln!(out, r#"{{"key":"{k}","value":"{v}"}}"#),
     }
-}
-
-// ======================= migrate =======================
-
-fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(dst)?;
-    for ent in fs::read_dir(src)? {
-        let ent = ent?;
-        let ty = ent.file_type()?;
-        let to = dst.join(ent.file_name());
-        if ty.is_dir() {
-            copy_dir_all(&ent.path(), &to)?;
-        } else if ty.is_file() {
-            fs::copy(ent.path(), to)?;
-        }
-    }
-    Ok(())
-}
-
-fn write_page_in_place(
-    shard: &ShardDir,
-    locate: &Locate,
-    vpid: u64,
-    page_bytes: &[u8],
-) -> std::result::Result<(), String> {
-    let coord = locate
-        .resolve(vpid, Strategy::MateThenArithmetic)
-        .map_err(|e| format!("resolve vpid {vpid}: {e}"))?;
-    let block = shard
-        .block_files
-        .iter()
-        .find(|b| b.file_id == coord.file_id)
-        .ok_or_else(|| format!("block file_id {} missing", coord.file_id))?;
-    use std::io::{Seek, SeekFrom};
-    let mut f = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&block.path)
-        .map_err(|e| format!("open {}: {e}", block.path.display()))?;
-    f.seek(SeekFrom::Start(coord.file_offset()))
-        .map_err(|e| e.to_string())?;
-    f.write_all(page_bytes).map_err(|e| e.to_string())?;
-    f.sync_data().map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-fn hex_db_label(db: &str) -> String {
-    let mut s = String::from("db_");
-    for b in db.as_bytes() {
-        s.push_str(&format!("{b:02x}"));
-    }
-    s
-}
-
-type LeafKeyValue = (Vec<u8>, Vec<u8>);
-
-fn read_leaf_items(page_bytes: &[u8]) -> std::result::Result<Vec<LeafKeyValue>, String> {
-    let free_off = page_free_off(page_bytes) as usize;
-    let mut off = PAGE_HEADER_SIZE;
-    let mut prev_key: Vec<u8> = Vec::new();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while off < free_off {
-        let (item, n) = decode_item(page_bytes, off, ItemKind::Leaf)
-            .map_err(|e| format!("decode leaf item@{off}: {e:?}"))?;
-        let full = item
-            .full_key(&prev_key)
-            .map_err(|e| format!("decode leaf key@{off}: {e}"))?;
-        if i > 0 {
-            out.push((full.clone(), item.value.to_vec()));
-        }
-        prev_key = full;
-        off += n;
-        i += 1;
-    }
-    Ok(out)
-}
-
-fn rebuild_leaf(
-    vpid: u64,
-    items: &[(Vec<u8>, Vec<u8>)],
-    page_size: usize,
-) -> std::result::Result<Box<[u8]>, String> {
-    let mut new_page = page::leaf_new_sized(page_size);
-    page_set_vpid(&mut new_page, vpid);
-    for (k, v) in items {
-        page::leaf_insert(&mut new_page, k, v)
-            .map_err(|e| format!("rebuild leaf vpid {vpid}: {e:?}"))?;
-    }
-    page::page_set_checksum(&mut new_page);
-    Ok(new_page.into_boxed_slice())
-}
-
-pub fn migrate_run<W: Write>(
-    globals: &Globals,
-    db: &str,
-    table: &str,
-    out_dir: &Path,
-    mut out: W,
-) -> Result<u8> {
-    if out_dir.exists() {
-        return Err(ScannerError::InvalidFlags(format!(
-            "--out-dir {} already exists (migration refuses to overwrite)",
-            out_dir.display()
-        )));
-    }
-    copy_dir_all(&globals.dir, out_dir).map_err(|e| ScannerError::IoError {
-        path: out_dir.to_path_buf(),
-        source: e,
-    })?;
-    let layout = dir::inspect(out_dir)?;
-    let mut migrated = 0u64;
-    let mut errors = 0usize;
-    for shard in &layout.shards {
-        let locate = Locate::open_with_override(shard, globals.block_file_id_override)?;
-        let Some(meta_buf) = load_page(shard, &locate, 0) else {
-            emit_bad(
-                &mut out,
-                globals,
-                "MIGRATE",
-                shard.id,
-                "cannot read MetaPage",
-            )?;
-            errors += 1;
-            continue;
-        };
-        let dbs = meta::decode_meta_page(&meta_buf)
-            .map_err(|e| ScannerError::BadPage(format!("MetaPage decode: {e}")))?;
-        let Some((_, td_root)) = dbs.iter().find(|(name, _)| name == db) else {
-            continue;
-        };
-        let Some((td_leaf_vpid, entry)) = find_table_entry(shard, &locate, *td_root, table) else {
-            continue;
-        };
-        if entry.format == 1 {
-            emit_table_row(
-                &mut out,
-                globals,
-                shard.id,
-                db,
-                table,
-                0,
-                "skipped-already-segment",
-            )?;
-            continue;
-        }
-        // Collect all legacy rows (key -> expanded value).
-        let mut rows_map: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-        let err_cell: RefCell<Option<String>> = RefCell::new(None);
-        tree::walk_tree_in_order(
-            shard,
-            &locate,
-            entry.root_vpid,
-            globals.is_strict(),
-            |key, raw| {
-                if err_cell.borrow().is_some() {
-                    return;
-                }
-                match expand_legacy_value(shard, &locate, raw) {
-                    Ok(v) => {
-                        rows_map.insert(key.to_vec(), v);
-                    }
-                    Err(e) => *err_cell.borrow_mut() = Some(e),
-                }
-            },
-        );
-        if let Some(e) = err_cell.into_inner() {
-            emit_bad(&mut out, globals, "MIGRATE", shard.id, &e)?;
-            errors += 1;
-            continue;
-        }
-        // Refuse if this db already has a segment store (would clash with
-        // other segment-format tables sharing the per-db handle space).
-        let store_label = hex_db_label(db);
-        let store_root = shard.path.join("segments").join(&store_label);
-        if store_root.exists() {
-            emit_bad(
-                &mut out,
-                globals,
-                "MIGRATE",
-                shard.id,
-                &format!(
-                    "db={db} already has a segment store at {} (migrate only legacy-only dbs)",
-                    store_root.display()
-                ),
-            )?;
-            errors += 1;
-            continue;
-        }
-        let store = StoreDir {
-            db_label: store_label.clone(),
-            db_name: db.to_string(),
-            dir: store_root,
-            handles_dir: shard
-                .path
-                .join("segments")
-                .join(&store_label)
-                .join("handles"),
-            segments_dir: shard
-                .path
-                .join("segments")
-                .join(&store_label)
-                .join("segments"),
-        };
-        // Build segment store: data_id starts at 1, seq = data_id.
-        let mut writer = SegmentStoreWriter::create(&store).map_err(|e| ScannerError::IoError {
-            path: store.segments_dir.clone(),
-            source: e,
-        })?;
-        let mut handles: BTreeMap<u64, HandleEntry> = BTreeMap::new();
-        let mut key_to_id: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
-        let mut seq = 0u64;
-        for (data_id, (key, value)) in rows_map.iter().enumerate() {
-            let id = data_id as u64 + 1;
-            seq += 1;
-            let loc = writer
-                .write_value(id, seq, value)
-                .map_err(|e| ScannerError::IoError {
-                    path: store.segments_dir.clone(),
-                    source: e,
-                })?;
-            handles.insert(
-                id,
-                HandleEntry {
-                    segment_id: loc.segment_id,
-                    offset: loc.offset,
-                    len: loc.len,
-                    flags: HANDLE_ALIVE,
-                    seq,
-                },
-            );
-            key_to_id.insert(key.clone(), id);
-        }
-        writer.finish().map_err(|e| ScannerError::IoError {
-            path: store.segments_dir.clone(),
-            source: e,
-        })?;
-        segment::write_handles(&store.handles_dir, &handles, (rows_map.len() as u64) + 1).map_err(
-            |e| ScannerError::IoError {
-                path: store.handles_dir.clone(),
-                source: e,
-            },
-        )?;
-
-        // Rewrite all data tree leaf pages: value -> 8B data_id.
-        let mut rewrite_err: Option<String> = None;
-        for leaf_vpid in collect_leaves(shard, &locate, entry.root_vpid) {
-            let Some(buf) = load_page(shard, &locate, leaf_vpid) else {
-                rewrite_err = Some(format!("leaf vpid {leaf_vpid} unreadable"));
-                break;
-            };
-            let items = match read_leaf_items(&buf) {
-                Ok(v) => v,
-                Err(e) => {
-                    rewrite_err = Some(format!("leaf vpid {leaf_vpid}: {e}"));
-                    break;
-                }
-            };
-            if items.is_empty() {
-                continue;
-            }
-            let mut new_items = Vec::with_capacity(items.len());
-            for (k, _old) in items {
-                let Some(id) = key_to_id.get(&k) else {
-                    rewrite_err = Some(format!(
-                        "leaf vpid {leaf_vpid}: key missing from collected rows"
-                    ));
-                    break;
-                };
-                new_items.push((k, id.to_le_bytes().to_vec()));
-            }
-            if rewrite_err.is_some() {
-                break;
-            }
-            match rebuild_leaf(leaf_vpid, &new_items, entry.page_size as usize) {
-                Ok(new_page) => {
-                    if let Err(e) = write_page_in_place(shard, &locate, leaf_vpid, &new_page) {
-                        rewrite_err = Some(e);
-                        break;
-                    }
-                }
-                Err(e) => {
-                    rewrite_err = Some(format!(
-                        "{e} (leaf page too full for 8B data_id values; export/reimport instead)"
-                    ));
-                    break;
-                }
-            }
-        }
-        if let Some(e) = rewrite_err {
-            emit_bad(&mut out, globals, "MIGRATE", shard.id, &e)?;
-            errors += 1;
-            // Clean up partial store in out copy shard.
-            let _ = fs::remove_dir_all(&store.dir);
-            continue;
-        }
-
-        // Rewrite TableDirectory entry: 8B legacy -> 16B segment_v2 entry.
-        let Some(td_buf) = load_page(shard, &locate, td_leaf_vpid) else {
-            emit_bad(
-                &mut out,
-                globals,
-                "MIGRATE",
-                shard.id,
-                "table dir leaf unreadable",
-            )?;
-            errors += 1;
-            continue;
-        };
-        let mut td_items = match read_leaf_items(&td_buf) {
-            Ok(v) => v,
-            Err(e) => {
-                emit_bad(&mut out, globals, "MIGRATE", shard.id, &e)?;
-                errors += 1;
-                continue;
-            }
-        };
-        let mut new_val = vec![0u8; 16];
-        new_val[0..8].copy_from_slice(&entry.root_vpid.to_le_bytes());
-        new_val[8] = 1; // TABLE_FORMAT_SEGMENT_V2
-        new_val[9..11].copy_from_slice(&(td_buf.len() as u16).to_le_bytes());
-        let mut replaced = false;
-        for (k, v) in td_items.iter_mut() {
-            if k.as_slice() == table.as_bytes() {
-                *v = new_val.clone();
-                replaced = true;
-                break;
-            }
-        }
-        if !replaced {
-            emit_bad(
-                &mut out,
-                globals,
-                "MIGRATE",
-                shard.id,
-                "table entry vanished",
-            )?;
-            errors += 1;
-            continue;
-        }
-        match rebuild_leaf(td_leaf_vpid, &td_items, td_buf.len()) {
-            Ok(new_page) => {
-                if let Err(e) = write_page_in_place(shard, &locate, td_leaf_vpid, &new_page) {
-                    emit_bad(&mut out, globals, "MIGRATE", shard.id, &e)?;
-                    errors += 1;
-                    continue;
-                }
-            }
-            Err(e) => {
-                emit_bad(
-                    &mut out,
-                    globals,
-                    "MIGRATE",
-                    shard.id,
-                    &format!("{e} (TableDirectory leaf too full)"),
-                )?;
-                errors += 1;
-                continue;
-            }
-        }
-        migrated += 1;
-        emit_table_row(
-            &mut out,
-            globals,
-            shard.id,
-            db,
-            table,
-            rows_map.len() as u64,
-            "migrated",
-        )?;
-    }
-    if migrated == 0 && errors > 0 {
-        return Ok(1);
-    }
-    if migrated == 0 {
-        emit_bad(
-            &mut out,
-            globals,
-            "MIGRATE",
-            0,
-            "table not found in any shard",
-        )?;
-        return Ok(1);
-    }
-    if matches!(globals.output_mode(), crate::output::OutputMode::Human) {
-        human_summary(
-            &mut out,
-            &format!(
-                "migrate: {migrated} shard(s) migrated, {errors} error(s); output={}",
-                out_dir.display()
-            ),
-        )?;
-    }
-    Ok(0)
-}
-
-fn emit_table_row<W: Write>(
-    out: &mut W,
-    globals: &Globals,
-    shard_id: u32,
-    db: &str,
-    table: &str,
-    rows: u64,
-    state: &str,
-) -> Result<()> {
-    match globals.output_mode() {
-        crate::output::OutputMode::Human => {
-            human_row(
-                out,
-                &HumanRow::new()
-                    .field(shard_id.to_string())
-                    .field(db.to_string())
-                    .field(table.to_string())
-                    .field(rows.to_string())
-                    .field(state.to_string()),
-            )?;
-        }
-        crate::output::OutputMode::Json => {
-            json_row(
-                out,
-                &JsonObject::new()
-                    .field("event", "migrate_table")
-                    .field("shard", shard_id as u64)
-                    .field("db", db.to_string())
-                    .field("table", table.to_string())
-                    .field("rows", rows)
-                    .field("state", state.to_string()),
-            )?;
-        }
-    }
-    Ok(())
 }

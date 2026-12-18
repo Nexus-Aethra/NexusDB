@@ -17,7 +17,9 @@ use crate::btree::{
 };
 use crate::handle_table::{HANDLE_ALIVE, HANDLE_TOMBSTONE, HandleTable};
 use crate::pager::Pager;
-use crate::segment_store::{GcStats, REC_KIND_TOMBSTONE, SegmentStore};
+use crate::segment_store::{
+    GcStats, REC_KIND_EXTENT_MANIFEST, REC_KIND_TOMBSTONE, REC_KIND_VALUE, SegmentStore,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum SegmentError {
@@ -161,14 +163,28 @@ pub async fn seg_table_put_replay(
     payload_crc: bool,
 ) -> Result<Option<Vpid>, SegmentError> {
     let existing = lookup_data_id(pager, root, key).await?;
-    let target_id = match existing {
-        Some(id) => id,
-        None => data_id,
-    };
+    if let Some(id) = existing
+        && id != data_id
+    {
+        // Stale WAL record for a previous incarnation of this key. The
+        // current index entry owns a newer handle and must not be overwritten.
+        return Ok(None);
+    }
+    let target_id = existing.unwrap_or(data_id);
     if let Some(e) = backend.handles.lookup(target_id)? {
-        // Only skip when the mapped record is actually readable/committed.
-        let readable = backend.segments.read_kind_value(e.loc()).is_ok();
-        if e.seq >= seq && readable {
+        // Only skip when the mapped record is the expected committed value.
+        // A handle can survive a crash while its segment record was not
+        // committed and has since been overwritten by replay.
+        let matching = backend
+            .segments
+            .read_record(e.loc())
+            .map(|(hdr, _)| {
+                hdr.data_id == target_id
+                    && hdr.seq >= seq
+                    && matches!(hdr.kind, REC_KIND_VALUE | REC_KIND_EXTENT_MANIFEST)
+            })
+            .unwrap_or(false);
+        if e.seq >= seq && matching {
             if existing.is_none() {
                 return Ok(btree_insert_replay(pager, root, key, &target_id.to_le_bytes()).await?);
             }
@@ -261,13 +277,25 @@ pub async fn seg_table_delete_replay(
     let Some(id) = lookup_data_id(pager, root, key).await? else {
         return Ok(false);
     };
-    let _ = data_id;
+    if id != data_id {
+        // Stale delete for an older handle incarnation; do not delete the
+        // current key that now owns a different data_id.
+        return Ok(false);
+    }
     if let Some(e) = backend.handles.lookup(id)? {
-        let readable = backend.segments.read_kind_value(e.loc()).is_ok();
-        if e.flags() == HANDLE_TOMBSTONE && readable {
-            return Ok(false);
-        }
-        if e.seq >= seq && readable {
+        let matching = backend
+            .segments
+            .read_record(e.loc())
+            .map(|(hdr, _)| {
+                hdr.data_id == id
+                    && hdr.seq >= seq
+                    && matches!(
+                        hdr.kind,
+                        REC_KIND_VALUE | REC_KIND_EXTENT_MANIFEST | REC_KIND_TOMBSTONE
+                    )
+            })
+            .unwrap_or(false);
+        if matching {
             return Ok(false);
         }
     }
@@ -356,13 +384,13 @@ where
     Ok(())
 }
 
-/// Purge tombstone keys: delete their B+Tree index entries and free handles.
-/// Returns number of purged keys.
+/// Purge tombstone keys: delete their B+Tree index entries and return
+/// the handles that may be freed after the index deletion is durable.
 pub async fn purge_tombstones(
     pager: &mut Pager,
     root: Vpid,
     backend: &mut SegmentBackend,
-) -> Result<usize, SegmentError> {
+) -> Result<Vec<u64>, SegmentError> {
     let mut all: Vec<(Vec<u8>, u64)> = Vec::new();
     btree_scan_from(pager, root, b"", b"", &mut |k, v| {
         if let Ok(id) = parse_data_id(v) {
@@ -371,7 +399,7 @@ pub async fn purge_tombstones(
         ControlFlow::Continue(())
     })
     .await?;
-    let mut purged = 0usize;
+    let mut handles_to_free = Vec::new();
     for (key, data_id) in all {
         let is_tombstone = matches!(
             backend.handles.lookup(data_id)?,
@@ -381,11 +409,10 @@ pub async fn purge_tombstones(
             continue;
         }
         if btree_delete(pager, root, &key).await? {
-            backend.handles.free(data_id)?;
-            purged += 1;
+            handles_to_free.push(data_id);
         }
     }
-    Ok(purged)
+    Ok(handles_to_free)
 }
 
 /// Release all handles referenced by a table's index tree (used by drop_table).

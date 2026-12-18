@@ -30,8 +30,6 @@ pub enum LayoutTag {
     /// `<root>/shard_<M>/<db_name>/shard_<N>/000001.block`  -- the
     /// shape we observed in the user's corrupt backup.
     L3,
-    /// `<root>/000001.block`  -- legacy compat (no per-shard subdir).
-    L4,
 }
 
 impl LayoutTag {
@@ -40,7 +38,6 @@ impl LayoutTag {
             LayoutTag::L1 => "L1",
             LayoutTag::L2 => "L2",
             LayoutTag::L3 => "L3",
-            LayoutTag::L4 => "L4",
         }
     }
 }
@@ -315,6 +312,5 @@ mod tests {
         assert_eq!(LayoutTag::L1.as_str(), "L1");
         assert_eq!(LayoutTag::L2.as_str(), "L2");
         assert_eq!(LayoutTag::L3.as_str(), "L3");
-        assert_eq!(LayoutTag::L4.as_str(), "L4");
     }
 }

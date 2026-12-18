@@ -21,7 +21,6 @@ fn make_mgr() -> (tempfile::TempDir, std::sync::Arc<ShardManager>) {
         chunk_cache_size: 16,
         reply_bus_count: None,
         wal_mode: Default::default(),
-        table_format: Default::default(),
         page_size: 16384,
     };
     let mgr = ShardManager::open(opts).expect("open");

@@ -94,7 +94,7 @@ pub(crate) fn sysq_finish(
     let rows = &rows[start..end];
     // 投影: cols 空 = 全列; 否则按名选 (未知列 → 全 NULL 列).
     // `information_schema.schemata` 的 page_size 是 additive 显式列: SELECT *
-    // 继续返回 legacy 三列, 但 WHERE/ORDER BY 仍可访问完整四列 schema.
+    // 继续返回原有三列, 但 WHERE/ORDER BY 仍可访问完整四列 schema.
     let wildcard_cols: &[&str] = if spec.catalog == "information_schema" && spec.table == "schemata"
     {
         &["catalog_name", "schema_name", "default_character_set_name"]
@@ -439,15 +439,14 @@ pub(crate) fn sysq_render_catalog(
                         lines.push(format!("  KEY `{cn}` (`{cn}`)"));
                     }
                 }
-                let (fmt, page_size) = meta
+                let page_size = meta
                     .get(t)
-                    .cloned()
-                    .unwrap_or_else(|| ("legacy".to_string(), 16384));
+                    .map(|(_, page_size)| *page_size)
+                    .unwrap_or(storage::TABLE_DEFAULT_PAGE_SIZE);
                 let ddl = format!(
-                    "CREATE TABLE `{}` (\n{}\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 STORAGE_FORMAT={} PAGE_SIZE={}",
+                    "CREATE TABLE `{}` (\n{}\n) DEFAULT CHARSET=utf8mb4 PAGE_SIZE={}",
                     t,
                     lines.join(",\n"),
-                    fmt,
                     page_size
                 );
                 rows.push(vec![sbytes(t), sbytes(&ddl)]);
@@ -461,24 +460,22 @@ pub(crate) fn sysq_render_catalog(
                 "table_name",
                 "table_type",
                 "engine",
-                "table_format",
                 "page_size",
             ],
             entries
                 .iter()
                 .map(|(t, _)| {
-                    let (fmt, page_size) = meta
+                    let page_size = meta
                         .get(t)
-                        .cloned()
-                        .unwrap_or_else(|| ("legacy".to_string(), 16384));
+                        .map(|(_, page_size)| *page_size)
+                        .unwrap_or(storage::TABLE_DEFAULT_PAGE_SIZE);
                     // ⭐ PG 兼容: table_schema 固定 'public' (migrator 以 'public' 探表)
                     vec![
                         sbytes("def"),
                         sbytes("public"),
                         sbytes(t),
                         sbytes("BASE TABLE"),
-                        sbytes(&fmt),
-                        sbytes(&fmt),
+                        sbytes("segment_v2"),
                         sbytes(&page_size.to_string()),
                     ]
                 })

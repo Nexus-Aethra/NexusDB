@@ -27,7 +27,6 @@ fn start_server(auth_password: Option<&str>) -> (NetworkServer, Arc<ShardManager
         chunk_cache_size: 4,
         reply_bus_count: None,
         wal_mode: Default::default(),
-        table_format: Default::default(),
         page_size: 16384,
     };
     let mgr = Arc::new(ShardManager::open(opts).expect("open mgr"));
@@ -154,7 +153,6 @@ fn start_segment_server() -> (NetworkServer, Arc<ShardManager>, tempfile::TempDi
         chunk_cache_size: 4,
         reply_bus_count: None,
         wal_mode: Default::default(),
-        table_format: storage::TableFormat::SegmentV2,
         page_size: 16384,
     };
     let mgr = Arc::new(ShardManager::open(opts).expect("open mgr"));
@@ -2106,7 +2104,7 @@ fn resp_auth_failures_are_rate_limited() {
 }
 
 #[test]
-fn resp_segment_table_format_e2e() {
+fn resp_segment_table_e2e() {
     let (server, mgr, tmp) = start_segment_server();
     let mut s = connect(&server);
 
@@ -2167,7 +2165,7 @@ fn resp_segment_table_format_e2e() {
 
     assert!(
         has_segment_store(tmp.path()),
-        "RESP server configured with segment_v2 must create segment store"
+        "segment_v2-only RESP server must create segment store"
     );
 
     drop(s);

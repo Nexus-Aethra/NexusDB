@@ -49,7 +49,7 @@ pub struct DiskCoord {
     pub file_id: u32,
     pub chunk_idx: u8,
     pub page_idx: u16,
-    /// Runtime physical page size. Legacy arithmetic/default coords are 16 KiB.
+    /// Runtime physical page size. Default arithmetic coords are 16 KiB.
     pub page_size: u16,
 }
 

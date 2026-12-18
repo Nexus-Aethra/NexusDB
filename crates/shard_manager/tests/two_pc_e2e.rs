@@ -76,6 +76,18 @@ fn two_pc_create_db_persists_across_reopen() {
         mgr.close().expect("close 1");
     }
 
+    let segment_store_count = (0..4)
+        .filter(|shard| {
+            tmp.path()
+                .join(format!("shard_{shard}/default/shard_{shard}/segments"))
+                .exists()
+        })
+        .count();
+    assert!(
+        segment_store_count > 0,
+        "2PC-created tables must use segment_v2 storage"
+    );
+
     // 第二次 open, 验证 db + table + data 都在
     {
         let opts = ShardManagerOptions::new(4, tmp.path().to_path_buf());

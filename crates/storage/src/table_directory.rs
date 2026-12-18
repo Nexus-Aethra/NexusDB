@@ -5,7 +5,7 @@
 //! - **每个 db 独立 BTree**: db_name 决定 TableDirectory BTree 的 root vpid (从 MetaPage 查)
 //! - **第一版单 leaf page 实现**: table 数量 < ~200 时单页足够
 //! - **复用 page crate leaf API**: `leaf_new / leaf_insert / leaf_get / leaf_delete`
-//! - **value 是 u64 LE**: 8 字节小端, 表示 table 的 BTree root vpid
+//! - **value 是 TableEntry**: 16 字节 `segment_v2` 描述符 (root vpid + format + page_size)
 //! - **空 TableDirectory BTree 也要占 1 个 vpid**: 至少一个 leaf page (含哨兵)
 //!
 //! ## PageWriteBatch 协议 (强制)
@@ -40,61 +40,44 @@ use crate::btree::BTreeError;
 use crate::pager::Pager;
 use crate::types::is_supported_page_size;
 
-/// Table storage format selected at table creation time.
+/// Table storage format. Segment v2 is the only supported table format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum TableFormat {
-    /// Legacy 16 KiB page format with inline values.
     #[default]
-    Legacy,
-    /// Segment data store + B-tree index (`key -> data_id`).
     SegmentV2,
 }
 
 impl TableFormat {
     pub fn parse(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
-            "legacy" | "" => Some(Self::Legacy),
-            "segment_v2" | "segmentv2" | "segment" => Some(Self::SegmentV2),
+            "" | "segment_v2" | "segmentv2" | "segment" => Some(Self::SegmentV2),
             _ => None,
         }
     }
 
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Legacy => "legacy",
-            Self::SegmentV2 => "segment_v2",
-        }
+        "segment_v2"
     }
 
     /// Numeric marker stored in `TableEntry::format`.
     pub fn code(self) -> u8 {
-        match self {
-            Self::Legacy => TABLE_FORMAT_LEGACY,
-            Self::SegmentV2 => TABLE_FORMAT_SEGMENT_V2,
-        }
+        TABLE_FORMAT_SEGMENT_V2
     }
 
     /// Decode a stored `TableEntry::format` marker.
     pub fn from_code(code: u8) -> Option<Self> {
-        match code {
-            TABLE_FORMAT_LEGACY => Some(Self::Legacy),
-            TABLE_FORMAT_SEGMENT_V2 => Some(Self::SegmentV2),
-            _ => None,
-        }
+        (code == TABLE_FORMAT_SEGMENT_V2).then_some(Self::SegmentV2)
     }
 }
 
-/// Default page size for new tables (Phase 1/2: 16 KiB only).
+/// Default page size for new tables. Runtime page size remains immutable per db.
 pub const TABLE_DEFAULT_PAGE_SIZE: u16 = 16 * 1024;
 /// Page sizes currently supported at runtime.
 pub const SUPPORTED_PAGE_SIZES: &[u16] = &[4 * 1024, 8 * 1024, 16 * 1024, 32 * 1024];
 
-/// Table storage format markers stored in the TableDirectory BTree value.
-pub const TABLE_FORMAT_LEGACY: u8 = 0;
+/// Table storage format marker stored in the TableDirectory BTree value.
 pub const TABLE_FORMAT_SEGMENT_V2: u8 = 1;
-/// Legacy TableDirectory value: 8-byte root vpid only.
-pub const TABLE_ENTRY_LEGACY_LEN: usize = 8;
-/// New TableDirectory value: root vpid(8) + format(1) + page_size(2) + reserved(5).
+/// TableDirectory value: root vpid(8) + format(1) + page_size(2) + reserved(5).
 pub const TABLE_ENTRY_V2_LEN: usize = 16;
 
 /// Decoded TableDirectory entry.
@@ -106,14 +89,6 @@ pub struct TableEntry {
 }
 
 impl TableEntry {
-    pub fn legacy(root_vpid: Vpid) -> Self {
-        Self {
-            root_vpid,
-            format: TABLE_FORMAT_LEGACY,
-            page_size: crate::types::PAGE_SIZE as u16,
-        }
-    }
-
     pub fn segment(root_vpid: Vpid, page_size: u16) -> Self {
         Self {
             root_vpid,
@@ -123,9 +98,6 @@ impl TableEntry {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        if self.format == TABLE_FORMAT_LEGACY {
-            return self.root_vpid.to_le_bytes().to_vec();
-        }
         let mut v = vec![0u8; TABLE_ENTRY_V2_LEN];
         v[0..8].copy_from_slice(&self.root_vpid.to_le_bytes());
         v[8] = self.format;
@@ -134,23 +106,23 @@ impl TableEntry {
     }
 
     pub fn decode(v: &[u8]) -> Result<Self, TableDirError> {
-        match v.len() {
-            TABLE_ENTRY_LEGACY_LEN => Ok(Self::legacy(u64::from_le_bytes(v.try_into().unwrap()))),
-            TABLE_ENTRY_V2_LEN => {
-                let root_vpid = u64::from_le_bytes(v[0..8].try_into().unwrap());
-                let format = v[8];
-                let page_size = u16::from_le_bytes(v[9..11].try_into().unwrap());
-                if format != TABLE_FORMAT_SEGMENT_V2 {
-                    return Err(TableDirError::UnknownFormat(format));
-                }
-                Ok(Self {
-                    root_vpid,
-                    format,
-                    page_size,
-                })
-            }
-            n => Err(TableDirError::BadValueSize(n)),
+        if v.len() != TABLE_ENTRY_V2_LEN {
+            return Err(TableDirError::BadValueSize(v.len()));
         }
+        let root_vpid = u64::from_le_bytes(v[0..8].try_into().unwrap());
+        let format = v[8];
+        let page_size = u16::from_le_bytes(v[9..11].try_into().unwrap());
+        if format != TABLE_FORMAT_SEGMENT_V2 {
+            return Err(TableDirError::UnknownFormat(format));
+        }
+        if !is_supported_page_size(page_size as usize) {
+            return Err(TableDirError::UnsupportedPageSize(page_size));
+        }
+        Ok(Self {
+            root_vpid,
+            format,
+            page_size,
+        })
     }
 }
 
@@ -167,7 +139,7 @@ pub enum TableDirError {
     NotFound(String),
     #[error("non-utf8 table name")]
     NonUtf8Name,
-    #[error("table value should be 8 or 16 bytes, got {0}")]
+    #[error("table value should be 16 bytes, got {0}")]
     BadValueSize(usize),
     #[error("unknown table format: {0}")]
     UnknownFormat(u8),
@@ -309,38 +281,11 @@ impl TableDirectory {
         pager: &mut Pager,
         name: &str,
     ) -> Result<Vpid, TableDirError> {
-        use crate::btree::btree_insert;
-
-        // 1. 检查已存在
-        if self.get_table(pager, name).await?.is_some() {
-            return Err(TableDirError::AlreadyExists(name.to_string()));
-        }
-
-        // 2. 分配新 vpid 作为 table BTree root
-        let table_root_vpid = pager
-            .create(crate::page_pool::PageBuf::from_vec(leaf_new_sized(
-                self.page_size as usize,
-            )))
-            .await?;
-
-        // 3. 走 btree_insert 插入 (name, root_vpid.to_le_bytes())
-        //    可能触发 split + 多层 BTree 创建
-        if let Some(new_root) = btree_insert(
-            pager,
-            self.root_vpid,
-            name.as_bytes(),
-            &table_root_vpid.to_le_bytes(),
-        )
-        .await?
-        {
-            // 4. ⭐ root split: 更新 self.root_vpid
-            self.root_vpid = new_root;
-        }
-
-        Ok(table_root_vpid)
+        let page_size = self.page_size;
+        self.create_table_segment(pager, name, page_size).await
     }
 
-    /// 创建一张新格式（segment data）表。
+    /// 创建一张 `segment_v2` 表。
     ///
     /// The table index inherits the owning db's immutable page size. An
     /// explicit mismatch is rejected instead of silently creating mixed pages
@@ -410,13 +355,7 @@ impl TableDirectory {
         use crate::btree::btree_lookup;
         let value = btree_lookup(pager, self.root_vpid, name.as_bytes()).await?;
         match value {
-            Some(v) => {
-                let mut entry = TableEntry::decode(&v)?;
-                if entry.format == TABLE_FORMAT_LEGACY {
-                    entry.page_size = self.page_size;
-                }
-                Ok(Some(entry))
-            }
+            Some(v) => Ok(Some(TableEntry::decode(&v)?)),
             None => Ok(None),
         }
     }
@@ -441,8 +380,8 @@ impl TableDirectory {
     /// **实现**: 走 `crate::btree::btree_update` (跨多层 BTree, 不触发 split).
     /// 不存在返回 `NotFound`.
     ///
-    /// **调用方**: `engine::table_put` 在 `registry::table_put` 返回
-    /// `Some(new_root_vpid)` 时调用, 让 TableDirectory BTree 持久化新 root.
+    /// **调用方**: segment 表写入在 BTree root split 返回 `Some(new_root_vpid)`
+    /// 时调用, 让 TableDirectory BTree 持久化新 root.
     /// 否则 reopen 后 `DbRegistry::load` 读 TableDirectory 拿到旧 root,
     /// 旧 root 只含 split 左半数据, 右半数据"丢失" (其实在, 但没人引用).
     pub async fn update_table(
@@ -487,7 +426,8 @@ impl TableDirectory {
                     .map_err(|e| TableDirError::PageDecode(format!("decode_item: {:?}", e)))?;
                 let full = item.full_key(&prev_key)?;
                 if i > 0 {
-                    // 跳过哨兵
+                    // 跳过哨兵；所有实际表项必须是 segment_v2 描述符。
+                    TableEntry::decode(item.value)?;
                     let name =
                         String::from_utf8(full.clone()).map_err(|_| TableDirError::NonUtf8Name)?;
                     tables.insert(name, ());
@@ -565,6 +505,46 @@ mod tests {
         assert!(format!("{}", e).contains("users"));
         let e = TableDirError::BadValueSize(7);
         assert!(format!("{}", e).contains("7"));
+    }
+
+    #[test]
+    fn table_format_only_accepts_segment_v2() {
+        assert_eq!(TableFormat::default(), TableFormat::SegmentV2);
+        assert_eq!(
+            TableFormat::parse("segment_v2"),
+            Some(TableFormat::SegmentV2)
+        );
+        assert_eq!(TableFormat::parse(""), Some(TableFormat::SegmentV2));
+        assert_eq!(TableFormat::parse("legacy"), None);
+        assert_eq!(
+            TableFormat::from_code(TABLE_FORMAT_SEGMENT_V2),
+            Some(TableFormat::SegmentV2)
+        );
+        assert_eq!(TableFormat::from_code(0), None);
+    }
+
+    #[test]
+    fn table_entry_roundtrip_and_rejects_legacy_8b() {
+        let entry = TableEntry::segment(42, 8192);
+        let encoded = entry.encode();
+        assert_eq!(encoded.len(), TABLE_ENTRY_V2_LEN);
+        assert_eq!(TableEntry::decode(&encoded).unwrap(), entry);
+        assert!(matches!(
+            TableEntry::decode(&42u64.to_le_bytes()),
+            Err(TableDirError::BadValueSize(8))
+        ));
+        let mut unknown = encoded.clone();
+        unknown[8] = 0;
+        assert!(matches!(
+            TableEntry::decode(&unknown),
+            Err(TableDirError::UnknownFormat(0))
+        ));
+        let mut bad_size = encoded;
+        bad_size[9..11].copy_from_slice(&0u16.to_le_bytes());
+        assert!(matches!(
+            TableEntry::decode(&bad_size),
+            Err(TableDirError::UnsupportedPageSize(0))
+        ));
     }
 
     #[test]

@@ -32,7 +32,6 @@ impl TestServer {
             chunk_cache_size: 4,
             reply_bus_count: None,
             wal_mode: Default::default(),
-            table_format: Default::default(),
             page_size: default_page_size,
         };
         let mgr = Arc::new(ShardManager::open(opts).expect("open manager"));
@@ -96,6 +95,36 @@ fn assert_db_page_size(mgr: &ShardManager, db: &str, expected: u16) {
     );
 }
 
+fn has_segment_store(root: &std::path::Path) -> bool {
+    fn walk(dir: &std::path::Path) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            if entry.file_name() == "segments"
+                && let Ok(shards) = std::fs::read_dir(&path)
+            {
+                for shard in shards.flatten() {
+                    if shard.file_name().to_string_lossy().starts_with("db_")
+                        && shard.path().join("handles").join("handle.base").exists()
+                    {
+                        return true;
+                    }
+                }
+            }
+            if walk(&path) {
+                return true;
+            }
+        }
+        false
+    }
+    walk(root)
+}
+
 // ----- RESP -----
 
 fn resp_command(args: &[&[u8]]) -> Vec<u8> {
@@ -157,6 +186,10 @@ fn resp_select_set_get_uses_4k_database() {
         .write_all(&resp_command(&[b"GET", b"dynamic-key"]))
         .expect("send GET");
     assert_eq!(resp_reply(&mut stream), b"$13\r\ndynamic-value\r\n");
+    assert!(
+        has_segment_store(harness._tmp.path()),
+        "RESP operations must create a segment store"
+    );
 
     drop(stream);
     harness.shutdown();
@@ -330,6 +363,10 @@ fn mysql_create_database_and_query_table_with_4k_pages() {
             .unwrap_or_default()
             .contains("PAGE_SIZE=4096")
     );
+    assert!(
+        has_segment_store(harness._tmp.path()),
+        "MySQL DDL/DML must create a segment store"
+    );
 
     drop(conn);
     harness.shutdown();
@@ -465,7 +502,7 @@ fn http_sql_create_database_insert_and_select_with_4k_pages() {
     );
     assert_eq!(response.json()["rows"], serde_json::json!([["4096"]]));
 
-    // SELECT * keeps the legacy three-column shape, while WHERE can still
+    // SELECT * keeps the stable three-column shape, while WHERE can still
     // filter on the additive page_size column.
     let response = conn.sql(
         "app",
@@ -479,6 +516,10 @@ fn http_sql_create_database_insert_and_select_with_4k_pages() {
     assert_eq!(
         response.json()["rows"],
         serde_json::json!([["def", "dyn_http", "utf8mb4"]])
+    );
+    assert!(
+        has_segment_store(harness._tmp.path()),
+        "HTTP DDL/DML must create a segment store"
     );
 
     drop(conn);
