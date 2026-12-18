@@ -90,13 +90,14 @@ fn main() -> ExitCode {
         Command::FixMate {
             vpid,
             page_idx,
+            page_size,
             file_id,
             freed,
             auto,
             apply,
             shard,
         } => commands::fix_mate::run(
-            globals, vpid, page_idx, file_id, freed, auto, apply, shard, &mut out,
+            globals, vpid, page_idx, page_size, file_id, freed, auto, apply, shard, &mut out,
         ),
         Command::RescueJson { out_dir, ndjson } => {
             commands::rescue_json::run(globals, &out_dir, ndjson)

@@ -3205,6 +3205,33 @@ fn mysql_information_schema() {
     drop(mgr);
 }
 
+#[test]
+fn mysql_information_schema_schemata_page_size() {
+    let (server, mgr, _tmp) = start_mixed_sql_server();
+    mgr.create_db_with_page_size("db_4k", 4096).unwrap();
+    mgr.create_db_with_page_size("db_8k", 8192).unwrap();
+    let mut c = MyConn::handshake_login(&server, "");
+
+    assert_eq!(
+        c.query(
+            "SELECT schema_name, page_size FROM information_schema.schemata ORDER BY schema_name"
+        ),
+        QueryResult::Rows(vec![
+            vec![Some("app".into()), Some("16384".into())],
+            vec![Some("db_4k".into()), Some("4096".into())],
+            vec![Some("db_8k".into()), Some("8192".into())],
+        ])
+    );
+    assert_eq!(
+        c.query("SELECT page_size FROM information_schema.schemata WHERE schema_name = 'db_4k'"),
+        QueryResult::Rows(vec![vec![Some("4096".into())]])
+    );
+
+    drop(c);
+    server.shutdown().unwrap();
+    drop(mgr);
+}
+
 /// SHOW TABLES / SHOW COLUMNS / SHOW CREATE TABLE / SHOW DATABASES + 反引号标识符.
 #[test]
 fn mysql_show_commands() {

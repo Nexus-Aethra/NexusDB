@@ -1968,6 +1968,7 @@ pub(crate) fn handle_request_blocking(
         | ShardRequest::CreateTable { reply, .. }
         | ShardRequest::CreateDb { reply, .. }
         | ShardRequest::ListDbsWithIds { reply }
+        | ShardRequest::ListDbsWithPageSize { reply }
         | ShardRequest::SetSchema { reply, .. }
         | ShardRequest::PrepareCreateDb { reply, .. }
         | ShardRequest::CommitCreateDb { reply, .. }
@@ -2102,8 +2103,24 @@ pub(crate) fn handle_request_blocking(
             });
         }
         ShardRequest::ListDbsWithIds { .. } => {
-            // ⭐ D2 (分库): resolver (id, name) 全表 — DbDirView 初始化/刷新
+            // ⭐ D2 (分库): resolver (id, name) 全表 — 兼容旧调用方
             let _ = reply.send(Ok(ShardReply::DbList(e.list_dbs_with_ids())));
+        }
+        ShardRequest::ListDbsWithPageSize { .. } => {
+            // ⭐ D2 (分库): resolver (id, name) + registry 页大小.
+            // 旧 8B DB 的 MetaPage 未记录页大小时, registry 已回退 16 KiB;
+            // 这里再兜底一次, 避免元数据暴露出现缺失值.
+            let list = e
+                .list_dbs_with_ids()
+                .into_iter()
+                .map(|(id, name)| {
+                    let page_size = e
+                        .db_page_size(&name)
+                        .unwrap_or(storage::TABLE_DEFAULT_PAGE_SIZE);
+                    (id, name, page_size)
+                })
+                .collect();
+            let _ = reply.send(Ok(ShardReply::DbListWithPageSize(list)));
         }
         ShardRequest::SetSchema {
             db, table, bytes, ..

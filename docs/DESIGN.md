@@ -449,7 +449,7 @@ data/
 
 #### 4.2.3 Page 与 Item 设计
 
-LCB-Tree 的 Page 是逻辑视图的最小单位，所有 Page 固定大小 **16 KiB**。
+LCB-Tree 的 Page 是逻辑视图的最小单位；页大小在 DB 创建时选择，支持 **4/8/16/32 KiB**。同一 shard 可同时服务不同页大小的 DB；表级 `PAGE_SIZE` 缺省时继承所属 DB。**16 KiB** 保留为默认值，并兼容既有 legacy 16 KiB 页。
 
 ##### 4.2.3.1 三种 Page 类型
 
@@ -615,7 +615,7 @@ page_search(key):
 ##### 4.2.3.7 页面物理布局示例
 
 ```
-Leaf Page (16 KiB)
+Leaf Page (16 KiB，默认/legacy 示例)
 ┌─────────────────────────────────────────────────────────┐
 │ Header: type=Leaf, key_count=180, free_off=14820,        │
 │          vpid=0x0000000000002A3C, version=7               │
@@ -673,12 +673,12 @@ page 末尾预留 16 字节 footer（与 checkpoint 数组分离）：
 
 #### 4.3.1 Page 大小约定
 
-**page_size = 16 KiB**（固定，可编译期常量）。
+**page_size 支持 4/8/16/32 KiB**，在 DB 创建时确定；同一 shard 可同时服务不同页大小的 DB。表级 `PAGE_SIZE` 缺省时继承所属 DB。**16 KiB** 保留为默认值，并兼容既有 legacy 16 KiB 页。
 
 理由：
-- NVMe 物理页 4KB，16KB = 4 个物理页，单次 IO 对齐 4KB 边界友好。
-- B+Tree 一个 leaf page 可容纳更多 KV（≈ 256 个 64 字节条目），树高通常 ≤ 3。
-- chunk = 1MB / 16KB = **64 个 page**（10MB block = 640 page）。
+- NVMe 物理页 4KB，四种页大小都是 4KB 的整数倍，单次 IO 对齐 4KB 边界友好。
+- 页大小影响单个 leaf page 的 KV 容量与树高；以 16 KiB 为例，约可容纳 256 个 64 字节条目。
+- 每个 chunk 只容纳同一种页大小的 page，容量为 `1MB / page_size`：4 KiB = 256 页，8 KiB = 128 页，16 KiB = 64 页，32 KiB = 32 页。
 
 #### 4.3.2 PidLocation 编码
 
@@ -689,13 +689,13 @@ page 末尾预留 16 字节 footer（与 checkpoint 数组分离）：
 pub struct PidLocation {
     pub file_id:   u32,   // 哪个 .block 文件（≤ 2^32，足够）
     pub chunk_idx: u8,    // block 内第几个 chunk（0..=9）
-    pub offset:    u16,   // chunk 内 page 偏移（0..=63，因为 1MB/16KB=64）
-    pub flags:     u8,    // bit0: alive, bit1: in_txn, bit2-7: reserved
+    pub page_idx:  u16,   // chunk 内 page 索引；容量 = 1MB/page_size（legacy 16KiB 为 0..=63）
+    pub flags:     u8,    // bit0: alive, bit1: in_txn; bit4-5: page_size code (0=16KiB legacy)
 }
 ```
 
-> `length` 不必存进 PidLocation：因为 page 大小固定 16KB。
-> `offset` 用 u16 而不是 u32，因为 chunk 最多 64 个 page，16 bit 足够。
+> `length` 不必存进 PidLocation：页大小由 `flags` 的 2 bit code 携带；code 0 固定表示 16 KiB，保持 legacy PID 含义不变。
+> `page_idx` 用 u16 足够：即使使用 4 KiB 页，1MB chunk 也最多容纳 256 页。
 
 #### 4.3.3 page.mate 文件（映射表）
 
@@ -997,25 +997,29 @@ impl VpidAllocator {
 
 ##### pid 分配器（chunk 内的 page_idx）
 
+运行时按 `(db, page_size)` 维护独立分配流，每个 chunk 只容纳同一种页大小；legacy 16 KiB 流保留原 API 与槽位语义。下面省略多流状态，展示单流中的容量判断：
+
 ```rust
 pub struct PidAllocator {
-    /// 当前活跃 chunk 内的下一个 page_idx（达到 64 时触发 chunk 切换）
-    next_page_in_chunk: AtomicU8,    // 0..=63
+    /// 当前活跃 chunk 内的下一个 page_idx（达到 1MB/page_size 时触发 chunk 切换）
+    next_page_in_chunk: AtomicU16,   // 4KiB: 0..=255; 16KiB legacy: 0..=63
     /// 当前 chunk 的 (file_id, chunk_idx)
     current_chunk: AtomicU32,        // 高 24 位 file_id，低 8 位 chunk_idx
 }
 
 impl PidAllocator {
     /// 分配一个新 pid（用于写入 page 数据）
-    pub fn alloc(&self) -> PidLocation {
+    pub fn alloc(&self, page_size: usize) -> PidLocation {
+        let capacity = pages_per_chunk_for(page_size) as u16;
         let page_idx = self.next_page_in_chunk.fetch_add(1, Relaxed);
-        if page_idx >= 64 {
+        if page_idx >= capacity {
             // 当前 chunk 满，触发 chunk 切换（后台协程）
             self.rotate_chunk();
-            return self.alloc();  // 重试
+            return self.alloc(page_size);  // 重试
         }
         let (file_id, chunk_idx) = self.decode_current_chunk();
-        PidLocation { file_id, chunk_idx, page_idx, flags: ALIVE }
+        let pid = PidLocation { file_id, chunk_idx, page_idx, flags: ALIVE };
+        pid_with_page_size(pid, page_size)
     }
 }
 ```
@@ -1024,14 +1028,15 @@ impl PidAllocator {
 
 ```rust
 /// 从 pid 直接算出文件内的字节偏移，**O(1) 算术运算**
-pub fn pid_to_offset(pid: &PidLocation, page_size: usize) -> u64 {
+pub fn pid_to_offset(pid: &PidLocation) -> u64 {
     // 物理布局：
     //   block_file_offset = file_id * 10MB
     //   chunk_offset      = chunk_idx * 1MB
-    //   page_offset       = page_idx * 16KB
+    //   page_offset       = page_idx * page_size
+    //                      (page_size 由 PidLocation flags 解码；legacy code 0 = 16KB)
     let block_off = (pid.file_id as u64) * BLOCK_SIZE;       // 10MB
     let chunk_off = (pid.chunk_idx as u64) * CHUNK_SIZE;     // 1MB
-    let page_off  = (pid.page_idx as u64) * page_size as u64;
+    let page_off  = (pid.page_idx as u64) * pid_page_size(pid) as u64;
     block_off + chunk_off + page_off
 }
 ```
@@ -1086,10 +1091,10 @@ fn recover_alloc_state(shard: &Shard) -> (VpidAllocator, PidAllocator) {
         free_count: AtomicU64::new(0),
     };
 
-    // 2. 从当前活跃 chunk 找 next_page_idx
+    // 2. 按 (db, page_size) 从各活跃 chunk 恢复 next_page_idx
     let next_page = scan_current_chunk(&shard.last_block);
     let pid_alloc = PidAllocator {
-        next_page_in_chunk: AtomicU8::new(next_page),
+        next_page_in_chunk: AtomicU16::new(next_page),
         current_chunk:       AtomicU32::new(current_chunk_id),
     };
     (vpid_alloc, pid_alloc)

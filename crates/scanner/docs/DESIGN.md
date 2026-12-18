@@ -10,6 +10,11 @@
 >   under file_id=1).
 > - `fix-mate`: rewrite page.mate slots in-place. Two modes: `--auto`
 >   (auto-repair via orphan copy scan) and `--vpid N --page-idx M` (explicit).
+>   In single-slot mode `--page-idx` is a file-wide page index. The physical
+>   page size is inferred from dynamic slot flags, the target page header, or
+>   consistent block metadata; when none is reliable,
+>   `--page-size 4096|8192|16384|32768` is required.
+>   Conflicting evidence is rejected rather than silently assuming 16 KiB.
 >   Only scanner command that writes to disk.
 > - `export-force`: brute-force scan every page in every block, decode Leaf
 >   items, dedup by later-writes-wins, emit in key order. Does not rely on

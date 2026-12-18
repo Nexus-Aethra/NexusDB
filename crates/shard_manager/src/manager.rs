@@ -45,7 +45,7 @@ pub struct ShardManagerOptions {
     pub reply_bus_count: Option<usize>,
     /// ⭐ WAL (F60): 预写日志档位 (Off / Periodic 默认 / Strict).
     pub wal_mode: storage::wal::WalMode,
-    /// Default storage format for tables created on shards (16 KiB index pages).
+    /// Default storage format for tables created on shards.
     pub table_format: storage::TableFormat,
     /// Default immutable page size for new dbs/tables (4/8/16/32 KiB).
     pub page_size: u16,
@@ -127,7 +127,7 @@ pub struct ShardManager {
 /// ⭐ D2 (分库): KV 数字 id ↔ db name 双向翻译视图.
 /// `DbNameResolver` (MetaPage 持久化, 各 shard 2PC 同序副本) 的内存镜像;
 /// open 时从 shard 0 拉取, create_db 成功后全量刷新 (建库低频).
-/// 协议层翻译用: RESP `SELECT n` 查 id→name, SQL 门面未来查 name→id.
+/// 协议层翻译用: RESP `SELECT n` 查 id→name, SQL 门面查 name→id/page_size.
 #[derive(Default)]
 pub struct DbDirView {
     inner: std::sync::RwLock<DbDirInner>,
@@ -135,7 +135,7 @@ pub struct DbDirView {
 
 #[derive(Default)]
 struct DbDirInner {
-    by_id: std::collections::HashMap<u32, Arc<str>>,
+    by_id: std::collections::HashMap<u32, (Arc<str>, u16)>,
     by_name: std::collections::HashMap<Arc<str>, u32>,
 }
 
@@ -147,7 +147,7 @@ impl DbDirView {
             .expect("db_view lock")
             .by_id
             .get(&id)
-            .cloned()
+            .map(|(name, _)| name.clone())
     }
 
     /// name → id (SQL 门面 / 管理面用).
@@ -167,7 +167,18 @@ impl DbDirView {
             .expect("db_view lock")
             .by_id
             .values()
-            .cloned()
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// 全部 db 名及持久化页大小 (information_schema.schemata 合成).
+    pub fn all_with_page_size(&self) -> Vec<(Arc<str>, u16)> {
+        self.inner
+            .read()
+            .expect("db_view lock")
+            .by_id
+            .values()
+            .map(|(name, page_size)| (name.clone(), *page_size))
             .collect()
     }
 
@@ -182,13 +193,13 @@ impl DbDirView {
     }
 
     /// 全量替换 (open 初始化 / create_db 后刷新).
-    fn replace(&self, list: Vec<(u32, String)>) {
+    fn replace(&self, list: Vec<(u32, String, u16)>) {
         let mut inner = self.inner.write().expect("db_view lock");
         inner.by_id.clear();
         inner.by_name.clear();
-        for (id, name) in list {
+        for (id, name, page_size) in list {
             let name: Arc<str> = Arc::from(name.as_str());
-            inner.by_id.insert(id, name.clone());
+            inner.by_id.insert(id, (name.clone(), page_size));
             inner.by_name.insert(name, id);
         }
     }
@@ -289,13 +300,13 @@ impl ShardManager {
         Ok(mgr)
     }
 
-    /// ⭐ D2 (分库): 从 shard 0 拉 (id, name) 全表刷新翻译视图.
+    /// ⭐ D2 (分库): 从 shard 0 拉 (id, name, page_size) 全表刷新翻译视图.
     fn refresh_db_view(&self) {
         let (tx, fut) = PendingReply::new();
         self.shards[0]
             .inbox
-            .push_spin(ShardRequest::ListDbsWithIds { reply: tx });
-        if let Ok(ShardReply::DbList(list)) = block_on_v2(fut) {
+            .push_spin(ShardRequest::ListDbsWithPageSize { reply: tx });
+        if let Ok(ShardReply::DbListWithPageSize(list)) = block_on_v2(fut) {
             self.db_view.replace(list);
         }
     }

@@ -67,3 +67,41 @@ fn set_schema_op_inherits_or_validates_db_page_size() {
     }
     mgr.close().unwrap();
 }
+
+#[test]
+fn db_dir_view_tracks_page_sizes_across_reopen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let opts = ShardManagerOptions::new(1, tmp.path().to_path_buf());
+    {
+        let mgr = ShardManager::open(opts.clone()).unwrap();
+        mgr.create_db_with_page_size("db_4k", 4096).unwrap();
+        mgr.create_db("db_16k").unwrap();
+
+        let mut dbs: Vec<(String, u16)> = mgr
+            .db_view()
+            .all_with_page_size()
+            .into_iter()
+            .map(|(name, page_size)| (name.to_string(), page_size))
+            .collect();
+        dbs.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            dbs,
+            vec![("db_16k".to_string(), 16384), ("db_4k".to_string(), 4096),]
+        );
+        mgr.close().unwrap();
+    }
+
+    let mgr = ShardManager::open(opts).unwrap();
+    let mut dbs: Vec<(String, u16)> = mgr
+        .db_view()
+        .all_with_page_size()
+        .into_iter()
+        .map(|(name, page_size)| (name.to_string(), page_size))
+        .collect();
+    dbs.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        dbs,
+        vec![("db_16k".to_string(), 16384), ("db_4k".to_string(), 4096),]
+    );
+    mgr.close().unwrap();
+}

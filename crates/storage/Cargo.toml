@@ -8,7 +8,6 @@ publish = false
 page = { path = "../page" }
 scheduler = { path = "../scheduler" }
 thiserror = "2"
-pollster = "0.4"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring = "0.6"
@@ -17,6 +16,7 @@ libc = "0.2"
 [dev-dependencies]
 shard_manager = { path = "../shard_manager" }
 tempfile = "3"
+pollster = "0.4"
 
 [[test]]
 name = "repro_verify_storage"
