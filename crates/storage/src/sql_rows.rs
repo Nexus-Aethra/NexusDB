@@ -262,7 +262,7 @@ impl StorageEngine {
                 .ok_or_else(|| RegistryError::TableNotFound(db.to_string(), table.to_string()))?;
             let prefix = ks::index_value_prefix(idx.iid, &nv);
             let mut dup = false;
-            crate::registry::table_scan_prefix(self.pager_mut(), root, &prefix, &mut |k, _v| {
+            self.table_scan_prefix_engine(db, table, root, &prefix, &mut |k, _v| {
                 if let Some((_, other_pk)) = ks::split_index_val(&k[5..])
                     && other_pk != pk
                 {
@@ -836,8 +836,9 @@ impl StorageEngine {
             return Ok(());
         };
         let mut hits: Vec<Vec<u8>> = Vec::new(); // pk 列表 (值经回读统一展开溢出)
-        crate::registry::table_scan_prefix(
-            self.pager_mut(),
+        self.table_scan_prefix_engine(
+            db,
+            table,
             root,
             &[ks::KIND_STRING],
             &mut |k, _v| {
@@ -922,7 +923,7 @@ impl StorageEngine {
         // 段前缀: [S] 保证扫描不越入其他 kind (Hash/List/...)
         let seg = vec![ks::KIND_STRING];
         let mut n = 0usize;
-        crate::registry::table_scan_range(self.pager_mut(), root, &start, &seg, &mut |k, _v| {
+        self.table_scan_range_engine(db, table, root, &start, &seg, &mut |k, _v| {
             // 上界: 扫描越过 [KIND_STRING] 段 (非字符串 key) 或 pk 编码 > hi
             if k.first() != Some(&ks::KIND_STRING) {
                 return ControlFlow::Break(());
@@ -1246,8 +1247,9 @@ impl StorageEngine {
                 .await?
                 .ok_or_else(|| RegistryError::TableNotFound(db.to_string(), table.to_string()))?;
             let mut n = 0usize;
-            return crate::registry::table_scan_range(
-                self.pager_mut(),
+            return self.table_scan_range_engine(
+                db,
+                table,
                 root,
                 &start,
                 &prefix,
@@ -1291,7 +1293,7 @@ impl StorageEngine {
             None => prefix.clone(),
         };
         let mut n = 0usize;
-        crate::registry::table_scan_range(self.pager_mut(), root, &start, &prefix, &mut |k, _v| {
+        self.table_scan_range_engine(db, table, root, &start, &prefix, &mut |k, _v| {
             // 上界: enc_val 段与 hi_enc 比较 (memcmp 保序; 等值含界)
             if let Some(hi) = &hi_enc {
                 match ks::split_index_val(&k[5..]) {

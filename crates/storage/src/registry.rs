@@ -32,7 +32,7 @@ use page::Vpid;
 use crate::btree::BTreeError;
 use crate::meta_page::{META_VPID, MetaError, MetaPage};
 use crate::pager::Pager;
-use crate::table_directory::{TableDirError, TableDirectory};
+use crate::table_directory::{TableDirError, TableDirectory, TableEntry};
 use crate::types::DbId;
 
 // =====================================================================
@@ -91,6 +91,8 @@ pub struct DbHandle {
     pub table_dir: TableDirectory,
     /// `table_name → table_root_vpid` 缓存镜像. 永远与 table_dir BTree 一致.
     pub(crate) tables: HashMap<String, Vpid>,
+    /// `table_name → TableEntry`（格式/页大小/root）缓存镜像.
+    pub(crate) table_entries: HashMap<String, TableEntry>,
 }
 
 impl DbHandle {
@@ -107,6 +109,27 @@ impl DbHandle {
     ) -> Result<Vpid, RegistryError> {
         let vpid = self.table_dir.create_table(pager, name).await?;
         self.tables.insert(name.to_string(), vpid);
+        self.table_entries
+            .insert(name.to_string(), TableEntry::legacy(vpid));
+        Ok(vpid)
+    }
+
+    /// 创建一张新格式（segment data）表.
+    pub async fn create_table_segment(
+        &mut self,
+        pager: &mut Pager,
+        name: &str,
+        page_size: u16,
+    ) -> Result<Vpid, RegistryError> {
+        let vpid = self
+            .table_dir
+            .create_table_segment(pager, name, page_size)
+            .await?;
+        self.tables.insert(name.to_string(), vpid);
+        self.table_entries.insert(
+            name.to_string(),
+            TableEntry::segment(vpid, page_size),
+        );
         Ok(vpid)
     }
 
@@ -119,6 +142,7 @@ impl DbHandle {
         let existed = self.table_dir.drop_table(pager, name).await?;
         if existed {
             self.tables.remove(name);
+            self.table_entries.remove(name);
         }
         Ok(existed)
     }
@@ -131,6 +155,12 @@ impl DbHandle {
     /// 触发的 root split). 防御性: 不存在时插入新 entry.
     pub fn update_table_root(&mut self, name: &str, new_root_vpid: Vpid) {
         self.tables.insert(name.to_string(), new_root_vpid);
+        if let Some(e) = self.table_entries.get_mut(name) {
+            e.root_vpid = new_root_vpid;
+        } else {
+            self.table_entries
+                .insert(name.to_string(), TableEntry::legacy(new_root_vpid));
+        }
     }
 
     /// 暴露 `&mut TableDirectory`, 用于 T15 高级操作 (e.g. `update_table` 持久化
@@ -140,23 +170,38 @@ impl DbHandle {
     }
 
     /// 查表. 返回 Some(vpid) 表示存在, None 表示不存在.
+    /// 查表目录项（含格式/页大小），带缓存.
+    pub async fn open_table_entry(
+        &mut self,
+        pager: &mut Pager,
+        name: &str,
+    ) -> Result<Option<TableEntry>, RegistryError> {
+        if let Some(e) = self.table_entries.get(name) {
+            return Ok(Some(*e));
+        }
+        if let Some(&v) = self.tables.get(name) {
+            let e = TableEntry::legacy(v);
+            self.table_entries.insert(name.to_string(), e);
+            return Ok(Some(e));
+        }
+        let entry = self.table_dir.get_table_entry(pager, name).await?;
+        if let Some(e) = entry {
+            self.tables.insert(name.to_string(), e.root_vpid);
+            self.table_entries.insert(name.to_string(), e);
+            return Ok(Some(e));
+        }
+        Ok(None)
+    }
+
     pub async fn open_table(
         &mut self,
         pager: &mut Pager,
         name: &str,
     ) -> Result<Option<Vpid>, RegistryError> {
-        // 缓存命中: 直接返回 (write-through 永不超前)
-        if let Some(&v) = self.tables.get(name) {
-            return Ok(Some(v));
-        }
-        // 缓存 miss: 问 BTree, 顺便填缓存
-        let v = self.table_dir.get_table(pager, name).await?;
-        if let Some(vpid) = v {
-            // write-through: cache miss → BTree → 填 HashMap
-            self.tables.insert(name.to_string(), vpid);
-            return Ok(Some(vpid));
-        }
-        Ok(None)
+        Ok(self
+            .open_table_entry(pager, name)
+            .await?
+            .map(|e| e.root_vpid))
     }
 
     /// 列出所有 table (按 name 升序). 直接走缓存镜像 (write-through 永不落后).
@@ -176,12 +221,15 @@ impl DbHandle {
     pub async fn refresh_table_cache(&mut self, pager: &mut Pager) -> Result<(), RegistryError> {
         let names = self.table_dir.list_tables(pager).await?;
         let mut new_cache = HashMap::new();
+        let mut new_entries = HashMap::new();
         for name in names {
-            if let Some(vpid) = self.table_dir.get_table(pager, &name).await? {
-                new_cache.insert(name, vpid);
+            if let Some(e) = self.table_dir.get_table_entry(pager, &name).await? {
+                new_cache.insert(name.clone(), e.root_vpid);
+                new_entries.insert(name, e);
             }
         }
         self.tables = new_cache;
+        self.table_entries = new_entries;
         Ok(())
     }
 }
@@ -224,9 +272,11 @@ impl DbRegistry {
             // 3. 读 TableDirectory BTree, 填 tables 缓存
             let table_names = table_dir.list_tables(pager).await?;
             let mut tables = HashMap::new();
+            let mut table_entries = HashMap::new();
             for t in &table_names {
-                if let Some(vpid) = table_dir.get_table(pager, t).await? {
-                    tables.insert(t.clone(), vpid);
+                if let Some(e) = table_dir.get_table_entry(pager, t).await? {
+                    tables.insert(t.clone(), e.root_vpid);
+                    table_entries.insert(t.clone(), e);
                 }
             }
             dbs.insert(
@@ -235,6 +285,7 @@ impl DbRegistry {
                     name: db_name,
                     table_dir,
                     tables,
+                    table_entries,
                 },
             );
         }
@@ -273,6 +324,7 @@ impl DbRegistry {
                 name: name.to_string(),
                 table_dir,
                 tables: HashMap::new(),
+                table_entries: HashMap::new(),
             },
         );
 

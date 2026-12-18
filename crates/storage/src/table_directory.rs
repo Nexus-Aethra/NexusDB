@@ -39,6 +39,71 @@ use page::{
 use crate::btree::BTreeError;
 use crate::pager::Pager;
 
+/// Table storage format markers stored in the TableDirectory BTree value.
+pub const TABLE_FORMAT_LEGACY: u8 = 0;
+pub const TABLE_FORMAT_SEGMENT_V2: u8 = 1;
+/// Legacy TableDirectory value: 8-byte root vpid only.
+pub const TABLE_ENTRY_LEGACY_LEN: usize = 8;
+/// New TableDirectory value: root vpid(8) + format(1) + page_size(2) + reserved(5).
+pub const TABLE_ENTRY_V2_LEN: usize = 16;
+
+/// Decoded TableDirectory entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableEntry {
+    pub root_vpid: Vpid,
+    pub format: u8,
+    pub page_size: u16,
+}
+
+impl TableEntry {
+    pub fn legacy(root_vpid: Vpid) -> Self {
+        Self {
+            root_vpid,
+            format: TABLE_FORMAT_LEGACY,
+            page_size: crate::types::PAGE_SIZE as u16,
+        }
+    }
+
+    pub fn segment(root_vpid: Vpid, page_size: u16) -> Self {
+        Self {
+            root_vpid,
+            format: TABLE_FORMAT_SEGMENT_V2,
+            page_size,
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        if self.format == TABLE_FORMAT_LEGACY {
+            return self.root_vpid.to_le_bytes().to_vec();
+        }
+        let mut v = vec![0u8; TABLE_ENTRY_V2_LEN];
+        v[0..8].copy_from_slice(&self.root_vpid.to_le_bytes());
+        v[8] = self.format;
+        v[9..11].copy_from_slice(&self.page_size.to_le_bytes());
+        v
+    }
+
+    pub fn decode(v: &[u8]) -> Result<Self, TableDirError> {
+        match v.len() {
+            TABLE_ENTRY_LEGACY_LEN => Ok(Self::legacy(u64::from_le_bytes(v.try_into().unwrap()))),
+            TABLE_ENTRY_V2_LEN => {
+                let root_vpid = u64::from_le_bytes(v[0..8].try_into().unwrap());
+                let format = v[8];
+                let page_size = u16::from_le_bytes(v[9..11].try_into().unwrap());
+                if format != TABLE_FORMAT_SEGMENT_V2 {
+                    return Err(TableDirError::UnknownFormat(format));
+                }
+                Ok(Self {
+                    root_vpid,
+                    format,
+                    page_size,
+                })
+            }
+            n => Err(TableDirError::BadValueSize(n)),
+        }
+    }
+}
+
 // =====================================================================
 // TableDirectoryError
 // =====================================================================
@@ -52,8 +117,12 @@ pub enum TableDirError {
     NotFound(String),
     #[error("non-utf8 table name")]
     NonUtf8Name,
-    #[error("table value should be 8 bytes, got {0}")]
+    #[error("table value should be 8 or 16 bytes, got {0}")]
     BadValueSize(usize),
+    #[error("unknown table format: {0}")]
+    UnknownFormat(u8),
+    #[error("unsupported page size: {0} (phase 1 supports 16384 bytes)")]
+    UnsupportedPageSize(u16),
     #[error("table directory page bad magic")]
     BadMagic,
     #[error("table directory page invalid vpid: expected {expected}, got {got}")]
@@ -204,6 +273,38 @@ impl TableDirectory {
         Ok(table_root_vpid)
     }
 
+    /// 创建一张新格式（segment data）表。
+    ///
+    /// Phase 1: 索引 B+Tree 页大小仍固定 16 KiB，`page_size` 仅允许 16384；
+    /// 其余可选值（4/8/32 KiB）在 page crate 参数化后启用，这里显式报错不静默降级。
+    pub async fn create_table_segment(
+        &mut self,
+        pager: &mut Pager,
+        name: &str,
+        page_size: u16,
+    ) -> Result<Vpid, TableDirError> {
+        use crate::btree::btree_insert;
+        if page_size != crate::types::PAGE_SIZE as u16 {
+            return Err(TableDirError::UnsupportedPageSize(page_size));
+        }
+        if self.get_table_entry(pager, name).await?.is_some() {
+            return Err(TableDirError::AlreadyExists(name.to_string()));
+        }
+        let table_root_vpid = pager.create(Box::new(leaf_new())).await?;
+        let entry = TableEntry::segment(table_root_vpid, page_size);
+        if let Some(new_root) = btree_insert(
+            pager,
+            self.root_vpid,
+            name.as_bytes(),
+            &entry.encode(),
+        )
+        .await?
+        {
+            self.root_vpid = new_root;
+        }
+        Ok(table_root_vpid)
+    }
+
     /// 删除表. 返回 true 表示存在并删除, false 表示不存在.
     ///
     /// **T15 升级**: 走 `crate::btree::btree_delete`.
@@ -227,6 +328,20 @@ impl TableDirectory {
         Ok(existed)
     }
 
+    /// 查表目录项（含格式与页大小）。
+    pub async fn get_table_entry(
+        &self,
+        pager: &mut Pager,
+        name: &str,
+    ) -> Result<Option<TableEntry>, TableDirError> {
+        use crate::btree::btree_lookup;
+        let value = btree_lookup(pager, self.root_vpid, name.as_bytes()).await?;
+        match value {
+            Some(v) => Ok(Some(TableEntry::decode(&v)?)),
+            None => Ok(None),
+        }
+    }
+
     /// 查表. 返回 Some(vpid) 表示存在, None 表示不存在.
     ///
     /// **T15 升级**: 走 `crate::btree::btree_lookup` (跨多层 BTree).
@@ -235,18 +350,7 @@ impl TableDirectory {
         pager: &mut Pager,
         name: &str,
     ) -> Result<Option<Vpid>, TableDirError> {
-        use crate::btree::btree_lookup;
-        let value = btree_lookup(pager, self.root_vpid, name.as_bytes()).await?;
-        match value {
-            Some(v) => {
-                if v.len() != 8 {
-                    return Err(TableDirError::BadValueSize(v.len()));
-                }
-                let bytes: [u8; 8] = v[..8].try_into().unwrap();
-                Ok(Some(u64::from_le_bytes(bytes)))
-            }
-            None => Ok(None),
-        }
+        Ok(self.get_table_entry(pager, name).await?.map(|e| e.root_vpid))
     }
 
     /// ⭐ T15: 更新某个已存在 table 的 root_vpid. 用于 table BTree 内部 root split 时
@@ -265,16 +369,20 @@ impl TableDirectory {
         name: &str,
         new_root_vpid: Vpid,
     ) -> Result<bool, TableDirError> {
-        use crate::btree::btree_update;
+        use crate::btree::{btree_lookup, btree_update};
+        let old = btree_lookup(pager, self.root_vpid, name.as_bytes()).await?;
+        let Some(old_bytes) = old else {
+            return Ok(false);
+        };
+        let mut entry = TableEntry::decode(&old_bytes)?;
+        entry.root_vpid = new_root_vpid;
         let updated = btree_update(
             pager,
             self.root_vpid,
             name.as_bytes(),
-            &new_root_vpid.to_le_bytes(),
+            &entry.encode(),
         )
         .await?;
-        // update 不触发 split, 但 root 仍可能因 TableDirectory 自身 root split 而变
-        // (当前 btree_update 不返回 new_root, 留作 future merge 防御)
         Ok(updated)
     }
 
