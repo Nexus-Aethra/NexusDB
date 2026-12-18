@@ -325,7 +325,11 @@ impl HandleTable {
         Ok(buf)
     }
 
-    fn write_page(&mut self, page_id: u32, mut page: Box<[u8; HANDLE_PAGE_SIZE]>) -> io::Result<()> {
+    fn write_page(
+        &mut self,
+        page_id: u32,
+        mut page: Box<[u8; HANDLE_PAGE_SIZE]>,
+    ) -> io::Result<()> {
         page[0..4].copy_from_slice(&PAGE_MAGIC);
         page[4..8].copy_from_slice(&PAGE_VERSION.to_le_bytes());
         page[8..12].copy_from_slice(&page_id.to_le_bytes());
@@ -350,10 +354,18 @@ impl HandleTable {
     /// Lookup effective entry; free/absent returns None. Tombstone returns Some.
     pub fn lookup(&mut self, id: u64) -> io::Result<Option<HandleEntry>> {
         if let Some(e) = self.overlay.get(&id) {
-            return Ok(if e.flags() == HANDLE_FREE { None } else { Some(*e) });
+            return Ok(if e.flags() == HANDLE_FREE {
+                None
+            } else {
+                Some(*e)
+            });
         }
         let e = self.base_entry(id)?;
-        Ok(if e.flags() == HANDLE_FREE { None } else { Some(e) })
+        Ok(if e.flags() == HANDLE_FREE {
+            None
+        } else {
+            Some(e)
+        })
     }
 
     pub fn alloc(&mut self) -> io::Result<u64> {

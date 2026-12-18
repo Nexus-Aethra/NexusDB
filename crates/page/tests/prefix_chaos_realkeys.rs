@@ -84,7 +84,7 @@ impl LeafDir {
             Ok(()) => {}
             Err(page::PageError::PageFull) => {
                 let mut right = Box::new(leaf_new());
-                let split_key = leaf_split(&mut self.leaves[idx], &mut right).unwrap();
+                let split_key = leaf_split(&mut self.leaves[idx][..], &mut right[..]).unwrap();
                 // 条件路由: key > split_key 进 right, 否则进 left
                 if key > split_key.as_slice() {
                     leaf_insert(&mut right[..], key, value).unwrap();

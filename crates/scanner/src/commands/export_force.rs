@@ -21,7 +21,9 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 
-use page::{decode_item, ItemKind, PageType, PAGE_HEADER_SIZE, PAGE_SIZE};
+#[cfg(test)]
+use page::PAGE_SIZE;
+use page::{decode_item, ItemKind, PageType, PAGE_HEADER_SIZE};
 
 use crate::cli::Globals;
 use crate::dir;
@@ -216,15 +218,23 @@ pub fn scan_all_blocks(shard: &dir::ShardDir) -> (BTreeMap<Vec<u8>, Vec<u8>>, Sc
             Ok(b) => b,
             Err(_) => continue,
         };
-        let total_pages = bytes.len() as u64 / PAGE_SIZE as u64;
-        for page_idx in 0..total_pages {
-            let offset = (page_idx * PAGE_SIZE as u64) as usize;
-            if offset + PAGE_SIZE > bytes.len() {
+        const SCAN_UNIT: usize = 4 * 1024;
+        let mut unit = 0usize;
+        while unit * SCAN_UNIT + 0x24 <= bytes.len() {
+            let offset = unit * SCAN_UNIT;
+            if &bytes[offset..offset + 4] != b"LCBP" {
+                unit += 1;
+                continue;
+            }
+            let Some(page_size) = page::page_declared_page_size(&bytes[offset..]) else {
+                unit += 1;
+                continue;
+            };
+            if offset + page_size > bytes.len() {
                 break;
             }
-            let page = &bytes[offset..offset + PAGE_SIZE];
+            let page = &bytes[offset..offset + page_size];
             stats.scanned += 1;
-
             match classify_page(page) {
                 PageKind::Leaf => {
                     stats.leaf += 1;
@@ -236,6 +246,7 @@ pub fn scan_all_blocks(shard: &dir::ShardDir) -> (BTreeMap<Vec<u8>, Vec<u8>>, Sc
                 }
                 _ => {}
             }
+            unit += page_size / SCAN_UNIT;
         }
     }
 

@@ -32,12 +32,13 @@ use std::io;
 use std::marker::PhantomData;
 
 use page::{
-    ItemKind, PAGE_HEADER_SIZE, PageType, Vpid, decode_item, leaf_new, page_check_magic,
+    ItemKind, PAGE_HEADER_SIZE, PageType, Vpid, decode_item, leaf_new_sized, page_check_magic,
     page_init_header, page_set_vpid, page_type,
 };
 
 use crate::btree::BTreeError;
 use crate::pager::Pager;
+use crate::types::is_supported_page_size;
 
 /// Table storage format selected at table creation time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -86,9 +87,7 @@ impl TableFormat {
 /// Default page size for new tables (Phase 1/2: 16 KiB only).
 pub const TABLE_DEFAULT_PAGE_SIZE: u16 = 16 * 1024;
 /// Page sizes currently supported at runtime.
-/// 4/8/32 KiB remain reserved until the page/pager runtime parameterization
-/// (Phase 3) lands; requests outside this list fail loudly.
-pub const SUPPORTED_PAGE_SIZES: &[u16] = &[TABLE_DEFAULT_PAGE_SIZE];
+pub const SUPPORTED_PAGE_SIZES: &[u16] = &[4 * 1024, 8 * 1024, 16 * 1024, 32 * 1024];
 
 /// Table storage format markers stored in the TableDirectory BTree value.
 pub const TABLE_FORMAT_LEGACY: u8 = 0;
@@ -172,7 +171,7 @@ pub enum TableDirError {
     BadValueSize(usize),
     #[error("unknown table format: {0}")]
     UnknownFormat(u8),
-    #[error("unsupported page size: {0} (phase 1 supports 16384 bytes)")]
+    #[error("unsupported page size: {0} (supported: 4096, 8192, 16384, 32768 bytes)")]
     UnsupportedPageSize(u16),
     #[error("table directory page bad magic")]
     BadMagic,
@@ -217,6 +216,8 @@ impl From<page::PageError> for TableDirError {
 pub struct TableDirectory {
     /// TableDirectory BTree 的 root vpid (对应一个 leaf page).
     pub root_vpid: Vpid,
+    /// Immutable page size inherited from the owning db.
+    pub page_size: u16,
     /// PhantomData 让 TableDirectory 仍然 !Send / !Sync.
     /// 即使不实际持有 *mut Pager, 也阻止跨线程传递 (因为我们设计上 per-shard 单线程).
     _not_send_sync: PhantomData<*mut Pager>,
@@ -238,17 +239,23 @@ impl TableDirectory {
     ///
     /// **关键修复 (2026-07-19)**: 不再保存 `pager as *mut Pager` 到 self, 避免
     /// 与 caller 持有的 `&mut Pager` 形成 aliasing UB.
-    pub async fn create_new(pager: &mut Pager) -> Result<Self, TableDirError> {
+    pub async fn create_new(pager: &mut Pager, page_size: u16) -> Result<Self, TableDirError> {
+        if !is_supported_page_size(page_size as usize) {
+            return Err(TableDirError::UnsupportedPageSize(page_size));
+        }
         // 1. 构造空 leaf page (page_type=Leaf, key_count=0, free_off=PAGE_HEADER_SIZE)
         //    第一次 leaf_insert 时 init_sentinel 会自动触发.
-        let page = leaf_new();
+        let page = leaf_new_sized(page_size as usize);
 
         // 2. 分配 vpid + 写 page (PageWriteBatch 内部)
-        let vpid = pager.create(crate::page_pool::PageBuf::from_array(page)).await?;
+        let vpid = pager
+            .create(crate::page_pool::PageBuf::from_vec(page))
+            .await?;
 
         // 3. 返回 (不存 Pager 引用)
         Ok(Self {
             root_vpid: vpid,
+            page_size,
             _not_send_sync: PhantomData,
         })
     }
@@ -259,9 +266,9 @@ impl TableDirectory {
     pub async fn open(root_vpid: Vpid, pager: &mut Pager) -> Result<Self, TableDirError> {
         // 读 root page 验证 (Pager::read 走 nowchunks / chunk_list / disk)
         let page = pager.read(root_vpid).await?;
-        page_check_magic(&*page).map_err(|_| TableDirError::BadMagic)?;
+        page_check_magic(&page).map_err(|_| TableDirError::BadMagic)?;
 
-        let v = page::page_vpid(&*page);
+        let v = page::page_vpid(&page);
         if v != root_vpid {
             return Err(TableDirError::InvalidVpid {
                 expected: root_vpid,
@@ -270,13 +277,18 @@ impl TableDirectory {
         }
 
         // T15 升级: root 可能是 Leaf 或 Internal
-        let pt = page_type(&*page);
+        let pt = page_type(&page);
         if pt != PageType::Leaf && pt != PageType::Internal {
             return Err(TableDirError::InvalidPageType { got: pt });
         }
 
+        let page_size = page.len() as u16;
+        if !is_supported_page_size(page_size as usize) {
+            return Err(TableDirError::UnsupportedPageSize(page_size));
+        }
         Ok(Self {
             root_vpid,
+            page_size,
             _not_send_sync: PhantomData,
         })
     }
@@ -305,7 +317,11 @@ impl TableDirectory {
         }
 
         // 2. 分配新 vpid 作为 table BTree root
-        let table_root_vpid = pager.create(crate::page_pool::PageBuf::from_array(leaf_new())).await?;
+        let table_root_vpid = pager
+            .create(crate::page_pool::PageBuf::from_vec(leaf_new_sized(
+                self.page_size as usize,
+            )))
+            .await?;
 
         // 3. 走 btree_insert 插入 (name, root_vpid.to_le_bytes())
         //    可能触发 split + 多层 BTree 创建
@@ -326,8 +342,9 @@ impl TableDirectory {
 
     /// 创建一张新格式（segment data）表。
     ///
-    /// Phase 1: 索引 B+Tree 页大小仍固定 16 KiB，`page_size` 仅允许 16384；
-    /// 其余可选值（4/8/32 KiB）在 page crate 参数化后启用，这里显式报错不静默降级。
+    /// The table index inherits the owning db's immutable page size. An
+    /// explicit mismatch is rejected instead of silently creating mixed pages
+    /// inside one db.
     pub async fn create_table_segment(
         &mut self,
         pager: &mut Pager,
@@ -335,21 +352,26 @@ impl TableDirectory {
         page_size: u16,
     ) -> Result<Vpid, TableDirError> {
         use crate::btree::btree_insert;
-        if page_size != crate::types::PAGE_SIZE as u16 {
+        if !is_supported_page_size(page_size as usize) {
             return Err(TableDirError::UnsupportedPageSize(page_size));
+        }
+        if page_size != self.page_size {
+            return Err(TableDirError::PageOp(format!(
+                "table page size {page_size} does not match db page size {}",
+                self.page_size
+            )));
         }
         if self.get_table_entry(pager, name).await?.is_some() {
             return Err(TableDirError::AlreadyExists(name.to_string()));
         }
-        let table_root_vpid = pager.create(crate::page_pool::PageBuf::from_array(leaf_new())).await?;
+        let table_root_vpid = pager
+            .create(crate::page_pool::PageBuf::from_vec(leaf_new_sized(
+                self.page_size as usize,
+            )))
+            .await?;
         let entry = TableEntry::segment(table_root_vpid, page_size);
-        if let Some(new_root) = btree_insert(
-            pager,
-            self.root_vpid,
-            name.as_bytes(),
-            &entry.encode(),
-        )
-        .await?
+        if let Some(new_root) =
+            btree_insert(pager, self.root_vpid, name.as_bytes(), &entry.encode()).await?
         {
             self.root_vpid = new_root;
         }
@@ -388,7 +410,13 @@ impl TableDirectory {
         use crate::btree::btree_lookup;
         let value = btree_lookup(pager, self.root_vpid, name.as_bytes()).await?;
         match value {
-            Some(v) => Ok(Some(TableEntry::decode(&v)?)),
+            Some(v) => {
+                let mut entry = TableEntry::decode(&v)?;
+                if entry.format == TABLE_FORMAT_LEGACY {
+                    entry.page_size = self.page_size;
+                }
+                Ok(Some(entry))
+            }
             None => Ok(None),
         }
     }
@@ -401,7 +429,10 @@ impl TableDirectory {
         pager: &mut Pager,
         name: &str,
     ) -> Result<Option<Vpid>, TableDirError> {
-        Ok(self.get_table_entry(pager, name).await?.map(|e| e.root_vpid))
+        Ok(self
+            .get_table_entry(pager, name)
+            .await?
+            .map(|e| e.root_vpid))
     }
 
     /// ⭐ T15: 更新某个已存在 table 的 root_vpid. 用于 table BTree 内部 root split 时
@@ -427,13 +458,7 @@ impl TableDirectory {
         };
         let mut entry = TableEntry::decode(&old_bytes)?;
         entry.root_vpid = new_root_vpid;
-        let updated = btree_update(
-            pager,
-            self.root_vpid,
-            name.as_bytes(),
-            &entry.encode(),
-        )
-        .await?;
+        let updated = btree_update(pager, self.root_vpid, name.as_bytes(), &entry.encode()).await?;
         Ok(updated)
     }
 
@@ -449,16 +474,16 @@ impl TableDirectory {
         let mut tables = BTreeMap::new();
         for leaf_vpid in leaves {
             let page = pager.read(leaf_vpid).await?;
-            let _idx = page::PageIndex::load(&*page, ItemKind::Leaf)
+            let _idx = page::PageIndex::load(&page, ItemKind::Leaf)
                 .map_err(|e| TableDirError::PageDecode(format!("PageIndex::load: {:?}", e)))?;
 
             // 顺序扫描: 从 PAGE_HEADER_SIZE 开始, 跳过哨兵
             let mut prev_key: Vec<u8> = Vec::new();
             let mut off = PAGE_HEADER_SIZE;
-            let free = page::page_free_off(&*page) as usize;
+            let free = page::page_free_off(&page) as usize;
             let mut i = 0;
             while off < free {
-                let (item, n) = decode_item(&*page, off, ItemKind::Leaf)
+                let (item, n) = decode_item(&page, off, ItemKind::Leaf)
                     .map_err(|e| TableDirError::PageDecode(format!("decode_item: {:?}", e)))?;
                 let full = item.full_key(&prev_key)?;
                 if i > 0 {

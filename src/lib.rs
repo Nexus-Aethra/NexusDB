@@ -136,7 +136,7 @@ pub struct EmbeddedOptions {
     pub io_backend: EmbeddedIoBackend,
     /// Default format for tables created through `Database::create_table`.
     pub table_format: storage::TableFormat,
-    /// Default page size for new tables (currently only 16384 is supported).
+    /// Default immutable page size for new dbs/tables (4/8/16/32 KiB).
     pub page_size: u16,
 }
 
@@ -826,13 +826,13 @@ mod tests {
                 if ent.file_name() == "segments"
                     && let Ok(sub) = std::fs::read_dir(&path)
                 {
-                     for s in sub.flatten() {
-                         if s.file_name().to_string_lossy().starts_with("db_")
-                             && s.path().join("handles").join("handle.base").exists()
-                         {
-                             return true;
-                         }
-                     }
+                    for s in sub.flatten() {
+                        if s.file_name().to_string_lossy().starts_with("db_")
+                            && s.path().join("handles").join("handle.base").exists()
+                        {
+                            return true;
+                        }
+                    }
                 }
                 if walk(&path) {
                     return true;
@@ -858,10 +858,7 @@ mod tests {
         assert_eq!(table.get(b"k1").unwrap(), Some(b"v1".to_vec()));
         assert!(table.del(b"k2").unwrap());
         assert_eq!(table.get(b"k2").unwrap(), None);
-        assert_eq!(
-            table.list().unwrap(),
-            vec![b"k1".to_vec(), b"k3".to_vec()]
-        );
+        assert_eq!(table.list().unwrap(), vec![b"k1".to_vec(), b"k3".to_vec()]);
         // Verify the top-level path really created a segment-format table.
         assert!(
             has_segment_store(temp.path()),
@@ -877,10 +874,7 @@ mod tests {
         let table = app.table("cache");
         assert_eq!(table.get(b"k1").unwrap(), Some(b"v1".to_vec()));
         assert_eq!(table.get(b"k2").unwrap(), None);
-        assert_eq!(
-            table.list().unwrap(),
-            vec![b"k1".to_vec(), b"k3".to_vec()]
-        );
+        assert_eq!(table.list().unwrap(), vec![b"k1".to_vec(), b"k3".to_vec()]);
         drop(table);
         drop(app);
         reopened.close().unwrap();
@@ -1482,35 +1476,52 @@ mod tests {
 
         let reopened = NexusDb::open(options).unwrap();
         let app = reopened.database("app").unwrap();
+        assert_eq!(app.table("seg").get(b"k1").unwrap(), Some(b"v1".to_vec()));
+        assert_eq!(app.table("plain").get(b"k2").unwrap(), Some(b"v2".to_vec()));
+        drop(app);
+        reopened.close().unwrap();
+    }
+
+    #[test]
+    fn embedded_runtime_page_size_roundtrip() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut options = EmbeddedOptions::new(temp.path());
+        options.page_size = 4096;
+        let db = NexusDb::open(options.clone()).unwrap();
+        let app = db.create_database("app").unwrap();
+        let table = app.create_table("kv").unwrap();
+        table.set(b"key", b"value").unwrap();
+        assert_eq!(table.get(b"key").unwrap(), Some(b"value".to_vec()));
+        drop(table);
+        drop(app);
+        db.close().unwrap();
+
+        let reopened = NexusDb::open(options).unwrap();
+        let app = reopened.database("app").unwrap();
         assert_eq!(
-            app.table("seg").get(b"k1").unwrap(),
-            Some(b"v1".to_vec())
-        );
-        assert_eq!(
-            app.table("plain").get(b"k2").unwrap(),
-            Some(b"v2".to_vec())
+            app.table("kv").get(b"key").unwrap(),
+            Some(b"value".to_vec())
         );
         drop(app);
         reopened.close().unwrap();
     }
 
-
     #[test]
     fn embedded_options_unsupported_page_size_rejected() {
         let temp = tempfile::tempdir().unwrap();
         let mut options = EmbeddedOptions::new(temp.path());
-        options.page_size = 8192;
+        options.page_size = 12 * 1024;
         let db = NexusDb::open(options).unwrap();
-        let app = db.create_database("app").unwrap();
-        let res = app.create_table("t");
-        assert!(res.is_err(), "unsupported page size must fail at create_table");
+        let res = db.create_database("app");
+        assert!(
+            res.is_err(),
+            "unsupported page size must fail at create_database"
+        );
         let err = res.err().unwrap();
         assert!(
             err.to_string().contains("unsupported page size"),
             "unexpected error: {err}"
         );
-        drop(app);
         db.close().unwrap();
     }
-
 }

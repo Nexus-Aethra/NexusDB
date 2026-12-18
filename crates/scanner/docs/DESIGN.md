@@ -130,7 +130,7 @@ The scanner must not link or call:
 - the scheduler
 
 Page parsing goes exclusively through the pure-functional `page` crate:
-input is a `&[u8; PAGE_SIZE]` (or any-length slice clipped from disk) and
+input is a runtime-sized `&[u8]` (4/8/16/32 KiB, located via `PidLocation` or a self-describing page header) and
 output is a parsed value or error. This means:
 
 - new block files are never created,
@@ -422,7 +422,7 @@ crates/scanner/src/
 ├── cli.rs               // argv parsing, flag compatibility
 ├── dir.rs               // locate block_dir, list .block and .wal.* files
 ├── pid.rs               // page.mate + pid.state → vpid→(file,chunk,page)
-├── page_io.rs           // given a (file,chunk,page), read a [u8;PAGE_SIZE]
+├── page_io.rs           // given a (file,chunk,page,page_size), read a runtime-sized page
 ├── page_decode.rs       // thin wrappers around `page` crate
 ├── tree.rs              // walk / lookup / verify
 ├── export.rs            // export + merge

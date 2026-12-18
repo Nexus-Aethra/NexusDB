@@ -20,13 +20,22 @@ use common::run_async;
 /// vpid 字段由 submit 自动覆盖). compact 判活依赖 header 自描述,
 /// 与生产 B+ 树页 (page crate 构造) 同约定.
 fn make_page(fill: u8) -> storage::page_pool::PageBuf {
-    let mut p = storage::page_pool::PageBuf::from_array([fill; PAGE_SIZE]);
-    p[0..4].copy_from_slice(b"LCBP");
-    p[4] = 3; // Leaf
+    make_page_sized(fill, PAGE_SIZE)
+}
+
+fn make_page_sized(fill: u8, page_size: usize) -> storage::page_pool::PageBuf {
+    let mut p = storage::page_pool::PageBuf::alloc_sized(page_size);
+    page::page_init_header(&mut p, page::PageType::Leaf);
+    p[page::PAGE_HEADER_SIZE..].fill(fill);
+    page::page_set_checksum(&mut p);
     p
 }
 
 fn setup_pager(tmp: &tempfile::TempDir) -> Pager {
+    setup_pager_sized(tmp, PAGE_SIZE)
+}
+
+fn setup_pager_sized(tmp: &tempfile::TempDir, page_size: usize) -> Pager {
     let mate = tmp.path().join("page.mate");
     std::fs::File::create(&mate)
         .unwrap()
@@ -36,11 +45,21 @@ fn setup_pager(tmp: &tempfile::TempDir) -> Pager {
     let block_path = tmp.path().join("000001.block");
     let f = std::fs::File::create(&block_path).unwrap();
     f.set_len(16 * 1024 * 1024).unwrap();
+    let mut pid_alloc = PidAllocator::new(0, 0, 1);
+    if page_size != PAGE_SIZE {
+        pid_alloc = PidAllocator::empty();
+        pid_alloc.set_initial_for_page_size(page_size, 0, 0, 1);
+    }
+    let vpid_alloc = if page_size == PAGE_SIZE {
+        VpidAllocator::new(0)
+    } else {
+        VpidAllocator::new(1)
+    };
     Pager::new(
         tmp.path().to_path_buf(),
         meta,
-        VpidAllocator::new(0),
-        PidAllocator::new(0, 0, 1),
+        vpid_alloc,
+        pid_alloc,
         ChunkList::new(32),
         NowChunks::new(),
         ChunkWriter::new(&block_path).unwrap(),
@@ -55,7 +74,13 @@ async fn read_and_analyze(pager: &mut Pager, rj: CompactReadJob) -> Option<Compa
             file_id: pid.file_id(),
             chunk_idx: pid.chunk_idx(),
         };
-        items.push((*slot, rj.io.read_page(&rj.dir, key, *slot).await.unwrap()));
+        items.push((
+            *slot,
+            rj.io
+                .read_page(&rj.dir, key, *slot, rj.page_size)
+                .await
+                .unwrap(),
+        ));
     }
     pager.analyze_compact_read(CompactReadDone {
         dst: rj.dst,
@@ -69,9 +94,18 @@ async fn read_and_analyze(pager: &mut Pager, rj: CompactReadJob) -> Option<Compa
 /// 造场景: 创建 n 页 → flush 落盘 → COW 更新 stale 集合让旧 chunk 稀疏.
 /// 返回创建的 vpid 列表.
 async fn fill_and_sparsify(pager: &mut Pager, total: usize, keep_alive: &[u64]) -> Vec<u64> {
+    fill_and_sparsify_sized(pager, total, keep_alive, PAGE_SIZE).await
+}
+
+async fn fill_and_sparsify_sized(
+    pager: &mut Pager,
+    total: usize,
+    keep_alive: &[u64],
+    page_size: usize,
+) -> Vec<u64> {
     let mut vpids = Vec::with_capacity(total);
     for i in 0..total {
-        let page = make_page((i % 251) as u8 + 1);
+        let page = make_page_sized((i % 251) as u8 + 1, page_size);
         vpids.push(pager.create(page).await.unwrap());
     }
     pager.flush().await.unwrap(); // 全部落盘, nowchunks 清空 → 后续更新走 COW
@@ -82,7 +116,7 @@ async fn fill_and_sparsify(pager: &mut Pager, total: usize, keep_alive: &[u64]) 
             continue;
         }
         let mut b = PageWriteBatch::new();
-        b.add(vpid, make_page(0xEE));
+        b.add(vpid, make_page_sized(0xEE, page_size));
         b.submit(pager).await.unwrap();
     }
     pager.flush().await.unwrap(); // 新写落盘
@@ -124,7 +158,7 @@ fn compact_fill_dead_slots_roundtrip() {
         let moved_vpids: Vec<u64> = wj.moves.iter().map(|(v, _, _)| *v).collect();
 
         // 阶段 2 IO: 写 dst 死槽
-        let items: Vec<(u8, &[u8])> = wj.items.iter().map(|(p, d)| (*p, d.as_slice())).collect();
+        let items: Vec<(u16, &[u8])> = wj.items.iter().map(|(p, d)| (*p, d.as_slice())).collect();
         wj.io
             .write_pages_batch(&wj.dir, wj.dst, &items)
             .await
@@ -158,6 +192,85 @@ fn compact_fill_dead_slots_roundtrip() {
     });
 }
 
+#[test]
+fn compact_supports_runtime_page_sizes() {
+    run_async(async move {
+        for page_size in [4096usize, 8192, 32768] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut pager = setup_pager_sized(&tmp, page_size);
+            let capacity = 1024 * 1024 / page_size;
+            let total = capacity * 3 + 32;
+            let keep = [(capacity + 5) as u64, (capacity * 2 + 5) as u64];
+            let _ = fill_and_sparsify_sized(&mut pager, total, &keep, page_size).await;
+
+            let rj = pager.start_compact().expect("runtime victim");
+            assert_eq!(rj.page_size, page_size);
+            let (dst, src) = (rj.dst, rj.src);
+            let wj = read_and_analyze(&mut pager, rj).await.expect("write job");
+            assert!(wj.items.iter().all(|(_, bytes)| bytes.len() == page_size));
+            let items: Vec<(u16, &[u8])> = wj
+                .items
+                .iter()
+                .map(|(slot, bytes)| (*slot, bytes.as_slice()))
+                .collect();
+            wj.io
+                .write_pages_batch(&wj.dir, wj.dst, &items)
+                .await
+                .unwrap();
+            drop(items);
+            let moved: Vec<u64> = wj.moves.iter().map(|(vpid, _, _)| *vpid).collect();
+            pager.complete_compact(wj.dst, wj.src, wj.moves, Ok(()));
+            assert_eq!(pager.liveness().live_pages(src), 0);
+            for vpid in moved {
+                let page = pager.read(vpid).await.unwrap();
+                assert_eq!(page.len(), page_size);
+                assert_ne!(page[0x30], 0);
+            }
+            assert_ne!(dst, src);
+        }
+    });
+}
+
+#[test]
+fn restart_free_list_excludes_nonlegacy_active_chunk() {
+    run_async(async move {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut pager = setup_pager_sized(&tmp, 4096);
+        let capacity = 1024 * 1024 / 4096;
+        let mut vpids = Vec::new();
+        for i in 0..capacity + 4 {
+            vpids.push(
+                pager
+                    .create(make_page_sized((i % 251) as u8 + 1, 4096))
+                    .await
+                    .unwrap(),
+            );
+        }
+        pager.flush().await.unwrap();
+        for vpid in vpids {
+            pager.free_overflow_vpid(vpid);
+        }
+        pager.flush().await.unwrap();
+        pager.rebuild_liveness_with_restart_free(true);
+        let active = storage::PageKey {
+            file_id: 0,
+            chunk_idx: 1,
+        };
+        assert_eq!(pager.liveness().live_pages(active), 0);
+        assert!(
+            !pager.liveness().is_free(active),
+            "active 4 KiB chunk must not be recycled"
+        );
+
+        // Another page size may reuse a different free chunk, but the active
+        // 4 KiB stream must still be able to write without a size conflict.
+        let large = pager.create(make_page_sized(0xAB, 32768)).await.unwrap();
+        let small = pager.create(make_page_sized(0xCD, 4096)).await.unwrap();
+        assert_eq!(pager.read(large).await.unwrap().len(), 32768);
+        assert_eq!(pager.read(small).await.unwrap().len(), 4096);
+    });
+}
+
 /// CAS 竞态: compact IO 完成后、提交前, 用户 COW 覆盖 src 活页 →
 /// 提交跳过该页, 读到用户新值 (不回滚).
 #[test]
@@ -179,7 +292,7 @@ fn compact_cas_skips_concurrently_updated_page() {
         b.submit(&mut pager).await.unwrap();
 
         // 写盘 + 提交
-        let items: Vec<(u8, &[u8])> = wj.items.iter().map(|(p, d)| (*p, d.as_slice())).collect();
+        let items: Vec<(u16, &[u8])> = wj.items.iter().map(|(p, d)| (*p, d.as_slice())).collect();
         wj.io
             .write_pages_batch(&wj.dir, wj.dst, &items)
             .await
@@ -363,7 +476,7 @@ fn compact_freed_chunk_is_reused_and_survives_reopen() {
         // 完整 compact 流程
         let rj = pager.start_compact().expect("victims");
         let wj = read_and_analyze(&mut pager, rj).await.expect("write job");
-        let items: Vec<(u8, &[u8])> = wj.items.iter().map(|(p, d)| (*p, d.as_slice())).collect();
+        let items: Vec<(u16, &[u8])> = wj.items.iter().map(|(p, d)| (*p, d.as_slice())).collect();
         wj.io
             .write_pages_batch(&wj.dir, wj.dst, &items)
             .await

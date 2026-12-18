@@ -38,10 +38,10 @@ use crate::pager_io::PagerIo;
 use crate::recover::{recover_for_shard_with_log, recover_with_log, shard_dir_path};
 use crate::registry::{DbHandle, DbRegistry, RegistryError};
 use crate::segment_table::SegmentBackend;
+use crate::table_directory::TableDirectory;
 use crate::table_directory::{
     SUPPORTED_PAGE_SIZES, TABLE_DEFAULT_PAGE_SIZE, TABLE_FORMAT_SEGMENT_V2, TableFormat,
 };
-use crate::table_directory::TableDirectory;
 use crate::types::{
     DEFAULT_DB_ID, DEFAULT_DB_NAME, DEFAULT_SHARD_ID, DbId, IoBackend, IoBackendConfig, PAGE_SIZE,
 };
@@ -180,7 +180,7 @@ pub struct StorageEngine {
     pub(crate) next_txn_id: u64,
     /// Default storage format for tables created via `create_table`/`ensure_table`.
     pub(crate) default_table_format: TableFormat,
-    /// Default page size for tables created without an explicit page size.
+    /// Default immutable page size for new dbs/tables.
     pub(crate) default_page_size: u16,
     /// ⭐ Phase 2: tombstone count per (db, table) for background purge trigger.
     pub(crate) segment_tombstone_counts: std::collections::HashMap<(String, String), usize>,
@@ -331,16 +331,10 @@ impl StorageEngine {
         //     - 调整 vpid_alloc / pid_alloc, 使 vpid 0 / page 0 永远保留给 MetaPage
         if !mate_had_meta {
             init_meta_page(&block_dir_for_io, &mut recovered.meta)?;
-            // pid_alloc 推进到 page_idx=1 (跳过 MetaPage 占用的 page 0)
-            recovered.pid_alloc = crate::alloc::PidAllocator::new(0, 0, 1);
-        } else {
-            // 已有 MetaPage 映射, 但可能 pid_alloc 没推到 page 1.
-            // 安全起见: 至少推到 page 1 (MetaPage 占用 page 0).
-            let (_, _, next_page) = recovered.pid_alloc.current();
-            if next_page < 1 {
-                recovered.pid_alloc = crate::alloc::PidAllocator::new(0, 0, 1);
-            }
         }
+        // 只确保 legacy 16 KiB 流跳过 MetaPage 的 page 0；不能重建整个
+        // allocator，否则会丢掉 recover 已恢复的 4/8/32 KiB stream。
+        recovered.pid_alloc.ensure_meta_page_reserved();
         // 不论 meta 中是否已有 vpid 0, vpid_alloc 都至少从 1 开始
         if recovered.vpid_alloc.current() < 1 {
             // vpid_alloc 内部 next_vpid 直接跳到 1 (覆盖 vpid 0)
@@ -355,7 +349,7 @@ impl StorageEngine {
         // 简化: 我们总是用 next_file_id 推断的 block_path
         // ⭐ M3-1b: 统计持久化路径 (block_dir/stats.bin; 须在 pager move block_dir_for_io 前算好)
         let stats_path = block_dir_for_io.join("stats.bin");
-        let active_file_id = recovered.pid_alloc.current().0;
+        let active_file_id = recovered.pid_alloc.max_chunk().0;
         let block_path = block_dir_for_io.join(format!("{:06}.block", active_file_id + 1));
         // 如果推断的 block 不存在 (e.g., new db), 用第一个
         let block_path = if block_path.exists() {
@@ -563,7 +557,9 @@ impl StorageEngine {
 
     /// 写一个 page. 分配新 vpid, 走 nowchunks.
     pub async fn put(&mut self, data: [u8; PAGE_SIZE]) -> io::Result<u64> {
-        self.pager.create(crate::page_pool::PageBuf::from_array(data)).await
+        self.pager
+            .create(crate::page_pool::PageBuf::from_array(data))
+            .await
     }
 
     /// 读 page 数据. 三源查找.
@@ -716,7 +712,7 @@ impl StorageEngine {
     pub async fn create_table_directory(
         &mut self,
     ) -> Result<TableDirectory, crate::table_directory::TableDirError> {
-        TableDirectory::create_new(&mut self.pager).await
+        TableDirectory::create_new(&mut self.pager, self.default_page_size).await
     }
 
     /// 用已知的 root_vpid 打开 TableDirectory BTree.
@@ -735,8 +731,26 @@ impl StorageEngine {
     // =================================================================
 
     /// 创建一个新 db. 自动创建对应的 TableDirectory BTree, 写入 MetaPage.
+    /// Uses the engine's default page size.
     pub async fn create_db(&mut self, name: &str) -> Result<(), RegistryError> {
-        self.registry.create_db(&mut self.pager, name).await
+        self.create_db_with_page_size(name, self.default_page_size)
+            .await
+    }
+
+    /// Create a db with an explicit immutable index-page size.
+    pub async fn create_db_with_page_size(
+        &mut self,
+        name: &str,
+        page_size: u16,
+    ) -> Result<(), RegistryError> {
+        self.registry
+            .create_db_with_page_size(&mut self.pager, name, page_size)
+            .await
+    }
+
+    /// Immutable page size recorded for a db.
+    pub fn db_page_size(&self, name: &str) -> Option<u16> {
+        self.registry.db_page_size(name)
     }
 
     /// 删除一个 db. 新格式 segment 数据目录会同步清理；旧格式页仍为孤儿页.
@@ -797,13 +811,12 @@ impl StorageEngine {
     /// 在指定 db 中创建一张新表. 返回新表的 root_vpid.
     /// Routes to segment format when `default_table_format == SegmentV2`.
     pub async fn create_table(&mut self, db: &str, table: &str) -> Result<u64, RegistryError> {
-        self.create_table_with_options(
-            db,
-            table,
-            self.default_table_format,
-            self.default_page_size,
-        )
-        .await
+        let page_size = self
+            .registry
+            .db_page_size(db)
+            .ok_or_else(|| RegistryError::DbNotFound(db.to_string()))?;
+        self.create_table_with_options(db, table, self.default_table_format, page_size)
+            .await
     }
 
     /// 显式指定表存储格式（不受实例默认格式影响）。
@@ -813,15 +826,18 @@ impl StorageEngine {
         table: &str,
         format: TableFormat,
     ) -> Result<u64, RegistryError> {
-        let page_size = self.default_page_size;
+        let page_size = self
+            .registry
+            .db_page_size(db)
+            .ok_or_else(|| RegistryError::DbNotFound(db.to_string()))?;
         self.create_table_with_options(db, table, format, page_size)
             .await
     }
 
     /// 显式指定表存储格式与页大小。
     ///
-    /// Phase 1/2 仅支持 16 KiB（`TABLE_DEFAULT_PAGE_SIZE`）；其他页大小显式报错，
-    /// 不静默回退。后续阶段放开 4/8/32 KiB 时会在此校验支持集合。
+    /// 支持 4/8/16/32 KiB；显式页大小必须与所属 DB 的不可变页大小一致，
+    /// 不静默回退。
     pub async fn create_table_with_options(
         &mut self,
         db: &str,
@@ -837,6 +853,15 @@ impl StorageEngine {
                 .join(",");
             return Err(RegistryError::TableOp(format!(
                 "unsupported page size: {page_size} (supported: {supported} bytes)"
+            )));
+        }
+        let db_page_size = self
+            .registry
+            .db_page_size(db)
+            .ok_or_else(|| RegistryError::DbNotFound(db.to_string()))?;
+        if page_size != db_page_size {
+            return Err(RegistryError::TableOp(format!(
+                "table page_size {page_size} does not match db {db} page_size {db_page_size}"
             )));
         }
         match format {

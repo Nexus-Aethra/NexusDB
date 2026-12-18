@@ -13,7 +13,9 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::meta_cache::MetaCache;
-use crate::types::{CHUNKS_PER_BLOCK, PAGES_PER_CHUNK, PageKey, PidLocation};
+use crate::types::{
+    CHUNKS_PER_BLOCK, PID_ALIVE, PageKey, PidLocation, pages_per_chunk_for, pid_page_size,
+};
 
 /// chunk 全局索引 = file_id * CHUNKS_PER_BLOCK + chunk_idx.
 fn chunk_index(file_id: u32, chunk_idx: u8) -> usize {
@@ -24,7 +26,7 @@ fn chunk_index(file_id: u32, chunk_idx: u8) -> usize {
 #[derive(Debug, Default)]
 pub struct ChunkLiveness {
     /// 索引 = file_id * CHUNKS_PER_BLOCK + chunk_idx, 值 = 活页数. 懒扩容.
-    live: Vec<u8>,
+    live: Vec<u16>,
     /// 按 file_id 聚合: 活跃 (live > 0) chunk 数.
     block_active: Vec<u16>,
     /// 活跃 chunk 总数 (live > 0), O(1) 查询 (GC 债务判据).
@@ -32,7 +34,9 @@ pub struct ChunkLiveness {
     /// per-chunk vpid 槽索引: 槽 → vpid (EMPTY_VPID = 空).
     /// 只对"有活页的 chunk"建表 (live 归零即移除), 避免稀疏 file_id 下
     /// 512B/chunk 的稠密数组膨胀. 供 compact 判活布局点查, 不再全扫 meta.
-    vpid_slots: HashMap<usize, [u64; PAGES_PER_CHUNK]>,
+    vpid_slots: HashMap<usize, Vec<u64>>,
+    /// Runtime page size for each chunk that currently has live pages.
+    chunk_page_sizes: HashMap<usize, u16>,
     /// 全死且 meta 已确认落盘的 chunk (可复用).
     free_chunks: Vec<PageKey>,
     /// free_chunks 的成员索引 (避免 O(k²) Vec::contains).
@@ -55,19 +59,24 @@ impl ChunkLiveness {
     pub fn on_page_alloc(&mut self, pid: PidLocation, vpid: u64) {
         let idx = chunk_index(pid.file_id(), pid.chunk_idx());
         self.ensure_capacity(idx + 1);
+        let page_size = pid_page_size(&pid);
+        let capacity = pages_per_chunk_for(page_size);
         let slot = pid.page_idx() as usize;
-        if slot < PAGES_PER_CHUNK {
-            let slots = self
-                .vpid_slots
-                .entry(idx)
-                .or_insert([Self::EMPTY_VPID; PAGES_PER_CHUNK]);
-            slots[slot] = vpid;
-        }
+        assert!(slot < capacity, "page slot outside runtime chunk capacity");
         if self.live[idx] == 0 {
+            self.chunk_page_sizes.insert(idx, page_size as u16);
             self.block_active[pid.file_id() as usize] += 1;
             self.live_chunk_count += 1;
+        } else {
+            debug_assert_eq!(self.chunk_page_sizes.get(&idx), Some(&(page_size as u16)));
         }
-        debug_assert!((self.live[idx] as usize) < PAGES_PER_CHUNK);
+        let slots = self
+            .vpid_slots
+            .entry(idx)
+            .or_insert_with(|| vec![Self::EMPTY_VPID; capacity]);
+        debug_assert_eq!(slots.len(), capacity);
+        slots[slot] = vpid;
+        debug_assert!((self.live[idx] as usize) < capacity);
         self.live[idx] = self.live[idx].saturating_add(1);
     }
 
@@ -81,8 +90,9 @@ impl ChunkLiveness {
             return; // 防御: 统计缺失时宁可少回收
         }
         let slot = pid.page_idx() as usize;
+        let capacity = pages_per_chunk_for(pid_page_size(&pid));
         if let Some(slots) = self.vpid_slots.get_mut(&idx)
-            && slot < PAGES_PER_CHUNK
+            && slot < capacity
         {
             slots[slot] = Self::EMPTY_VPID;
         }
@@ -92,6 +102,7 @@ impl ChunkLiveness {
             self.block_active[f] = self.block_active[f].saturating_sub(1);
             self.live_chunk_count = self.live_chunk_count.saturating_sub(1);
             self.vpid_slots.remove(&idx); // 无活页 → 索引不再需要
+            self.chunk_page_sizes.remove(&idx);
         }
     }
 
@@ -102,12 +113,15 @@ impl ChunkLiveness {
         self.block_active.clear();
         self.live_chunk_count = 0;
         self.vpid_slots.clear();
+        self.chunk_page_sizes.clear();
         self.free_chunks.clear();
         self.free_set.clear();
         self.pending_free.clear();
         self.pending_set.clear();
         for vpid in 0..meta.len() as u64 {
-            if let Some(pid) = meta.peek(vpid) {
+            if let Some(pid) = meta.peek(vpid)
+                && pid.flags() & PID_ALIVE != 0
+            {
                 self.on_page_alloc(pid, vpid);
             }
         }
@@ -121,10 +135,13 @@ impl ChunkLiveness {
         threshold: u8,
         exclude: &dyn Fn(PageKey) -> bool,
     ) -> Option<(PageKey, PageKey)> {
-        let mut best: Option<(usize, u8)> = None; // (idx, live)
-        let mut second: Option<(usize, u8)> = None;
-        for (idx, &l) in self.live.iter().enumerate() {
-            if l == 0 || l >= threshold {
+        // Compact only between chunks with the same runtime page size. Keep
+        // the two smallest live counts per size, then choose the size with the
+        // most attractive pair.
+        let mut best: HashMap<u16, (usize, u16)> = HashMap::new();
+        let mut second: HashMap<u16, (usize, u16)> = HashMap::new();
+        for (idx, &live) in self.live.iter().enumerate() {
+            if live == 0 || live >= threshold as u16 {
                 continue;
             }
             let key = PageKey {
@@ -134,29 +151,46 @@ impl ChunkLiveness {
             if exclude(key) {
                 continue;
             }
-            match best {
-                None => best = Some((idx, l)),
-                Some((_, bl)) if l < bl => {
-                    second = best;
-                    best = Some((idx, l));
+            let Some(&page_size) = self.chunk_page_sizes.get(&idx) else {
+                continue;
+            };
+            match best.get(&page_size).copied() {
+                None => {
+                    best.insert(page_size, (idx, live));
                 }
-                _ => match second {
-                    None => second = Some((idx, l)),
-                    Some((_, sl)) if l < sl => second = Some((idx, l)),
+                Some((_, best_live)) if live < best_live => {
+                    second.insert(page_size, best.insert(page_size, (idx, live)).unwrap());
+                }
+                _ => match second.get(&page_size).copied() {
+                    None => {
+                        second.insert(page_size, (idx, live));
+                    }
+                    Some((_, second_live)) if live < second_live => {
+                        second.insert(page_size, (idx, live));
+                    }
                     _ => {}
                 },
             }
-        }
-        let (a_idx, a_live) = best?;
-        let (b_idx, b_live) = second?;
-        if (a_live as usize) + (b_live as usize) > PAGES_PER_CHUNK {
-            return None;
         }
         let key_of = |idx: usize| PageKey {
             file_id: (idx / CHUNKS_PER_BLOCK) as u32,
             chunk_idx: (idx % CHUNKS_PER_BLOCK) as u8,
         };
-        // dst = live 较大者 (b), src = live 较小者 (a): 搬运字节最少
+        let mut chosen: Option<(u16, usize, u16, usize, u16)> = None;
+        for (&page_size, &(a_idx, a_live)) in &best {
+            let Some(&(b_idx, b_live)) = second.get(&page_size) else {
+                continue;
+            };
+            let capacity = pages_per_chunk_for(page_size as usize) as u16;
+            if a_live + b_live > capacity {
+                continue;
+            }
+            if chosen.is_none_or(|(_, _, al, _, bl)| a_live + b_live < al + bl) {
+                chosen = Some((page_size, a_idx, a_live, b_idx, b_live));
+            }
+        }
+        let (_, a_idx, _, b_idx, _) = chosen?;
+        // dst = live 较大者, src = live 较小者: 搬运字节最少.
         Some((key_of(b_idx), key_of(a_idx)))
     }
 
@@ -199,9 +233,8 @@ impl ChunkLiveness {
     ) -> Option<PageKey> {
         let start = file_id as usize * CHUNKS_PER_BLOCK;
         let end = (start + CHUNKS_PER_BLOCK).min(self.live.len());
-        let mut best: Option<(PageKey, u8)> = None;
-        for idx in start..end {
-            let l = self.live[idx];
+        let mut best: Option<(PageKey, u16)> = None;
+        for (idx, &l) in self.live.iter().enumerate().take(end).skip(start) {
             if l == 0 {
                 continue;
             }
@@ -224,11 +257,20 @@ impl ChunkLiveness {
     /// ⭐ B-drain: 选能容纳 need 个活页的 dst chunk (死槽充足且自身有活页,
     /// live 最小优先 — 同时推进 dst 自身的密实度). 无宿主 → None
     /// (caller 兑底开 bump 新 chunk).
-    pub fn pick_dst_for(&self, need: usize, exclude: &dyn Fn(PageKey) -> bool) -> Option<PageKey> {
-        let mut best: Option<(PageKey, u8)> = None;
-        for (idx, &l) in self.live.iter().enumerate() {
-            if l == 0 || (l as usize) + need > PAGES_PER_CHUNK {
-                continue; // 全死/未分配不作宿主 (死槽容量不足也跳过)
+    pub fn pick_dst_for_page_size(
+        &self,
+        page_size: usize,
+        need: usize,
+        exclude: &dyn Fn(PageKey) -> bool,
+    ) -> Option<PageKey> {
+        let mut best: Option<(PageKey, u16)> = None;
+        let capacity = pages_per_chunk_for(page_size);
+        for (idx, &live) in self.live.iter().enumerate() {
+            if live == 0
+                || live as usize + need > capacity
+                || self.chunk_page_sizes.get(&idx) != Some(&(page_size as u16))
+            {
+                continue;
             }
             let key = PageKey {
                 file_id: (idx / CHUNKS_PER_BLOCK) as u32,
@@ -238,12 +280,19 @@ impl ChunkLiveness {
                 continue;
             }
             match best {
-                None => best = Some((key, l)),
-                Some((_, bl)) if l < bl => best = Some((key, l)),
+                None => best = Some((key, live)),
+                Some((_, best_live)) if live < best_live => best = Some((key, live)),
                 _ => {}
             }
         }
-        best.map(|(k, _)| k)
+        best.map(|(key, _)| key)
+    }
+
+    /// Runtime page size for a live chunk.
+    pub fn chunk_page_size(&self, key: PageKey) -> Option<u16> {
+        self.chunk_page_sizes
+            .get(&chunk_index(key.file_id, key.chunk_idx))
+            .copied()
     }
 
     /// ⭐ G4: 收割自然死光的 chunk (live==0 但从未经 compact 释放).
@@ -367,6 +416,7 @@ impl ChunkLiveness {
         for idx in start..(start + CHUNKS_PER_BLOCK).min(self.live.len()) {
             self.live[idx] = 0;
             self.vpid_slots.remove(&idx);
+            self.chunk_page_sizes.remove(&idx);
         }
         if let Some(a) = self.block_active.get_mut(file_id as usize) {
             *a = 0;
@@ -374,9 +424,10 @@ impl ChunkLiveness {
     }
 
     /// 指定 chunk 的 vpid 槽索引 (槽 → vpid; EMPTY_VPID = 空). 越界 → None.
-    pub fn vpid_slots(&self, key: PageKey) -> Option<&[u64; PAGES_PER_CHUNK]> {
+    pub fn vpid_slots(&self, key: PageKey) -> Option<&[u64]> {
         self.vpid_slots
             .get(&chunk_index(key.file_id, key.chunk_idx))
+            .map(|v| v.as_slice())
     }
 
     /// 活跃 chunk 数 (live > 0), O(1).
@@ -390,7 +441,7 @@ impl ChunkLiveness {
     }
 
     /// 查询: 指定 chunk 的活页数 (越界 = 0).
-    pub fn live_pages(&self, key: PageKey) -> u8 {
+    pub fn live_pages(&self, key: PageKey) -> u16 {
         self.live
             .get(chunk_index(key.file_id, key.chunk_idx))
             .copied()
@@ -421,7 +472,7 @@ impl ChunkLiveness {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::PID_ALIVE;
+    use crate::types::{PAGE_SIZE, PID_ALIVE};
 
     fn pid(file_id: u32, chunk_idx: u8, page_idx: u16) -> PidLocation {
         PidLocation {
@@ -617,14 +668,14 @@ mod tests {
         );
         // dst 容量: need=40 → 需 live <= 24 的宿主 → chunk(0,3) live=5 最小
         assert_eq!(
-            lv.pick_dst_for(40, &|_| false),
+            lv.pick_dst_for_page_size(PAGE_SIZE, 40, &|_| false),
             Some(PageKey {
                 file_id: 0,
                 chunk_idx: 3
             })
         );
         // need=60 → 无宿主 (5+60 / 10+60 / 40+60 均 > 64)
-        assert_eq!(lv.pick_dst_for(60, &|_| false), None);
+        assert_eq!(lv.pick_dst_for_page_size(PAGE_SIZE, 60, &|_| false), None);
     }
 
     #[test]

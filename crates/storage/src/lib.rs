@@ -41,8 +41,8 @@ pub mod handle_table;
 pub mod index_bloom;
 pub mod keyspace;
 pub mod leaf_cache;
-pub mod meta_cache;
 pub mod memory_manager;
+pub mod meta_cache;
 pub mod meta_log;
 pub mod meta_page;
 pub mod overflow;
@@ -78,7 +78,7 @@ pub use alloc::{FreePageQueue, PidAllocator, VpidAllocator};
 pub use db_name_resolver::{DbNameResolver, RESOLVER_HEADER_SIZE, ResolverError};
 pub use engine::{OpenOptions, StorageEngine, StorageError};
 pub use meta_cache::{META_WINDOW_SIZE, MetaCache, SLOTS_PER_WINDOW};
-pub use meta_page::{MetaError, MetaPage};
+pub use meta_page::{DB_ENTRY_LEGACY_LEN, DB_ENTRY_V2_LEN, DbEntry, MetaError, MetaPage};
 pub use overflow::{
     INLINE_LIMIT, MAX_INDEX_ENTRIES, MAX_OVERFLOW_VALUE, encode_descriptor, is_indirect,
     needs_overflow,
@@ -91,8 +91,11 @@ pub use table_directory::{
 pub use types::{
     BLOCK_SIZE, CHUNK_SIZE, CHUNKS_PER_BLOCK, DbId, INDEX_COUNT, INDEX_SIZE, IoBackend,
     IoBackendConfig, MATE_CACHE_SIZE, META_PID, META_VPID, PAGE_SIZE, PAGES_PER_CHUNK, PID_ALIVE,
-    PID_DIRTY, PID_IN_TXN, PageKey, PidLocation, SLOTS_PER_INDEX, VpidLogEntry, offset_to_pid,
-    pid_to_chunk_offset, pid_to_offset,
+    PID_DIRTY, PID_FREED, PID_IN_TXN, PID_SIZE_4K, PID_SIZE_8K, PID_SIZE_16K, PID_SIZE_32K,
+    PID_SIZE_MASK, PID_SIZE_SHIFT, PageKey, PidLocation, SLOTS_PER_INDEX, VpidLogEntry,
+    is_supported_page_size, offset_to_pid, offset_to_pid_sized, pages_per_chunk_for,
+    pid_page_idx_checked, pid_page_size, pid_size_code, pid_to_chunk_offset, pid_to_offset,
+    pid_with_page_size,
 };
 
 /// 🆕 test_support: 让 integration test 访问 crate 内部状态.

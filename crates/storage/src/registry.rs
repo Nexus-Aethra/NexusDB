@@ -88,6 +88,8 @@ impl From<page::PageError> for RegistryError {
 #[derive(Debug)]
 pub struct DbHandle {
     pub name: String,
+    /// Immutable page size selected when this db was created.
+    pub page_size: u16,
     pub table_dir: TableDirectory,
     /// `table_name → table_root_vpid` 缓存镜像. 永远与 table_dir BTree 一致.
     pub(crate) tables: HashMap<String, Vpid>,
@@ -109,8 +111,9 @@ impl DbHandle {
     ) -> Result<Vpid, RegistryError> {
         let vpid = self.table_dir.create_table(pager, name).await?;
         self.tables.insert(name.to_string(), vpid);
-        self.table_entries
-            .insert(name.to_string(), TableEntry::legacy(vpid));
+        let mut entry = TableEntry::legacy(vpid);
+        entry.page_size = self.page_size;
+        self.table_entries.insert(name.to_string(), entry);
         Ok(vpid)
     }
 
@@ -126,10 +129,8 @@ impl DbHandle {
             .create_table_segment(pager, name, page_size)
             .await?;
         self.tables.insert(name.to_string(), vpid);
-        self.table_entries.insert(
-            name.to_string(),
-            TableEntry::segment(vpid, page_size),
-        );
+        self.table_entries
+            .insert(name.to_string(), TableEntry::segment(vpid, page_size));
         Ok(vpid)
     }
 
@@ -158,8 +159,9 @@ impl DbHandle {
         if let Some(e) = self.table_entries.get_mut(name) {
             e.root_vpid = new_root_vpid;
         } else {
-            self.table_entries
-                .insert(name.to_string(), TableEntry::legacy(new_root_vpid));
+            let mut entry = TableEntry::legacy(new_root_vpid);
+            entry.page_size = self.page_size;
+            self.table_entries.insert(name.to_string(), entry);
         }
     }
 
@@ -180,7 +182,8 @@ impl DbHandle {
             return Ok(Some(*e));
         }
         if let Some(&v) = self.tables.get(name) {
-            let e = TableEntry::legacy(v);
+            let mut e = TableEntry::legacy(v);
+            e.page_size = self.page_size;
             self.table_entries.insert(name.to_string(), e);
             return Ok(Some(e));
         }
@@ -263,18 +266,27 @@ impl DbRegistry {
     pub async fn load(pager: &mut Pager) -> Result<Self, RegistryError> {
         // 1. 读 MetaPage
         let meta_page_bytes = pager.read(META_VPID).await?;
-        let meta = MetaPage::load(&*meta_page_bytes)?;
+        let meta = MetaPage::load(&meta_page_bytes)?;
 
         // 2. 对每个 db, 打开 TableDirectory
         let mut dbs = HashMap::new();
-        for (db_name, table_dir_root) in meta.list_dbs() {
-            let table_dir = TableDirectory::open(table_dir_root, pager).await?;
+        for (db_name, db_entry) in meta.list_db_entries() {
+            let table_dir = TableDirectory::open(db_entry.root_vpid, pager).await?;
+            if table_dir.page_size != db_entry.page_size {
+                return Err(RegistryError::TableOp(format!(
+                    "db {db_name} metadata page_size {} differs from table directory page size {}",
+                    db_entry.page_size, table_dir.page_size
+                )));
+            }
             // 3. 读 TableDirectory BTree, 填 tables 缓存
             let table_names = table_dir.list_tables(pager).await?;
             let mut tables = HashMap::new();
             let mut table_entries = HashMap::new();
             for t in &table_names {
-                if let Some(e) = table_dir.get_table_entry(pager, t).await? {
+                if let Some(mut e) = table_dir.get_table_entry(pager, t).await? {
+                    if e.format == crate::table_directory::TABLE_FORMAT_LEGACY {
+                        e.page_size = db_entry.page_size;
+                    }
                     tables.insert(t.clone(), e.root_vpid);
                     table_entries.insert(t.clone(), e);
                 }
@@ -283,6 +295,7 @@ impl DbRegistry {
                 db_name.clone(),
                 DbHandle {
                     name: db_name,
+                    page_size: db_entry.page_size,
                     table_dir,
                     tables,
                     table_entries,
@@ -302,16 +315,28 @@ impl DbRegistry {
     /// 4. 写 HashMap: 插入新 DbHandle
     /// 5. flush MetaPage (走 PageWriteBatch)
     pub async fn create_db(&mut self, pager: &mut Pager, name: &str) -> Result<(), RegistryError> {
+        self.create_db_with_page_size(pager, name, crate::types::PAGE_SIZE as u16)
+            .await
+    }
+
+    /// Create a db with an explicit immutable index-page size.
+    pub async fn create_db_with_page_size(
+        &mut self,
+        pager: &mut Pager,
+        name: &str,
+        page_size: u16,
+    ) -> Result<(), RegistryError> {
         if self.dbs.contains_key(name) {
             return Err(RegistryError::DbAlreadyExists(name.to_string()));
         }
 
         // 1. 创建新 TableDirectory
-        let table_dir = TableDirectory::create_new(pager).await?;
+        let table_dir = TableDirectory::create_new(pager, page_size).await?;
         let table_dir_root = table_dir.root_vpid;
 
         // 2. 写 MetaPage 内存镜像
-        self.meta.add_db(name, table_dir_root)?;
+        self.meta
+            .add_db_with_page_size(name, table_dir_root, page_size)?;
 
         // 3. flush MetaPage 落盘 (走 PageWriteBatch)
         let meta_page_bytes = self.meta.flush();
@@ -322,6 +347,7 @@ impl DbRegistry {
             name.to_string(),
             DbHandle {
                 name: name.to_string(),
+                page_size,
                 table_dir,
                 tables: HashMap::new(),
                 table_entries: HashMap::new(),
@@ -353,6 +379,11 @@ impl DbRegistry {
         self.dbs
             .get_mut(name)
             .ok_or_else(|| RegistryError::DbNotFound(name.to_string()))
+    }
+
+    /// Immutable page size for a db.
+    pub fn db_page_size(&self, name: &str) -> Option<u16> {
+        self.dbs.get(name).map(|db| db.page_size)
     }
 
     /// 列出所有 db (按 name 升序).
@@ -463,8 +494,8 @@ pub async fn table_put(
     // its old-value inspection and leaf update into one PageIndex load / item
     // scan.  Overflow values retain the conservative path below because their
     // new chain must be allocated asynchronously after inspecting the old one.
-    if !overflow::needs_overflow(key.len(), value.len()) {
-        let old_desc = leaf_update_with(&mut *leaf_bytes, key, value, |old| {
+    if !overflow::needs_overflow_for_page(leaf_bytes.len(), key.len(), value.len()) {
+        let old_desc = leaf_update_with(&mut leaf_bytes, key, value, |old| {
             if overflow::is_indirect(old) {
                 let descriptor: [u8; overflow::DESCRIPTOR_LEN] =
                     old.try_into().expect("13B descriptor");
@@ -513,17 +544,18 @@ pub async fn table_put(
 
     // 3. 编码 stored value: 大 value → 溢出链 + 13B 描述符
     let descriptor;
-    let stored: &[u8] = if overflow::needs_overflow(key.len(), value.len()) {
-        descriptor = overflow::write_overflow(pager, value).await?;
-        &descriptor
-    } else {
-        value
-    };
+    let stored: &[u8] =
+        if overflow::needs_overflow_for_page(leaf_bytes.len(), key.len(), value.len()) {
+            descriptor = overflow::write_overflow(pager, value).await?;
+            &descriptor
+        } else {
+            value
+        };
 
     // 4. 提交 leaf item; 失败时回滚新溢出链 (防泄漏: 新链无人引用)
     let commit: Result<Option<Vpid>, crate::btree::BTreeError> = if old_desc.is_some() {
         // 已存在: 原地 leaf_update + 写回 (无第二次 travel)
-        match leaf_update(&mut *leaf_bytes, key, stored) {
+        match leaf_update(&mut leaf_bytes, key, stored) {
             Ok(_) => {
                 let mut batch = pager.new_write_batch();
                 batch.add(leaf_vpid, leaf_bytes);
@@ -782,9 +814,11 @@ pub async fn table_put_many(
             cur = Some((g, b, false));
         }
 
-        // 编码 stored (大 value → 溢出链)
+        // 编码 stored (大 value → 溢出链);阈值随当前 leaf 的运行时页大小变化.
+        let page_size = cur.as_ref().expect("cur filled above").1.len();
         let descriptor;
-        let stored: &[u8] = if overflow::needs_overflow(key.len(), value.len()) {
+        let stored: &[u8] = if overflow::needs_overflow_for_page(page_size, key.len(), value.len())
+        {
             descriptor = overflow::write_overflow(pager, value).await?;
             &descriptor
         } else {

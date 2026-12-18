@@ -14,7 +14,7 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use crate::file_at::FileAt;
-use crate::handle_table::{HandleTable, HANDLE_ALIVE, HANDLE_TOMBSTONE};
+use crate::handle_table::{HANDLE_ALIVE, HANDLE_TOMBSTONE, HandleTable};
 use crate::wal::crc32;
 
 pub const SEGMENT_SIZE: usize = 8 * 1024 * 1024;
@@ -183,7 +183,10 @@ fn build_record(
 
 fn decode_record(bytes: &[u8]) -> io::Result<(RecordHeader, &[u8])> {
     if bytes.len() < RECORD_HEADER_SIZE {
-        return Err(io::Error::new(ErrorKind::InvalidData, "short record header"));
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "short record header",
+        ));
     }
     if bytes[0..4] != REC_MAGIC {
         return Err(io::Error::new(ErrorKind::InvalidData, "bad record magic"));
@@ -324,8 +327,9 @@ impl SegmentStore {
         let active_id = *ids.last().unwrap();
         let path = dir.join(seg_file_name(active_id));
         let active_file = OpenOptions::new().read(true).write(true).open(&path)?;
-        let hdr = read_best_header(&active_file)?
-            .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "active segment header invalid"))?;
+        let hdr = read_best_header(&active_file)?.ok_or_else(|| {
+            io::Error::new(ErrorKind::InvalidData, "active segment header invalid")
+        })?;
         let committed_end = hdr.committed_bytes;
         Ok(Self {
             dir: dir.to_path_buf(),
@@ -502,9 +506,9 @@ impl SegmentStore {
                 ));
             }
         } else {
-            let hdr = self.segment_header(loc.segment_id)?.ok_or_else(|| {
-                io::Error::new(ErrorKind::NotFound, "segment not found")
-            })?;
+            let hdr = self
+                .segment_header(loc.segment_id)?
+                .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "segment not found"))?;
             if end > hdr.committed_bytes {
                 return Err(io::Error::new(
                     ErrorKind::UnexpectedEof,
@@ -514,7 +518,8 @@ impl SegmentStore {
         }
         let mut buf = vec![0u8; loc.len as usize];
         if loc.segment_id == self.active_id {
-            self.active_file.read_exact_at(&mut buf, loc.offset as u64)?;
+            self.active_file
+                .read_exact_at(&mut buf, loc.offset as u64)?;
         } else {
             let f = File::open(self.segment_path(loc.segment_id))?;
             f.read_exact_at(&mut buf, loc.offset as u64)?;
@@ -574,14 +579,7 @@ impl SegmentStore {
         payload_crc: bool,
     ) -> io::Result<RecordLoc> {
         if value.len() <= MAX_INLINE_PAYLOAD {
-            return self.append_record(
-                REC_KIND_VALUE,
-                data_id,
-                txn_id,
-                seq,
-                value,
-                payload_crc,
-            );
+            return self.append_record(REC_KIND_VALUE, data_id, txn_id, seq, value, payload_crc);
         }
         let mut locs = Vec::new();
         for chunk in value.chunks(MAX_INLINE_PAYLOAD) {
@@ -857,7 +855,10 @@ pub fn list_segment_ids(dir: &Path) -> io::Result<Vec<u32>> {
         let ent = ent?;
         let name = ent.file_name();
         let Some(name) = name.to_str() else { continue };
-        let Some(rest) = name.strip_prefix("seg_").and_then(|s| s.strip_suffix(".dat")) else {
+        let Some(rest) = name
+            .strip_prefix("seg_")
+            .and_then(|s| s.strip_suffix(".dat"))
+        else {
             continue;
         };
         if let Ok(id) = rest.parse::<u32>() {
@@ -886,21 +887,14 @@ mod tests {
     use super::*;
 
     fn payload(seed: u8, len: usize) -> Vec<u8> {
-        (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect()
+        (0..len)
+            .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+            .collect()
     }
 
     #[test]
     fn record_roundtrip_and_crc() {
-        let rec = build_record(
-            REC_KIND_VALUE,
-            7,
-            0,
-            1,
-            1,
-            b"hello",
-            true,
-        )
-        .unwrap();
+        let rec = build_record(REC_KIND_VALUE, 7, 0, 1, 1, b"hello", true).unwrap();
         let (hdr, payload) = decode_record(&rec).unwrap();
         assert_eq!(hdr.kind, REC_KIND_VALUE);
         assert_eq!(hdr.data_id, 7);
@@ -973,7 +967,9 @@ mod tests {
         let mut locs = Vec::new();
         for i in 0..8u64 {
             let id = handles.alloc().unwrap();
-            let loc = s.write_value(id, 0, i + 1, &payload(i as u8, 2048), false).unwrap();
+            let loc = s
+                .write_value(id, 0, i + 1, &payload(i as u8, 2048), false)
+                .unwrap();
             handles.put(id, loc, i + 1).unwrap();
             locs.push((id, loc));
         }
@@ -990,7 +986,10 @@ mod tests {
         }
         let stats = s.gc(&mut handles).unwrap();
         assert!(stats.segments_compacted >= 1 || stats.segments_removed >= 1);
-        assert!(!list_segment_ids(&dir).unwrap().contains(&1), "segment 1 reclaimed");
+        assert!(
+            !list_segment_ids(&dir).unwrap().contains(&1),
+            "segment 1 reclaimed"
+        );
         let got = s
             .read_kind_value(handles.lookup(locs[0].0).unwrap().unwrap().loc())
             .unwrap()

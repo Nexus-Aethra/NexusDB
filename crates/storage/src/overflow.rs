@@ -59,6 +59,18 @@ pub fn needs_overflow(key_len: usize, value_len: usize) -> bool {
     key_len + value_len > INLINE_LIMIT
 }
 
+/// Page-size-aware inline limit. Small index pages must still be able to hold
+/// at least two items so a full leaf can split instead of failing with
+/// `SplitTooFew(1)`; larger values use the existing overflow chain.
+pub fn needs_overflow_for_page(page_size: usize, key_len: usize, value_len: usize) -> bool {
+    let inline_limit = match page_size {
+        0..=4096 => 1536,
+        4097..=8192 => 3584,
+        _ => INLINE_LIMIT,
+    };
+    key_len + value_len > inline_limit
+}
+
 /// stored value 是否为间接描述符.
 pub fn is_indirect(stored: &[u8]) -> bool {
     stored.len() == DESCRIPTOR_LEN && stored[0] == INDIRECT_MARKER
@@ -166,8 +178,8 @@ pub async fn write_overflow(pager: &mut Pager, value: &[u8]) -> io::Result<[u8; 
 pub const MAX_INDEX_ENTRIES: usize = (PAGE_SIZE - PAGE_HEADER_SIZE - 2) / 8;
 
 /// 解析 index 页里的数据页 vpid 列表.
-fn parse_index_page(idx_page: &[u8; PAGE_SIZE]) -> io::Result<Vec<u64>> {
-    if page::page_type(&idx_page[..]) != PageType::OverflowIndex {
+fn parse_index_page(idx_page: &[u8]) -> io::Result<Vec<u64>> {
+    if page::page_type(idx_page) != PageType::OverflowIndex {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "overflow head page is not OverflowIndex",
@@ -181,12 +193,11 @@ fn parse_index_page(idx_page: &[u8; PAGE_SIZE]) -> io::Result<Vec<u64>> {
     // ⚠️ 磁盘数据不可信: 损坏页的 count 可能是任意 u16 (最大 65535), 而页只能装
     // 2042 项。旧实现直接按 count 切片取 8 字节 → 越界 panic (slice index out of
     // range), 把"数据损坏"变成"进程崩溃". 必须先验容量再返回 InvalidData.
-    if count > MAX_INDEX_ENTRIES {
+    let capacity = idx_page.len().saturating_sub(PAGE_HEADER_SIZE + 2) / 8;
+    if count > capacity {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!(
-                "overflow index page corrupt: count={count} exceeds capacity {MAX_INDEX_ENTRIES}"
-            ),
+            format!("overflow index page corrupt: count={count} exceeds capacity {capacity}"),
         ));
     }
     let mut vpids = Vec::with_capacity(count);
@@ -321,6 +332,18 @@ mod tests {
         assert!(!is_indirect(&[0u8; 12]));
         assert!(!is_indirect(&[0u8; 14]));
         assert!(decode_descriptor(b"\x01raw-value").is_none());
+    }
+
+    #[test]
+    fn page_size_aware_threshold_boundary() {
+        assert!(!needs_overflow_for_page(4096, 20, 1500));
+        assert!(needs_overflow_for_page(4096, 20, 1600));
+        assert!(!needs_overflow_for_page(8192, 20, 3500));
+        assert!(needs_overflow_for_page(8192, 20, 3600));
+        assert_eq!(
+            needs_overflow_for_page(16384, 1024, INLINE_LIMIT - 1024),
+            needs_overflow(1024, INLINE_LIMIT - 1024)
+        );
     }
 
     #[test]

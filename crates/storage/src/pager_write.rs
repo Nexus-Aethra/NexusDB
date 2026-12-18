@@ -8,7 +8,9 @@ use std::io;
 use crate::meta_page::{META_PID, META_VPID};
 use crate::page_pool;
 use crate::pager::{Pager, next_bump_chunk};
-use crate::types::{CHUNK_SIZE, PAGE_SIZE, PageKey, PidLocation};
+use crate::types::{
+    CHUNK_SIZE, PAGE_SIZE, PageKey, PidLocation, is_supported_page_size, pid_page_size,
+};
 
 pub struct PageWriteBatch {
     /// 待提交 (vpid, page_data)
@@ -58,6 +60,13 @@ impl PageWriteBatch {
     pub async fn submit(self, pager: &mut Pager) -> io::Result<Vec<(u64, PidLocation)>> {
         let mut mappings = Vec::with_capacity(self.pages.len());
         for (vpid, data) in self.pages {
+            let page_size = data.len();
+            if !is_supported_page_size(page_size) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unsupported page size in write batch: {page_size}"),
+                ));
+            }
             // 1. 分配 pid
             //    ⭐ META_VPID 例外: 始终用 META_PID (MetaPage 必须在固定位置)
             //
@@ -73,9 +82,16 @@ impl PageWriteBatch {
             // 旧实现先记旧页死/新页活, 若驻留兜底读盘失败提前返回, meta 仍
             // 指向旧页而活性已减到 0 → 仍被引用的 chunk 可能被回收复用.
             let (pid, replaced, new_page) = if vpid == META_VPID {
+                if page_size != PAGE_SIZE {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("MetaPage must remain {PAGE_SIZE} bytes, got {page_size}"),
+                    ));
+                }
                 // MetaPage 固定位置覆盖, 首写计一次活 (延后到写入成功)
                 (META_PID, None, pager.meta.read(META_VPID).is_none())
             } else if let Some(old_pid) = pager.meta.read(vpid)
+                && pid_page_size(&old_pid) == page_size
                 && pager
                     .nowchunks
                     .peek_chunk(PageKey {
@@ -90,7 +106,7 @@ impl PageWriteBatch {
                 // COW: alloc 新 pid
                 let old_pid_opt = pager.meta.read(vpid);
                 let new_pid = loop {
-                    if let Some(p) = pager.pid_alloc.alloc() {
+                    if let Some(p) = pager.pid_alloc.alloc_for_page_size(page_size) {
                         break p;
                     }
                     // chunk 满: rotate. ⭐ G3: 优先复用 free chunk (compact
@@ -99,7 +115,7 @@ impl PageWriteBatch {
                     // 驻留兜底不得加载旧死页).
                     let (next_file, next_chunk) =
                         if let Some(free) = pager.liveness.pop_free_chunk() {
-                            pager.nowchunks.insert_empty(free);
+                            pager.nowchunks.insert_empty(free, page_size);
                             pager.on_reused_chunk = true;
                             (free.file_id, free.chunk_idx)
                         } else {
@@ -108,7 +124,9 @@ impl PageWriteBatch {
                             pager.on_reused_chunk = false;
                             t
                         };
-                    pager.pid_alloc.rotate_to(next_file, next_chunk);
+                    pager
+                        .pid_alloc
+                        .rotate_to_for_page_size(page_size, next_file, next_chunk);
                 };
                 // 新 vpid 或覆盖旧页: 都是分配到新 pid, 需要计新页活
                 (new_pid, old_pid_opt, true)
@@ -167,7 +185,7 @@ impl PageWriteBatch {
                         Err(e) => return Err(e),
                     }
                 };
-                pager.nowchunks.load_full_view(key, bytes);
+                pager.nowchunks.load_full_view(key, bytes, page_size);
             }
             pager
                 .nowchunks
@@ -176,13 +194,13 @@ impl PageWriteBatch {
                 .nowchunks
                 .peek_chunk(key)
                 .expect("page was just written into nowchunks");
-            let page_off = page_idx as usize * PAGE_SIZE;
+            let page_off = page_idx as usize * page_size;
             // PageCache is read-admitted.  Updating only an already-hot page
             // preserves coherence without copying every cold random write.
             pager.chunk_list.refresh_page_if_present(
                 key,
                 page_idx,
-                &chunk[page_off..page_off + PAGE_SIZE],
+                &chunk[page_off..page_off + page_size],
             );
             // ⭐ 热路径优化: page 字节已 memcpy 进 nowchunks, Box 归还页池
             // (闭合 page_pool 循环: read alloc → submit 消费 → recycle).

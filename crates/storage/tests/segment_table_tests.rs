@@ -182,10 +182,7 @@ fn segment_persist_reopen_and_tombstone_purge() {
             .unwrap();
         for i in 0..50u32 {
             let k = format!("k{i:03}");
-            let got = e2
-                .table_get("db1", "t1", k.as_bytes())
-                .await
-                .unwrap();
+            let got = e2.table_get("db1", "t1", k.as_bytes()).await.unwrap();
             if i == 5 {
                 assert_eq!(got, None, "deleted key stays deleted after reopen");
             } else {
@@ -207,7 +204,8 @@ fn segment_persist_reopen_and_tombstone_purge() {
         e2.table_put("db1", "t1", b"new-key", b"nv").await.unwrap();
         let (_, free_after, _) = e2.segment_stats("db1").await.unwrap();
         assert_eq!(
-            free_after, free_before - 1,
+            free_after,
+            free_before - 1,
             "new key should reuse freed data_id"
         );
         e2.flush().await.unwrap();
@@ -250,10 +248,7 @@ fn segment_wal_v2_crash_recovery() {
             .unwrap();
         for i in 0..30u32 {
             let k = format!("k{i:03}");
-            let got = e2
-                .table_get("db1", "t1", k.as_bytes())
-                .await
-                .unwrap();
+            let got = e2.table_get("db1", "t1", k.as_bytes()).await.unwrap();
             match i {
                 7 => assert_eq!(got, None, "WAL delete replay"),
                 1 => assert_eq!(got.as_deref(), Some(b"updated-via-wal".as_ref())),
@@ -286,13 +281,13 @@ fn segment_gc_drop_cleanup_and_page_size_validation() {
             .unwrap();
         e.create_db("db1").await.unwrap();
 
-        // Phase 1 explicitly rejects non-16KiB page size.
+        // A table cannot override its db's immutable page size.
         let err = e
             .create_segment_table("db1", "t4k", 4096)
             .await
             .unwrap_err();
         assert!(
-            err.to_string().contains("unsupported page size"),
+            err.to_string().contains("does not match db page size"),
             "unexpected error: {err}"
         );
         e.create_segment_table("db1", "t1", 16384).await.unwrap();
@@ -303,14 +298,20 @@ fn segment_gc_drop_cleanup_and_page_size_validation() {
             e.table_put("db1", "t1", b"hot", &big).await.unwrap();
         }
         let (seg_before, _, _) = e.segment_stats("db1").await.unwrap();
-        assert!(seg_before >= 2, "should have rotated segments: {seg_before}");
+        assert!(
+            seg_before >= 2,
+            "should have rotated segments: {seg_before}"
+        );
         let stats = e.compact_segment_store("db1").await.unwrap();
         assert!(
             stats.segments_removed + stats.segments_compacted >= 1,
             "gc should reclaim dead segments: {stats:?}"
         );
         let (seg_after, _, _) = e.segment_stats("db1").await.unwrap();
-        assert!(seg_after < seg_before, "segment count {seg_before} -> {seg_after}");
+        assert!(
+            seg_after < seg_before,
+            "segment count {seg_before} -> {seg_after}"
+        );
         assert_eq!(
             e.table_get("db1", "t1", b"hot").await.unwrap().as_deref(),
             Some(big.as_slice()),

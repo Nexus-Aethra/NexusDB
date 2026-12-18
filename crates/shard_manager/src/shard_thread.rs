@@ -408,7 +408,7 @@ pub(crate) fn drive_async_flush(
                                 file_id: pid.file_id(),
                                 chunk_idx: pid.chunk_idx(),
                             };
-                            match rj.io.read_page(&rj.dir, key, *slot).await {
+                            match rj.io.read_page(&rj.dir, key, *slot, rj.page_size).await {
                                 Ok(bytes) => pages.push((*slot, bytes)),
                                 Err(e) => {
                                     err = Some(e);
@@ -796,13 +796,25 @@ pub(crate) fn shard_thread_main(
                                     crate::request::BatchOp::SetSchemaOp {
                                         db,
                                         table,
-                                        format: Some(format),
+                                        format,
                                         page_size,
                                         ..
-                                    } => {
-                                        let ps = page_size.unwrap_or_else(|| e.default_page_size());
-                                        block_on_io(e.ensure_table_with_options(db, table, *format, ps))
-                                    }
+                                    } => match (*format, *page_size) {
+                                        (None, None) => block_on_io(e.ensure_table(db, table)),
+                                        _ => {
+                                            let fmt =
+                                                format.unwrap_or_else(|| e.default_table_format());
+                                            let ps = match page_size {
+                                                Some(ps) => *ps,
+                                                None => e
+                                                    .db_page_size(db)
+                                                    .unwrap_or_else(|| e.default_page_size()),
+                                            };
+                                            block_on_io(
+                                                e.ensure_table_with_options(db, table, fmt, ps),
+                                            )
+                                        }
+                                    },
                                     crate::request::BatchOp::SegmentStats { .. } => Ok(()),
                                     _ => {
                                         let (db, table, _) = op.locator();
@@ -1520,9 +1532,9 @@ pub(crate) fn shard_thread_main(
                                     limit,
                                     with_rows,
                                 ),
-                                BatchOp::SetSchemaOp { db, table, bytes, .. } => {
-                                    exec_set_schema(e, &db, &table, &bytes)
-                                }
+                                BatchOp::SetSchemaOp {
+                                    db, table, bytes, ..
+                                } => exec_set_schema(e, &db, &table, &bytes),
                                 BatchOp::GetSchemaOp { db, table } => {
                                     exec_get_schema(e, &db, &table)
                                 }
@@ -1741,13 +1753,23 @@ pub(crate) fn shard_thread_main(
                                 crate::request::BatchOp::SetSchemaOp {
                                     db,
                                     table,
-                                    format: Some(format),
+                                    format,
                                     page_size,
                                     ..
-                                } => {
-                                    let ps = page_size.unwrap_or_else(|| e.default_page_size());
-                                    block_on_io(e.ensure_table_with_options(db, table, *format, ps))
-                                }
+                                } => match (*format, *page_size) {
+                                    (None, None) => block_on_io(e.ensure_table(db, table)),
+                                    _ => {
+                                        let fmt =
+                                            format.unwrap_or_else(|| e.default_table_format());
+                                        let ps = match page_size {
+                                            Some(ps) => *ps,
+                                            None => e
+                                                .db_page_size(db)
+                                                .unwrap_or_else(|| e.default_page_size()),
+                                        };
+                                        block_on_io(e.ensure_table_with_options(db, table, fmt, ps))
+                                    }
+                                },
                                 _ => block_on_io(e.ensure_table(db, table)),
                             };
                             if let Err(err) = ensure {
@@ -2069,8 +2091,8 @@ pub(crate) fn handle_request_blocking(
                 Err(err) => Err(ShardErrorKind::from_storage_display(&err)),
             });
         }
-        ShardRequest::CreateDb { db, .. } => {
-            let r = block_on_io(e.create_db(&db));
+        ShardRequest::CreateDb { db, page_size, .. } => {
+            let r = block_on_io(e.create_db_with_page_size(&db, page_size));
             if r.is_ok() && e.wal_mode() != storage::wal::WalMode::Off {
                 let _ = block_on_io(e.flush());
             }
@@ -2098,8 +2120,8 @@ pub(crate) fn handle_request_blocking(
                 Err(kind) => Err(kind),
             });
         }
-        ShardRequest::PrepareCreateDb { db, .. } => {
-            let r = block_on_io(e.create_db(&db));
+        ShardRequest::PrepareCreateDb { db, page_size, .. } => {
+            let r = block_on_io(e.create_db_with_page_size(&db, page_size));
             // ⭐ WAL (F60): DDL 不进 WAL → 立即落盘 (2PC 生产建库路径)
             if r.is_ok() && e.wal_mode() != storage::wal::WalMode::Off {
                 let _ = block_on_io(e.flush());
@@ -2126,7 +2148,10 @@ pub(crate) fn handle_request_blocking(
             let default_format = e.default_table_format();
             let fmt = format.unwrap_or(default_format);
             let default_ps = e.default_page_size();
-            let ps = page_size.unwrap_or(default_ps);
+            let ps = match page_size {
+                Some(ps) => ps,
+                None => e.db_page_size(&db).unwrap_or(default_ps),
+            };
             let r = block_on_io(e.create_table_with_options(&db, &table, fmt, ps));
             // ⭐ WAL (F60): DDL 不进 WAL → 立即落盘 (2PC 生产建表路径)
             if r.is_ok() && e.wal_mode() != storage::wal::WalMode::Off {

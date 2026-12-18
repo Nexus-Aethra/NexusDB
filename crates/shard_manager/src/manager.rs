@@ -47,7 +47,7 @@ pub struct ShardManagerOptions {
     pub wal_mode: storage::wal::WalMode,
     /// Default storage format for tables created on shards (16 KiB index pages).
     pub table_format: storage::TableFormat,
-    /// Default page size for new tables (currently only 16384 is supported).
+    /// Default immutable page size for new dbs/tables (4/8/16/32 KiB).
     pub page_size: u16,
 }
 
@@ -106,6 +106,8 @@ pub struct ShardManager {
     router: Arc<dyn Router>,
     /// num_shards (用于边界检查).
     num_shards: usize,
+    /// Default page size used by `create_db` when none is specified.
+    default_page_size: u16,
     /// ⭐ T14: 2PC 协调器.
     /// 用 `RefCell` 包装, 让 `&self` 方法也能访问 (单线程借用).
     coordinator: std::sync::Mutex<TwoPhaseCoordinator>,
@@ -275,6 +277,7 @@ impl ShardManager {
             threads,
             router,
             num_shards,
+            default_page_size: opts.page_size,
             coordinator: std::sync::Mutex::new(TwoPhaseCoordinator::new()),
             reply_sink: reply_sink_arc,
             reply_bus_set,
@@ -988,8 +991,18 @@ impl ShardManager {
     // ⭐ T14: 2PC 跨 shard 协调
     // =================================================================
 
-    /// **2PC**: 创建 db (跨所有 shard).
+    /// **2PC**: 创建 db (跨所有 shard), using the manager default page size.
     pub fn create_db(&self, db: &str) -> ShardResult<()> {
+        self.create_db_with_page_size(db, self.default_page_size)
+    }
+
+    /// **2PC**: 创建 db with an explicit immutable page size.
+    pub fn create_db_with_page_size(&self, db: &str, page_size: u16) -> ShardResult<()> {
+        if !storage::SUPPORTED_PAGE_SIZES.contains(&page_size) {
+            return Err(ShardError::StorageError(format!(
+                "unsupported page size: {page_size}"
+            )));
+        }
         let num_shards = self.num_shards;
         if num_shards == 0 {
             return Ok(());
@@ -1004,14 +1017,15 @@ impl ShardManager {
 
         // 2. Prepare 阶段: 向所有 shard 发送 PrepareCreateDb
         let mut results: Vec<ShardResponse> = Vec::with_capacity(num_shards);
-        for i in 0..num_shards {
+        for shard in self.shards.iter().take(num_shards) {
             let (tx, fut) = PendingReply::new();
             let req = ShardRequest::PrepareCreateDb {
                 db: db.to_string(),
+                page_size,
                 txn_id,
                 reply: tx,
             };
-            self.shards[i].inbox.push_spin(req);
+            shard.inbox.push_spin(req);
             results.push(block_on_v2(fut));
         }
 
@@ -1046,14 +1060,14 @@ impl ShardManager {
             // 旧实现 `if block_on_v2(fut).is_ok()` 吞掉失败后仍返回 Ok,
             // 客户端以为建库成功, 实际可能只有部分 shard 提交 (不一致状态).
             let mut commit_failed: Option<(usize, String)> = None;
-            for i in 0..num_shards {
+            for (i, shard) in self.shards.iter().take(num_shards).enumerate() {
                 let (tx, fut) = PendingReply::new();
                 let req = ShardRequest::CommitCreateDb {
                     db: db.to_string(),
                     txn_id,
                     reply: tx,
                 };
-                self.shards[i].inbox.push_spin(req);
+                shard.inbox.push_spin(req);
                 match block_on_v2(fut) {
                     Ok(_) => {
                         self.coordinator.lock().unwrap().on_commit_ack(txn_id, i);
@@ -1146,7 +1160,7 @@ impl ShardManager {
         );
 
         let mut results: Vec<ShardResponse> = Vec::with_capacity(num_shards);
-        for i in 0..num_shards {
+        for shard in self.shards.iter().take(num_shards) {
             let (tx, fut) = PendingReply::new();
             let req = ShardRequest::PrepareCreateTable {
                 db: db.to_string(),
@@ -1156,7 +1170,7 @@ impl ShardManager {
                 txn_id,
                 reply: tx,
             };
-            self.shards[i].inbox.push_spin(req);
+            shard.inbox.push_spin(req);
             results.push(block_on_v2(fut));
         }
 
@@ -1186,7 +1200,7 @@ impl ShardManager {
 
         if all_ok {
             let mut commit_failed: Option<(usize, String)> = None;
-            for i in 0..num_shards {
+            for (i, shard) in self.shards.iter().take(num_shards).enumerate() {
                 let (tx, fut) = PendingReply::new();
                 let req = ShardRequest::CommitCreateTable {
                     db: db.to_string(),
@@ -1194,7 +1208,7 @@ impl ShardManager {
                     txn_id,
                     reply: tx,
                 };
-                self.shards[i].inbox.push_spin(req);
+                shard.inbox.push_spin(req);
                 // ⭐ 审计新 P1-13: commit 失败显式报错 (勿静默 Ok)
                 match block_on_v2(fut) {
                     Ok(_) => {
@@ -1245,8 +1259,23 @@ impl ShardManager {
     // ⭐ T15: 异步 2PC API
     // =================================================================
 
-    /// 异步 2PC create_db.
+    /// 异步 2PC create_db, using the manager default page size.
     pub async fn create_db_async(&self, db: &str) -> ShardResult<()> {
+        self.create_db_async_with_page_size(db, self.default_page_size)
+            .await
+    }
+
+    /// 异步 2PC create_db with an explicit immutable page size.
+    pub async fn create_db_async_with_page_size(
+        &self,
+        db: &str,
+        page_size: u16,
+    ) -> ShardResult<()> {
+        if !storage::SUPPORTED_PAGE_SIZES.contains(&page_size) {
+            return Err(ShardError::StorageError(format!(
+                "unsupported page size: {page_size}"
+            )));
+        }
         let num_shards = self.num_shards;
         if num_shards == 0 {
             return Ok(());
@@ -1259,14 +1288,15 @@ impl ShardManager {
 
         // Prepare 阶段: 并发发给所有 shard
         let mut prepare_futs: Vec<BoxedShardFuture> = Vec::with_capacity(num_shards);
-        for i in 0..num_shards {
+        for shard in self.shards.iter().take(num_shards) {
             let (tx, fut) = PendingReply::new();
             let req = ShardRequest::PrepareCreateDb {
                 db: db.to_string(),
+                page_size,
                 txn_id,
                 reply: tx,
             };
-            self.shards[i].inbox.push_spin(req);
+            shard.inbox.push_spin(req);
             let f: BoxedShardFuture = Box::pin(fut);
             prepare_futs.push(f);
         }
@@ -1308,14 +1338,14 @@ impl ShardManager {
         if all_ok {
             // Commit 阶段: 同样并发
             let mut commit_futs: Vec<BoxedShardFuture> = Vec::with_capacity(num_shards);
-            for i in 0..num_shards {
+            for shard in self.shards.iter().take(num_shards) {
                 let (tx, fut) = PendingReply::new();
                 let req = ShardRequest::CommitCreateDb {
                     db: db.to_string(),
                     txn_id,
                     reply: tx,
                 };
-                self.shards[i].inbox.push_spin(req);
+                shard.inbox.push_spin(req);
                 let f: BoxedShardFuture = Box::pin(fut);
                 commit_futs.push(f);
             }
@@ -1367,7 +1397,8 @@ impl ShardManager {
         table: &str,
         format: storage::TableFormat,
     ) -> ShardResult<u64> {
-        self.create_table_async_inner(db, table, Some(format), None).await
+        self.create_table_async_inner(db, table, Some(format), None)
+            .await
     }
 
     /// 异步 2PC create_table (显式格式 + 页大小).
@@ -1399,7 +1430,7 @@ impl ShardManager {
         );
 
         let mut prepare_futs: Vec<BoxedShardFuture> = Vec::with_capacity(num_shards);
-        for i in 0..num_shards {
+        for shard in self.shards.iter().take(num_shards) {
             let (tx, fut) = PendingReply::new();
             let req = ShardRequest::PrepareCreateTable {
                 db: db.to_string(),
@@ -1409,7 +1440,7 @@ impl ShardManager {
                 txn_id,
                 reply: tx,
             };
-            self.shards[i].inbox.push_spin(req);
+            shard.inbox.push_spin(req);
             let f: BoxedShardFuture = Box::pin(fut);
             prepare_futs.push(f);
         }
@@ -1447,7 +1478,7 @@ impl ShardManager {
 
         if all_ok {
             let mut commit_futs: Vec<BoxedShardFuture> = Vec::with_capacity(num_shards);
-            for i in 0..num_shards {
+            for shard in self.shards.iter().take(num_shards) {
                 let (tx, fut) = PendingReply::new();
                 let req = ShardRequest::CommitCreateTable {
                     db: db.to_string(),
@@ -1455,7 +1486,7 @@ impl ShardManager {
                     txn_id,
                     reply: tx,
                 };
-                self.shards[i].inbox.push_spin(req);
+                shard.inbox.push_spin(req);
                 commit_futs.push(Box::pin(fut));
             }
             let mut commit_failed: Option<(usize, String)> = None;
@@ -1657,7 +1688,7 @@ pub(crate) enum FlushDone {
     CompactWrite(
         storage::PageKey,
         storage::PageKey,
-        Vec<(u64, storage::PidLocation, u8)>,
+        Vec<(u64, storage::PidLocation, u16)>,
         std::io::Result<()>,
     ),
     /// Low-priority read-ahead triggered by repeated page-tier misses.

@@ -238,7 +238,12 @@ fn chunk_writer_after_chunk_full_caller_must_flush() {
         };
 
         for i in 0..64u8 {
-            writer.enqueue(i as u64, storage::page_pool::PageBuf::from_array([0u8; PAGE_SIZE]), key, i);
+            writer.enqueue(
+                i as u64,
+                storage::page_pool::PageBuf::from_array([0u8; PAGE_SIZE]),
+                key,
+                i,
+            );
         }
         assert_eq!(writer.pending_count(), 64);
         assert_eq!(writer.next_page_in_chunk(), 64);

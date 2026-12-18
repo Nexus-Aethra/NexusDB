@@ -37,10 +37,7 @@ pub struct SegmentStoreStats {
 
 impl StorageEngine {
     pub(crate) fn segment_db_dir(&self, db: &str) -> PathBuf {
-        self.pager
-            .block_dir
-            .join("segments")
-            .join(db_dir_name(db))
+        self.pager.block_dir.join("segments").join(db_dir_name(db))
     }
 
     pub(crate) fn ensure_segment_backend(&mut self, db: &str) -> Result<(), RegistryError> {
@@ -52,8 +49,8 @@ impl StorageEngine {
         Ok(())
     }
 
-    /// Create a new segment-format table. Phase 1 supports page_size = 16384
-    /// only (4/8/32 KiB are reserved for the page-size parameterization phase).
+    /// Create a new segment-format table. The index page size must match the
+    /// owning db's immutable 4/8/16/32 KiB page size.
     pub async fn create_segment_table(
         &mut self,
         db: &str,
@@ -72,9 +69,7 @@ impl StorageEngine {
         table: &str,
     ) -> Result<Option<TableEntry>, RegistryError> {
         let db_handle = self.registry.open_db(db)?;
-        db_handle
-            .open_table_entry(&mut self.pager, table)
-            .await
+        db_handle.open_table_entry(&mut self.pager, table).await
     }
 
     pub(crate) async fn is_segment_table(
@@ -149,7 +144,15 @@ impl StorageEngine {
                 .filter(|((d, _), _)| d == &db)
                 .map(|(_, n)| *n)
                 .sum();
-            let (segments, committed_bytes, records, alive_handles, tombstone_handles, free_handles, clean) = {
+            let (
+                segments,
+                committed_bytes,
+                records,
+                alive_handles,
+                tombstone_handles,
+                free_handles,
+                clean,
+            ) = {
                 let Self {
                     segment_backends, ..
                 } = self;
@@ -244,7 +247,10 @@ impl StorageEngine {
         table: &str,
     ) -> Result<usize, RegistryError> {
         let Some(entry) = self.table_entry(db, table).await? else {
-            return Err(RegistryError::TableNotFound(db.to_string(), table.to_string()));
+            return Err(RegistryError::TableNotFound(
+                db.to_string(),
+                table.to_string(),
+            ));
         };
         if entry.format != TABLE_FORMAT_SEGMENT_V2 {
             return Ok(0);
@@ -343,10 +349,8 @@ impl StorageEngine {
                 ..
             } = self;
             let backend = segment_backends.get_mut(db).unwrap();
-            crate::segment_table::seg_table_scan(
-                pager, root, backend, start, prefix, true, 256, f,
-            )
-            .await?;
+            crate::segment_table::seg_table_scan(pager, root, backend, start, prefix, true, 256, f)
+                .await?;
             Ok(())
         } else {
             crate::registry::table_scan_range(&mut self.pager, root, start, prefix, f).await

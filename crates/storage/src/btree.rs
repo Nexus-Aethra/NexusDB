@@ -39,8 +39,8 @@
 use std::io;
 
 use page::{
-    PageType, Vpid, internal_child, internal_insert, internal_new, internal_split, leaf_get,
-    leaf_get_with, leaf_insert, leaf_new, leaf_split, page_type,
+    PageType, Vpid, internal_child, internal_insert, internal_new_sized, internal_split, leaf_get,
+    leaf_get_with, leaf_insert, leaf_new_sized, leaf_split, page_type,
 };
 
 use crate::pager::Pager;
@@ -546,7 +546,7 @@ pub async fn btree_insert_from_leaf(
     mut leaf_bytes: crate::page_pool::PageBuf,
     path: &mut TravelPath,
 ) -> Result<Option<Vpid>, BTreeError> {
-    let insert_result = leaf_insert(&mut *leaf_bytes, key, value);
+    let insert_result = leaf_insert(&mut leaf_bytes, key, value);
 
     let mut batch = pager.new_write_batch();
     match insert_result {
@@ -561,7 +561,8 @@ pub async fn btree_insert_from_leaf(
             // ⭐ 失效 LeafCache: split 会改变 leaf 覆盖区间, 防止 stale guide.
             pager.leaf_cache().invalidate_root(root_vpid);
             let orig_key_count = page::page_key_count(&leaf_bytes[..]);
-            let mut right_bytes = leaf_new();
+            let page_size = leaf_bytes.len();
+            let mut right_bytes = leaf_new_sized(page_size);
             let split_key = leaf_split(&mut leaf_bytes, &mut right_bytes)?;
             // 4a. 把触发的 key 插入到正确的 half:
             //     - key > split_key → 进 right (split_key 是 right 首 key)
@@ -573,7 +574,7 @@ pub async fn btree_insert_from_leaf(
             if key > split_key.as_slice() {
                 page::leaf_insert(&mut right_bytes, key, value)?;
             } else {
-                page::leaf_insert(&mut *leaf_bytes, key, value)?;
+                page::leaf_insert(&mut leaf_bytes, key, value)?;
             }
             // ⭐ DIAG: split 后 key 守恒校验
             if crate::chunk_writer::diag_enabled() {
@@ -591,16 +592,19 @@ pub async fn btree_insert_from_leaf(
             }
 
             // 4b. 创建 right vpid (含触发的 key)
-            let right_vpid = pager.create(crate::page_pool::PageBuf::from_array(right_bytes)).await?;
+            let right_vpid = pager
+                .create(crate::page_pool::PageBuf::from_vec(right_bytes))
+                .await?;
 
             // 4c. add left 写回 (right 已通过 create 持久化, 不能再 add 同一 vpid)
             batch.add(leaf_vpid, leaf_bytes);
 
             // 4d. propagate split up: 处理 parent insert (split_key, right_vpid)
             //     old_root_vpid 用来 root split 时作为新 root 的 first_child
-            let new_root =
-                propagate_split_up(pager, path, root_vpid, &split_key, right_vpid, &mut batch)
-                    .await?;
+            let new_root = propagate_split_up(
+                pager, path, root_vpid, &split_key, right_vpid, page_size, &mut batch,
+            )
+            .await?;
             batch.submit(pager).await?;
             // ⭐ DIAG: split 后回查验证 — 确认 split_key 从根可达
             if crate::chunk_writer::diag_enabled() {
@@ -655,6 +659,7 @@ async fn propagate_split_up(
     old_root_vpid: Vpid,
     split_key: &[u8],
     new_right_vpid: Vpid,
+    page_size: usize,
     batch: &mut crate::pager::PageWriteBatch,
 ) -> Result<Option<Vpid>, BTreeError> {
     let mut current_split_key = split_key.to_vec();
@@ -665,7 +670,7 @@ async fn propagate_split_up(
         let parent_vpid = step.internal_vpid;
         let mut parent_bytes = pager.read(parent_vpid).await?;
         // 尝试 insert (current_split_key, current_right_vpid) 到 parent
-        match internal_insert(&mut *parent_bytes, &current_split_key, current_right_vpid) {
+        match internal_insert(&mut parent_bytes, &current_split_key, current_right_vpid) {
             Ok(()) => {
                 // 成功: 写回 parent, 返回
                 batch.add(parent_vpid, parent_bytes);
@@ -673,7 +678,7 @@ async fn propagate_split_up(
             }
             Err(page::PageError::PageFull) => {
                 // parent 也满: 继续 split
-                let mut parent_right = internal_new();
+                let mut parent_right = internal_new_sized(parent_bytes.len());
                 let new_split_key = internal_split(&mut parent_bytes, &mut parent_right)?;
                 // ⭐ 关键修复: split 后, (current_split_key, current_right_vpid) 需插入到
                 // 正确的 half. current_split_key 来自子层 split (key 介于子层原页 max 和
@@ -694,13 +699,15 @@ async fn propagate_split_up(
                     )?;
                 } else {
                     page::internal_insert(
-                        &mut *parent_bytes,
+                        &mut parent_bytes,
                         &current_split_key,
                         current_right_vpid,
                     )?;
                 }
 
-                let new_parent_right_vpid = pager.create(crate::page_pool::PageBuf::from_array(parent_right)).await?;
+                let new_parent_right_vpid = pager
+                    .create(crate::page_pool::PageBuf::from_vec(parent_right))
+                    .await?;
 
                 // 写回 parent (left, 已 add 触发的 current_split_key)
                 batch.add(parent_vpid, parent_bytes);
@@ -722,8 +729,14 @@ async fn propagate_split_up(
     // - 如果 path 原本就空: root = leaf 情况, old_root_vpid = 原始 leaf (= root)
     //
     // 两种情况都走 create_new_root(old_root_vpid, current_split_key, current_right_vpid)
-    let new_root =
-        create_new_root(pager, old_root_vpid, current_split_key, current_right_vpid).await?;
+    let new_root = create_new_root(
+        pager,
+        old_root_vpid,
+        current_split_key,
+        current_right_vpid,
+        page_size,
+    )
+    .await?;
     Ok(Some(new_root))
 }
 
@@ -744,16 +757,19 @@ async fn create_new_root(
     old_root_vpid: Vpid,
     sep_key: Vec<u8>,
     right_child_vpid: Vpid,
+    page_size: usize,
 ) -> Result<Vpid, BTreeError> {
     use page::page_set_vpid;
 
-    let mut new_root_bytes = internal_new();
+    let mut new_root_bytes = internal_new_sized(page_size);
     // first_child 通过 page header vpid 字段记录 (page crate 设计)
     page_set_vpid(&mut new_root_bytes, old_root_vpid);
     // 插入 (sep_key, right_child_vpid)
     internal_insert(&mut new_root_bytes, &sep_key, right_child_vpid)?;
     // 分配新 vpid 并持久化
-    let new_root_vpid = pager.create(crate::page_pool::PageBuf::from_array(new_root_bytes)).await?;
+    let new_root_vpid = pager
+        .create(crate::page_pool::PageBuf::from_vec(new_root_bytes))
+        .await?;
     Ok(new_root_vpid)
 }
 
@@ -826,7 +842,7 @@ pub async fn btree_delete(
 ) -> Result<bool, BTreeError> {
     use page::leaf_delete;
     let (leaf_vpid, mut leaf_bytes) = travel_to_leaf_ro(pager, root_vpid, key).await?;
-    let existed = leaf_delete(&mut *leaf_bytes, key)?;
+    let existed = leaf_delete(&mut leaf_bytes, key)?;
     if existed {
         let mut batch = pager.new_write_batch();
         batch.add(leaf_vpid, leaf_bytes);
@@ -856,7 +872,7 @@ pub async fn btree_update(
 ) -> Result<bool, BTreeError> {
     use page::leaf_update;
     let (leaf_vpid, mut leaf_bytes) = travel_to_leaf_ro(pager, root_vpid, key).await?;
-    let updated = leaf_update(&mut *leaf_bytes, key, new_value)?;
+    let updated = leaf_update(&mut leaf_bytes, key, new_value)?;
     if updated {
         let mut batch = pager.new_write_batch();
         batch.add(leaf_vpid, leaf_bytes);
@@ -966,6 +982,7 @@ mod tests {
     use crate::chunk_writer::{ChunkWriter, NowChunks};
     use crate::meta_cache::MetaCache;
     use crate::pager::Pager;
+    use page::leaf_new;
 
     /// 构造一个测试 Pager (单 page BTree 场景, root = leaf).
     fn test_pager(tmp: &tempfile::TempDir) -> (Pager, Vpid) {

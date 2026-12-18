@@ -836,21 +836,15 @@ impl StorageEngine {
             return Ok(());
         };
         let mut hits: Vec<Vec<u8>> = Vec::new(); // pk 列表 (值经回读统一展开溢出)
-        self.table_scan_prefix_engine(
-            db,
-            table,
-            root,
-            &[ks::KIND_STRING],
-            &mut |k, _v| {
-                if let Some(pk) = ks::split_string(k) {
-                    hits.push(pk.to_vec());
-                    if limit > 0 && hits.len() >= limit {
-                        return ControlFlow::Break(());
-                    }
+        self.table_scan_prefix_engine(db, table, root, &[ks::KIND_STRING], &mut |k, _v| {
+            if let Some(pk) = ks::split_string(k) {
+                hits.push(pk.to_vec());
+                if limit > 0 && hits.len() >= limit {
+                    return ControlFlow::Break(());
                 }
-                ControlFlow::Continue(())
-            },
-        )
+            }
+            ControlFlow::Continue(())
+        })
         .await?;
         // 批量回读 (LeafGuide 复用 + 溢出展开); 非 TAG_ROW 值 (纯 KV) 跳过
         let refs: Vec<&[u8]> = hits.iter().map(|p| p.as_slice()).collect();
@@ -1247,13 +1241,8 @@ impl StorageEngine {
                 .await?
                 .ok_or_else(|| RegistryError::TableNotFound(db.to_string(), table.to_string()))?;
             let mut n = 0usize;
-            return self.table_scan_range_engine(
-                db,
-                table,
-                root,
-                &start,
-                &prefix,
-                &mut |k, _v| {
+            return self
+                .table_scan_range_engine(db, table, root, &start, &prefix, &mut |k, _v| {
                     if let Some(want) = &want {
                         match ks::split_index_val(&k[5..]) {
                             Some((ev, _)) if ev.starts_with(want.as_slice()) => {}
@@ -1266,9 +1255,8 @@ impl StorageEngine {
                         return ControlFlow::Break(());
                     }
                     ControlFlow::Continue(())
-                },
-            )
-            .await;
+                })
+                .await;
         }
         let lo_enc = enc_bound(lo)?;
         let hi_enc = enc_bound(hi)?;

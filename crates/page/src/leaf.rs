@@ -20,8 +20,9 @@ use crate::checkpoint::{
 };
 use crate::error::PageError;
 use crate::header::{
-    PAGE_FOOTER_SIZE, PAGE_HEADER_SIZE, PAGE_SIZE, PageType, page_check_magic, page_free_off,
-    page_init_header, page_key_count, page_set_free_off, page_set_key_count, page_type,
+    PAGE_FOOTER_SIZE, PAGE_HEADER_SIZE, PAGE_SIZE, PageType, is_supported_page_size,
+    page_check_magic, page_free_off, page_init_header, page_key_count, page_set_free_off,
+    page_set_key_count, page_type,
 };
 use crate::index::{PageIndex, pre_split_segment};
 use crate::item::{ItemKind, decode_item, encode_leaf_item};
@@ -31,6 +32,18 @@ use crate::varint::decode_varint;
 /// 创建空 leaf page.
 pub fn leaf_new() -> [u8; PAGE_SIZE] {
     let mut page = [0u8; PAGE_SIZE];
+    page_init_header(&mut page, PageType::Leaf);
+    write_checkpoint_header(&mut page, CheckpointHeader::default());
+    page
+}
+
+/// Runtime-sized leaf page constructor (4/8/16/32 KiB layouts).
+pub fn leaf_new_sized(page_size: usize) -> Vec<u8> {
+    assert!(
+        is_supported_page_size(page_size),
+        "unsupported page size: {page_size}"
+    );
+    let mut page = vec![0u8; page_size];
     page_init_header(&mut page, PageType::Leaf);
     write_checkpoint_header(&mut page, CheckpointHeader::default());
     page
@@ -94,36 +107,15 @@ pub fn leaf_get_with<R>(page: &[u8], key: &[u8], f: impl FnOnce(&[u8]) -> R) -> 
     if page_key_count(page) == 0 {
         return None;
     }
-    // 用 PageIndex 段二分 + 段内 next 定位
-    let idx = PageIndex::load(page, ItemKind::Leaf).ok()?;
+    // 无分配段定位: 只解码 O(log segments) 个 checkpoint 段首 item.
+    let (seg_idx, seg) = PageIndex::locate_segment_in_place(page, ItemKind::Leaf, key)?;
     dprintln!(
         leaf,
-        "[LEAF_GET] key={:?} page_key_count={} segments={}",
+        "[LEAF_GET] key={:?} page_key_count={} seg_idx={}",
         std::str::from_utf8(key).unwrap_or("?"),
         page_key_count(page),
-        idx.segments.len()
+        seg_idx
     );
-    for (i, s) in idx.segments.iter().enumerate() {
-        dprintln!(
-            leaf,
-            "[LEAF_GET]   cp[{}] first_off={} count={} first_key={:?}",
-            i,
-            s.first_item_off,
-            s.item_count,
-            String::from_utf8_lossy(&s.first_full_key)
-        );
-    }
-    if idx.segments.is_empty() {
-        return None;
-    }
-    let seg_idx = idx.locate_segment(key);
-    dprintln!(
-        leaf,
-        "[LEAF_GET] seg_idx={} key={:?}",
-        seg_idx,
-        std::str::from_utf8(key).unwrap_or("?")
-    );
-    let seg = &idx.segments[seg_idx];
     let mut ptr = LeafItemPtr::new(page, seg.first_item_off as usize).ok()?;
     dprintln!(
         leaf,
@@ -217,8 +209,7 @@ pub fn leaf_scan_from<F: FnMut(&[u8], &[u8]) -> core::ops::ControlFlow<()>>(
     } else {
         idx.locate_segment(start)
     };
-    for seg_idx in start_seg..idx.segments.len() {
-        let seg = &idx.segments[seg_idx];
+    for (seg_idx, seg) in idx.segments.iter().enumerate().skip(start_seg) {
         let Ok(mut ptr) = LeafItemPtr::new(page, seg.first_item_off as usize) else {
             return ControlFlow::Continue(());
         };
@@ -296,7 +287,7 @@ pub fn leaf_insert(page: &mut [u8], key: &[u8], value: &[u8]) -> Result<(), Page
         };
         let cp_size = crate::checkpoint::checkpoint_area_size(idx.segments.len()) + cp_growth;
         let free_off = page_free_off(page) as usize;
-        if free_off + est_item + cp_size + PAGE_FOOTER_SIZE > PAGE_SIZE {
+        if free_off + est_item + cp_size + PAGE_FOOTER_SIZE > page.len() {
             return Err(PageError::PageFull);
         }
     }
@@ -790,7 +781,7 @@ pub fn leaf_push_back(
     let total_delta = new_n as isize + k1_delta;
     let new_free = (free_off_before as isize + total_delta) as usize;
     let cp_size = checkpoint_area_size(idx.segments.len());
-    if new_free + cp_size + PAGE_FOOTER_SIZE > PAGE_SIZE {
+    if new_free + cp_size + PAGE_FOOTER_SIZE > page.len() {
         return Err(PageError::PageFull);
     }
 
@@ -995,7 +986,7 @@ pub fn leaf_update_with<R>(
         // 契约一致 (其文档明示 caller 应改走 delete + insert).
         let cp_size = crate::checkpoint::checkpoint_area_size(idx.segments.len());
         let new_free = free_off_before as isize + delta;
-        if new_free < 0 || new_free as usize + cp_size + PAGE_FOOTER_SIZE > PAGE_SIZE {
+        if new_free < 0 || new_free as usize + cp_size + PAGE_FOOTER_SIZE > page.len() {
             return Err(PageError::PageFull);
         }
         dprintln!(

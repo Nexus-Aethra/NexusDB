@@ -30,7 +30,9 @@ use std::path::{Path, PathBuf};
 use crate::alloc::{PidAllocator, VpidAllocator};
 use crate::file_at::FileAt;
 use crate::meta_cache::MetaCache;
-use crate::types::{DEFAULT_DB_NAME, DEFAULT_SHARD_ID, PAGE_SIZE, PID_ALIVE, PidLocation};
+use crate::types::{
+    DEFAULT_DB_NAME, DEFAULT_SHARD_ID, PidLocation, offset_to_pid_sized, pages_per_chunk_for,
+};
 
 /// Page magic "LCBP" = [0x4C, 0x43, 0x42, 0x50].
 const PAGE_MAGIC: [u8; 4] = [0x4C, 0x43, 0x42, 0x50];
@@ -186,7 +188,10 @@ pub fn recover_for_shard_with_log(
     //    扫描仅补 meta 缺失的 vpid (crash 窗口内首次写入、mate 尚未记录的页).
     //    丢失窗口 = 上次 meta 刷盘以来的更新 (≤ 一个刷盘周期, 与周期持久化承诺一致).
     let mut fill: std::collections::HashMap<u64, PidLocation> = std::collections::HashMap::new();
-    let (max_vpid, last_pid, seen_any) = scan_block_files(&block_files, &mut fill)?;
+    let scan = scan_block_files(&block_files, &mut fill)?;
+    let max_vpid = scan.max_vpid;
+    let last_pid = scan.last_pid;
+    let seen_any = scan.seen_any;
     for (vpid, pid) in fill {
         // ⭐ 大 value: has_record 含墓碑 (PID_FREED) — 已释放的溢出页 vpid
         // 磁盘上仍残留旧 header, 回填会把死页"复活"为活页 (存储泄漏).
@@ -205,7 +210,21 @@ pub fn recover_for_shard_with_log(
     let next_vpid = scan_next_vpid.max(mate_next_vpid);
     let next_file_id = if seen_any { last_pid.0 + 1 } else { 0 };
     let mut pid_alloc = if seen_any {
-        PidAllocator::new(last_pid.0, last_pid.1, last_pid.2 + 1)
+        let mut alloc = PidAllocator::empty();
+        for (&page_size, &(file_id, chunk_idx, last_slot)) in &scan.last_by_size {
+            let sizes = scan.chunk_sizes.get(&(file_id, chunk_idx));
+            let homogeneous = sizes.is_some_and(|set| set.len() == 1 && set.contains(&page_size));
+            let next_page = if homogeneous {
+                last_slot + 1
+            } else {
+                // A recycled chunk may contain stale pages of several sizes.
+                // Never resume a slot stream into it; force rotation to a
+                // fresh/free chunk on the next allocation.
+                pages_per_chunk_for(page_size) as u16
+            };
+            alloc.set_initial_for_page_size(page_size, file_id, chunk_idx, next_page);
+        }
+        alloc
     } else {
         PidAllocator::new(0, 0, 0)
     };
@@ -222,11 +241,22 @@ pub fn recover_for_shard_with_log(
         let saved_tuple = (saved.file_id, saved.chunk_idx, saved.page_idx);
         let cur = pid_alloc.current();
         let scanned_tuple = (cur.0, cur.1, cur.2 as u16);
-        // ⭐ 2026-10-17 (审计 P2): page_idx 的有效上界是 PAGES_PER_CHUNK (64)
-        // 而非 u8::MAX — 旧守卫 `<= u8::MAX` 放行 64..255 的损坏值,
-        // `as u8` 不截断但寻址到 chunk 外 (静默错页).
-        if saved_tuple > scanned_tuple && saved.page_idx < crate::types::PAGES_PER_CHUNK as u16 {
-            pid_alloc = PidAllocator::new(saved.file_id, saved.chunk_idx, saved.page_idx as u8);
+        let saved_size = crate::types::pid_page_size(&saved);
+        let saved_chunk_legacy = scan
+            .chunk_sizes
+            .get(&(saved.file_id, saved.chunk_idx))
+            .is_none_or(|set| set.len() == 1 && set.contains(&saved_size));
+        // ⭐ 2026-10-17 (审计 P2): page_idx 的有效上界按页大小动态计算.
+        if saved_tuple > scanned_tuple
+            && saved.page_idx < pages_per_chunk_for(saved_size) as u16
+            && saved_chunk_legacy
+        {
+            pid_alloc.set_initial_for_page_size(
+                saved_size,
+                saved.file_id,
+                saved.chunk_idx,
+                saved.page_idx,
+            );
         }
     }
 
@@ -309,139 +339,136 @@ fn collect_block_files(block_dir: &Path) -> io::Result<Vec<(u32, std::path::Path
     Ok(files)
 }
 
+/// Recovery scans at the 4 KiB common denominator. New pages declare
+/// their runtime size in the header; legacy pages declare zero, which means
+/// 16 KiB. This finds every supported layout without changing old directories.
+const SCAN_UNIT: usize = 4 * 1024;
+const SCAN_UNITS_PER_CHUNK: usize = CHUNK_SIZE as usize / SCAN_UNIT;
+
+#[derive(Default)]
+struct ScanSummary {
+    max_vpid: u64,
+    last_pid: (u32, u8, u16),
+    seen_any: bool,
+    /// Highest slot observed for each runtime page size.
+    last_by_size: std::collections::HashMap<usize, (u32, u8, u16)>,
+    /// Page sizes observed in each physical chunk. More than one size means
+    /// the chunk was recycled and no size stream may resume into it.
+    chunk_sizes: std::collections::HashMap<(u32, u8), std::collections::HashSet<usize>>,
+}
+
 /// 扫描所有 .block 文件, 从 page header 提取 vpid, 填 MetaCache (覆盖 mate).
-///
-/// **返回**: (max_vpid, last_pid, seen_any)
-/// - max_vpid: 扫描过程中见到的最大 vpid
-/// - last_pid: max (file_id, chunk_idx, page_idx) 三元组
-/// - seen_any: 是否有任何非空 page (true → 非空库)
 fn scan_block_files(
     files: &[(u32, std::path::PathBuf)],
     fill: &mut std::collections::HashMap<u64, PidLocation>,
-) -> io::Result<(u64, (u32, u8, u8), bool)> {
-    let mut max_vpid: u64 = 0;
-    let mut last_pid: (u32, u8, u8) = (0, 0, 0);
-    let mut seen_any = false;
-
+) -> io::Result<ScanSummary> {
+    let mut out = ScanSummary::default();
     for (file_id, path) in files {
-        let (block_max_vpid, block_last_pid, block_seen) = scan_block_file(*file_id, path, fill)?;
-        if block_max_vpid > max_vpid {
-            max_vpid = block_max_vpid;
+        let block = scan_block_file_summary(*file_id, path, fill)?;
+        out.max_vpid = out.max_vpid.max(block.max_vpid);
+        if block.seen_any && (!out.seen_any || is_pid_after(block.last_pid, out.last_pid)) {
+            out.last_pid = block.last_pid;
         }
-        if block_seen && !seen_any {
-            last_pid = block_last_pid;
-            seen_any = true;
-        } else if block_seen && is_pid_after(block_last_pid, last_pid) {
-            last_pid = block_last_pid;
+        out.seen_any |= block.seen_any;
+        for (page_size, last) in block.last_by_size {
+            let entry = out.last_by_size.entry(page_size).or_insert(last);
+            if is_pid_after(last, *entry) {
+                *entry = last;
+            }
         }
-        seen_any = seen_any || block_seen;
+        for (key, sizes) in block.chunk_sizes {
+            out.chunk_sizes.entry(key).or_default().extend(sizes);
+        }
     }
-
-    if !seen_any {
-        max_vpid = 0;
-        last_pid = (0, 0, 0);
+    if !out.seen_any {
+        out.max_vpid = 0;
+        out.last_pid = (0, 0, 0);
     }
-
-    Ok((max_vpid, last_pid, seen_any))
+    Ok(out)
 }
 
-/// 扫描单个 .block 文件 (10MB), 顺序读每 16KB 一个 page, 解析 header.
-///
-/// **遇到第一个 invalid page 停止扫描该 block** (TDD 简化, T11 polish 加容错).
+/// Compatibility wrapper used by unit tests.
 fn scan_block_file(
     file_id: u32,
     path: &Path,
     fill: &mut std::collections::HashMap<u64, PidLocation>,
-) -> io::Result<(u64, (u32, u8, u8), bool)> {
-    let f = std::fs::File::open(path)?;
-    let mut buf = [0u8; PAGE_SIZE];
+) -> io::Result<(u64, (u32, u8, u16), bool)> {
+    let summary = scan_block_file_summary(file_id, path, fill)?;
+    Ok((summary.max_vpid, summary.last_pid, summary.seen_any))
+}
 
-    let mut max_vpid: u64 = 0;
-    let mut last_pid: (u32, u8, u8) = (0, 0, 0);
-    let mut seen_any = false;
+/// Scan one block file at 4 KiB granularity, skipping each declared page after
+/// its header so payload bytes can never be mistaken for another page header.
+fn scan_block_file_summary(
+    file_id: u32,
+    path: &Path,
+    fill: &mut std::collections::HashMap<u64, PidLocation>,
+) -> io::Result<ScanSummary> {
+    let f = std::fs::File::open(path)?;
+    let mut buf = [0u8; SCAN_UNIT];
+    let mut out = ScanSummary::default();
 
     for chunk_idx in 0..CHUNKS_PER_BLOCK {
-        for page_idx in 0..PAGES_PER_CHUNK {
-            // ⭐ 修复 (2026-07-21): 与 `chunk_offset` 一致, 每个 .block 文件独立 offset 空间.
-            // off 应该是 chunk 内偏移 (chunk_idx * CHUNK_SIZE + page_idx * PAGE_SIZE).
-            let off = chunk_idx * CHUNK_SIZE + (page_idx as u64) * PAGE_SIZE as u64;
-            // 读一个 page
+        let mut unit_idx = 0usize;
+        while unit_idx < SCAN_UNITS_PER_CHUNK {
+            let off = chunk_idx * CHUNK_SIZE + (unit_idx as u64) * SCAN_UNIT as u64;
             match f.read_exact_at(&mut buf, off) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                    // 文件结束 (block 没写满 10MB)
-                    return Ok((max_vpid, last_pid, seen_any));
+                    return Ok(out);
                 }
                 Err(e) => return Err(e),
             }
-
-            // 校验 magic
             if buf[0..4] != PAGE_MAGIC {
-                // 这个 page 没被写过 (sparse file). 跳过, 继续扫描后续 page.
-                // **设计 (2026-07-21 修复 T15)**: 早期实现 "遇 invalid page 立即停止扫描"
-                // 是错的, 因为 .block 文件可能 sparse (chunk 末 page 还没分配).
-                // 现在改为跳过空白 page, 继续扫描后续 page.
+                unit_idx += 1;
                 continue;
             }
-
-            // 校验 page_type (1=Meta 2=Internal 3=Leaf 4=Overflow 5=OverflowIndex)
             let page_type_byte = buf[4];
             if !(1..=5).contains(&page_type_byte) {
-                // corrupted page → 跳过
+                unit_idx += 1;
                 continue;
             }
-
-            // ⭐ 关键: Internal page (page_type=2) 的 vpid 字段 (0x18..0x20) 被 page crate
-            // 复用作 `first_child` (而非 page 自己的 vpid). 因此 scan .block 时, 对 internal page
-            // **不能**用 page header 的 vpid 字段更新 MetaCache (会把 first_child 的 vpid 错误
-            // 覆盖到 internal page 自己的位置, 破坏已写入的 leaf 映射).
-            //
-            // 正确的 vpid → pid 映射来源:
-            // 1. 之前 flush 时 meta_cache 写回 page.mate (recover 加载 mate 拿初始映射)
-            // 2. 对 internal page, root 的 vpid 映射在 page.mate 中已存在 (root 通过 pager.create
-            //    分配时 meta.write 写入了, flush 落盘); 内部节点的 vpid 不需要在 meta_cache 中
-            //    (通过 root 沿 internal_child 到达)
-            //
-            // 因此这里只对 Leaf (3) / Meta (1) 信任 vpid 字段, Internal (2) 跳过 meta.write.
-            // 但仍记录 pid_alloc 位置 (last_pid 推进), 因为 pid_alloc 跟踪"已分配的 page 位置".
-            let trust_vpid_field = page_type_byte != 2;
-
-            // 读 vpid (仅当 trust_vpid_field=true 时使用, 否则仅作 allocator 跟踪参考)
-            let vpid = u64::from_le_bytes(buf[0x18..0x20].try_into().unwrap());
-
-            // 构造 PidLocation
-            let pid = PidLocation {
-                file_id,
-                chunk_idx: chunk_idx as u8,
-                page_idx: page_idx as u16,
-                flags: PID_ALIVE,
+            let Some(page_size) = page::page_declared_page_size(&buf) else {
+                unit_idx += 1;
+                continue;
             };
-
+            let page_units = page_size / SCAN_UNIT;
+            if page_units == 0 || unit_idx + page_units > SCAN_UNITS_PER_CHUNK {
+                unit_idx += 1;
+                continue;
+            }
+            let page_idx = (unit_idx / page_units) as u16;
+            let pid = offset_to_pid_sized(file_id, chunk_idx as u8, page_idx, page_size);
+            let trust_vpid_field = page_type_byte != 2;
+            let vpid = u64::from_le_bytes(buf[0x18..0x20].try_into().unwrap());
             if trust_vpid_field {
-                // ⭐ G3: 收集到本地 map (同 vpid 多处出现时靠后者覆盖);
-                // 是否写入 meta 由 recover 主流程决定 (meta 为主, 扫描仅补缺).
                 fill.insert(vpid, pid);
-
-                // 更新 max (用 vpid 字段值, 因为对 Leaf/Meta 这就是 page 自己的 vpid)
-                if vpid > max_vpid {
-                    max_vpid = vpid;
-                }
+                out.max_vpid = out.max_vpid.max(vpid);
             }
-            // 跟踪 pid_alloc 状态: 任何含 magic + 合法 page_type 的 page 都算 "已分配".
-            // 这保证 internal page 的位置也被 PidAllocator 识别 (下次 alloc 跳过它).
-            let cur = (file_id, chunk_idx as u8, page_idx as u8);
-            if !seen_any || is_pid_after(cur, last_pid) {
-                last_pid = cur;
+            out.chunk_sizes
+                .entry((file_id, chunk_idx as u8))
+                .or_default()
+                .insert(page_size);
+            let last =
+                out.last_by_size
+                    .entry(page_size)
+                    .or_insert((file_id, chunk_idx as u8, page_idx));
+            if is_pid_after((file_id, chunk_idx as u8, page_idx), *last) {
+                *last = (file_id, chunk_idx as u8, page_idx);
             }
-            seen_any = true;
+            let cur = (file_id, chunk_idx as u8, page_idx);
+            if !out.seen_any || is_pid_after(cur, out.last_pid) {
+                out.last_pid = cur;
+            }
+            out.seen_any = true;
+            unit_idx += page_units;
         }
     }
-
-    Ok((max_vpid, last_pid, seen_any))
+    Ok(out)
 }
 
 /// 比较 (file_id, chunk_idx, page_idx) 字典序, a > b?
-fn is_pid_after(a: (u32, u8, u8), b: (u32, u8, u8)) -> bool {
+fn is_pid_after(a: (u32, u8, u16), b: (u32, u8, u16)) -> bool {
     if a.0 != b.0 {
         return a.0 > b.0;
     }

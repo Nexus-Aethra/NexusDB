@@ -31,7 +31,7 @@ pub use crate::pager_tree::{TravelTree, TravelTreeGuard};
 pub use crate::pager_write::{MAX_BATCH_PAGES, PageWriteBatch};
 use crate::types::{
     CHUNK_SIZE, CHUNKS_PER_BLOCK, DEFAULT_DB_NAME, DEFAULT_SHARD_ID, PAGE_SIZE, PAGES_PER_CHUNK,
-    PageKey, PidLocation, ShardId,
+    PageKey, PidLocation, ShardId, pid_page_size,
 };
 
 // =====================================================================
@@ -161,9 +161,11 @@ pub struct MetaFlushBatch {
 #[derive(Debug, Clone)]
 pub struct CompactLayout {
     /// src 活页: (vpid, 原 pid, 页槽)
-    pub src_live: Vec<(u64, PidLocation, u8)>,
+    pub src_live: Vec<(u64, PidLocation, u16)>,
     /// dst 各槽是否已被活页占用 (fresh dst 全 false)
-    pub dst_alive: [bool; PAGES_PER_CHUNK],
+    pub dst_alive: Vec<bool>,
+    /// Homogeneous runtime page size shared by src and dst.
+    pub page_size: usize,
 }
 
 /// ⭐ G2: compact 读作业 (阶段 1 → 2): 协程只读 src 活页 (16KB/页).
@@ -173,6 +175,7 @@ pub struct CompactReadJob {
     /// ⭐ B-drain: dst 是全新 bump chunk (写侧整 chunk 写; 无需读旧字节).
     pub dst_fresh: bool,
     pub layout: CompactLayout,
+    pub page_size: usize,
     pub dir: PathBuf,
     pub io: Rc<PagerIo>,
 }
@@ -183,8 +186,8 @@ pub struct CompactReadDone {
     pub src: PageKey,
     pub dst_fresh: bool,
     pub layout: CompactLayout,
-    /// (page_idx, 16KB 页字节), 顺序与 `layout.src_live` 一致
-    pub items: io::Result<Vec<(u8, Vec<u8>)>>,
+    /// (page_idx, runtime-sized 页字节), 顺序与 `layout.src_live` 一致
+    pub items: io::Result<Vec<(u16, Vec<u8>)>>,
 }
 
 /// Low-priority read-ahead for a chunk that has accumulated page misses.  It
@@ -202,10 +205,10 @@ pub struct CompactWriteJob {
     /// ⭐ B-drain: dst 是全新 bump chunk → 整 chunk 写 (部分页写会让
     /// chunk 尾部无数据, 后续整 chunk 读 EOF).
     pub dst_fresh: bool,
-    /// (dst 死槽 page_idx, 16KB 页字节)
-    pub items: Vec<(u8, Vec<u8>)>,
+    /// (dst 死槽 page_idx, runtime-sized 页字节)
+    pub items: Vec<(u16, Vec<u8>)>,
     /// (vpid, src_pid, dst 死槽 page_idx) — 提交段 CAS 用
-    pub moves: Vec<(u64, PidLocation, u8)>,
+    pub moves: Vec<(u64, PidLocation, u16)>,
     pub dir: PathBuf,
     pub io: Rc<PagerIo>,
 }
@@ -217,15 +220,19 @@ impl CompactWriteJob {
     pub async fn execute(&self) -> io::Result<()> {
         if self.dst_fresh {
             let mut buf = vec![0u8; CHUNK_SIZE];
+            let page_size = self
+                .items
+                .first()
+                .map_or(PAGE_SIZE, |(_, bytes)| bytes.len());
             for (slot, bytes) in &self.items {
-                let off = *slot as usize * PAGE_SIZE;
-                buf[off..off + PAGE_SIZE].copy_from_slice(bytes);
+                let off = *slot as usize * page_size;
+                buf[off..off + page_size].copy_from_slice(bytes);
             }
             self.io
                 .write_page_chunk_slice(&self.dir, self.dst, &buf)
                 .await
         } else {
-            let items: Vec<(u8, &[u8])> =
+            let items: Vec<(u16, &[u8])> =
                 self.items.iter().map(|(p, d)| (*p, d.as_slice())).collect();
             self.io.write_pages_batch(&self.dir, self.dst, &items).await
         }
@@ -410,9 +417,9 @@ impl Pager {
         writer: ChunkWriter,
         io: PagerIo,
     ) -> Self {
-        // ⭐ G3: bump 高水位初始 = 当前 active chunk 的下一个
-        let cur = pid_alloc.current();
-        let pid_bump_next = next_bump_chunk(cur.0, cur.1);
+        // ⭐ G3: bump 高水位初始 = 所有 page-size stream 中最高 chunk 的下一个.
+        let (max_file, max_chunk) = pid_alloc.max_chunk();
+        let pid_bump_next = next_bump_chunk(max_file, max_chunk);
         Self {
             block_root: block_dir.clone(),
             db_name: DEFAULT_DB_NAME.to_string(),
@@ -509,9 +516,9 @@ impl Pager {
         io: PagerIo,
     ) -> Self {
         let block_dir = crate::recover::shard_dir_path(&block_root, &db_name, shard_id);
-        // ⭐ G3: bump 高水位初始 = 当前 active chunk 的下一个
-        let cur = pid_alloc.current();
-        let pid_bump_next = next_bump_chunk(cur.0, cur.1);
+        // ⭐ G3: bump 高水位初始 = 所有 page-size stream 中最高 chunk 的下一个.
+        let (max_file, max_chunk) = pid_alloc.max_chunk();
+        let pid_bump_next = next_bump_chunk(max_file, max_chunk);
         Self {
             block_root,
             db_name,
@@ -573,12 +580,16 @@ impl Pager {
         if !allow_restart_free {
             return;
         }
-        let (cur_file, cur_chunk, _) = self.pid_alloc.current();
-        let cur_idx = cur_file as usize * CHUNKS_PER_BLOCK + cur_chunk as usize;
+        let active: std::collections::HashSet<usize> = self
+            .pid_alloc
+            .active_chunks()
+            .into_iter()
+            .map(|(file_id, chunk_idx)| file_id as usize * CHUNKS_PER_BLOCK + chunk_idx as usize)
+            .collect();
         let bump_idx =
             self.pid_bump_next.0 as usize * CHUNKS_PER_BLOCK + self.pid_bump_next.1 as usize;
         self.liveness
-            .recover_free_chunks_below(bump_idx, |idx| idx == 0 || idx == cur_idx);
+            .recover_free_chunks_below(bump_idx, |idx| idx == 0 || active.contains(&idx));
         self.maybe_drop_free_blocks();
     }
 
@@ -630,7 +641,8 @@ impl Pager {
                     file_id: pid.file_id(),
                     chunk_idx: pid.chunk_idx(),
                 },
-                pid.page_idx() as u8,
+                pid.page_idx(),
+                crate::types::pid_page_size(&pid),
             );
             self.meta_flush_due = true;
         }
@@ -661,17 +673,18 @@ impl Pager {
             );
         }
 
+        let page_size = pid_page_size(&pid);
         let key = PageKey {
             file_id: pid.file_id(),
             chunk_idx: pid.chunk_idx(),
         };
-        // ⭐ 2026-10-17 (审计 P2): checked 转换 — 损坏 pid (page_idx >= 64)
+        // ⭐ 2026-10-17 (审计 P2): checked 转换 — 损坏 pid (越界槽号)
         // 显式报错, 不静默截断寻址错误页 / 切片越界 panic.
         let page_idx = crate::types::pid_page_idx_checked(&pid).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "corrupt pid for vpid {vpid}: page_idx {} >= PAGES_PER_CHUNK",
+                    "corrupt pid for vpid {vpid}: page_idx {} >= slots for page_size {page_size}",
                     pid.page_idx()
                 ),
             )
@@ -682,9 +695,9 @@ impl Pager {
             if self.path_trace_enabled {
                 self.path_trace.nowchunk_hits += 1;
             }
-            let mut out = page_pool::alloc();
-            let off = page_idx as usize * PAGE_SIZE;
-            out.copy_from_slice(&chunk_bytes[off..off + PAGE_SIZE]);
+            let mut out = page_pool::alloc_sized(page_size);
+            let off = page_idx as usize * page_size;
+            out.copy_from_slice(&chunk_bytes[off..off + page_size]);
             // ⭐ DIAG: 检测从 nowchunks 读到坏页 (bad page type 根因)
             if crate::chunk_writer::diag_enabled()
                 && vpid != crate::meta_page::META_VPID
@@ -710,18 +723,18 @@ impl Pager {
             if self.path_trace_enabled {
                 self.path_trace.write_queue_hits += 1;
             }
-            let mut out = page_pool::alloc();
-            let off = page_idx as usize * PAGE_SIZE;
-            out.copy_from_slice(&chunk_bytes[off..off + PAGE_SIZE]);
+            let mut out = page_pool::alloc_sized(page_size);
+            let off = page_idx as usize * page_size;
+            out.copy_from_slice(&chunk_bytes[off..off + page_size]);
             return Ok(out);
         }
         if let Some(chunk_bytes) = self.write_queue.peek_chunk_completed(key) {
             if self.path_trace_enabled {
                 self.path_trace.write_queue_hits += 1;
             }
-            let mut out = page_pool::alloc();
-            let off = page_idx as usize * PAGE_SIZE;
-            out.copy_from_slice(&chunk_bytes[off..off + PAGE_SIZE]);
+            let mut out = page_pool::alloc_sized(page_size);
+            let off = page_idx as usize * page_size;
+            out.copy_from_slice(&chunk_bytes[off..off + page_size]);
             return Ok(out);
         }
         // 3b. ⭐ 异步落盘: 写盘中的 in-flight 快照对读可见
@@ -729,15 +742,15 @@ impl Pager {
             if self.path_trace_enabled {
                 self.path_trace.write_queue_hits += 1;
             }
-            let mut out = page_pool::alloc();
-            let off = page_idx as usize * PAGE_SIZE;
-            out.copy_from_slice(&bytes[off..off + PAGE_SIZE]);
+            let mut out = page_pool::alloc_sized(page_size);
+            let off = page_idx as usize * page_size;
+            out.copy_from_slice(&bytes[off..off + page_size]);
             return Ok(out);
         }
         // Clean page cache deliberately comes after every newer write source.
         // A cache entry can never mask nowchunks/write_queue/in-flight data.
-        if let Some(cached) = self.chunk_list.peek_page(key, page_idx) {
-            let mut out = page_pool::alloc();
+        if let Some(cached) = self.chunk_list.peek_page(key, page_idx, page_size) {
+            let mut out = page_pool::alloc_sized(page_size);
             out.copy_from_slice(cached);
             return Ok(out);
         }
@@ -763,7 +776,10 @@ impl Pager {
                 );
             }
             let disk_start = self.path_trace_enabled.then(std::time::Instant::now);
-            let bytes = self.io.read_page(&self.block_dir, key, page_idx).await?;
+            let bytes = self
+                .io
+                .read_page(&self.block_dir, key, page_idx, page_size)
+                .await?;
             if let Some(start) = disk_start {
                 self.path_trace.disk_read_ns += start.elapsed().as_nanos() as u64;
             }
@@ -779,31 +795,32 @@ impl Pager {
             })?;
             self.chunk_list.admit_page(key, page_idx, &bytes);
             self.chunk_list.note_page_miss(key, page_idx);
-            let mut out = page_pool::alloc();
+            let mut out = page_pool::alloc_sized(page_size);
             out.copy_from_slice(&bytes);
             return Ok(out);
         };
 
         // 5. 切片: chunk 内 page_idx 偏移
-        let mut out = page_pool::alloc();
-        let off = page_idx as usize * PAGE_SIZE;
-        out.copy_from_slice(&chunk_arc[off..off + PAGE_SIZE]);
+        let mut out = page_pool::alloc_sized(page_size);
+        let off = page_idx as usize * page_size;
+        out.copy_from_slice(&chunk_arc[off..off + page_size]);
         Ok(out)
     }
 
     /// ⭐ B 级优化: 借用版 read, caller 提供 buffer, 减少 Box 分配.
     ///
-    /// `buf` 长度必须是 `PAGE_SIZE`, 否则返回 InvalidInput.
+    /// `buf` length must match the page size carried by the vpid's pid.
     pub async fn read_into(&mut self, vpid: u64, buf: &mut [u8]) -> io::Result<()> {
-        if buf.len() != PAGE_SIZE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("buf len {} != PAGE_SIZE {}", buf.len(), PAGE_SIZE),
-            ));
-        }
         let pid = self.meta.read(vpid).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("vpid {} not mapped", vpid))
         })?;
+        let page_size = pid_page_size(&pid);
+        if buf.len() != page_size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("buf len {} != page_size {}", buf.len(), page_size),
+            ));
+        }
 
         let key = PageKey {
             file_id: pid.file_id(),
@@ -814,34 +831,34 @@ impl Pager {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "corrupt pid for vpid {vpid}: page_idx {} >= PAGES_PER_CHUNK",
+                    "corrupt pid for vpid {vpid}: page_idx {} >= slots for page_size {page_size}",
                     pid.page_idx()
                 ),
             )
         })?;
-        let off = page_idx as usize * PAGE_SIZE;
+        let off = page_idx as usize * page_size;
 
         if let Some(chunk_bytes) = self.nowchunks.peek_chunk(key) {
-            buf.copy_from_slice(&chunk_bytes[off..off + PAGE_SIZE]);
+            buf.copy_from_slice(&chunk_bytes[off..off + page_size]);
             return Ok(());
         }
 
         // WriteQueue 检索 (pending 或 completed)
         if let Some(chunk_bytes) = self.write_queue.peek_chunk_pending(key) {
-            buf.copy_from_slice(&chunk_bytes[off..off + PAGE_SIZE]);
+            buf.copy_from_slice(&chunk_bytes[off..off + page_size]);
             return Ok(());
         }
         if let Some(chunk_bytes) = self.write_queue.peek_chunk_completed(key) {
-            buf.copy_from_slice(&chunk_bytes[off..off + PAGE_SIZE]);
+            buf.copy_from_slice(&chunk_bytes[off..off + page_size]);
             return Ok(());
         }
         // ⭐ 异步落盘: in-flight 快照对读可见
         if let Some(bytes) = self.in_flight.get(&key) {
-            buf.copy_from_slice(&bytes[off..off + PAGE_SIZE]);
+            buf.copy_from_slice(&bytes[off..off + page_size]);
             return Ok(());
         }
 
-        if let Some(cached) = self.chunk_list.peek_page(key, page_idx) {
+        if let Some(cached) = self.chunk_list.peek_page(key, page_idx, page_size) {
             buf.copy_from_slice(cached);
             return Ok(());
         }
@@ -851,21 +868,27 @@ impl Pager {
                 .peek(&key.into())
                 .expect("just checked contains")
         } else {
-            let bytes = self.io.read_page(&self.block_dir, key, page_idx).await?;
+            let bytes = self
+                .io
+                .read_page(&self.block_dir, key, page_idx, page_size)
+                .await?;
             self.chunk_list.admit_page(key, page_idx, &bytes);
             self.chunk_list.note_page_miss(key, page_idx);
             buf.copy_from_slice(&bytes);
             return Ok(());
         };
 
-        buf.copy_from_slice(&chunk_arc[off..off + PAGE_SIZE]);
+        buf.copy_from_slice(&chunk_arc[off..off + page_size]);
         Ok(())
     }
 
     /// ⭐ 拿 page 的 owned 副本 (COW). 修改返回的 bytes 不影响 chunk_list 旧值.
     ///
     /// 内部: read 已经返回 Box, 直接转发.
-    pub async fn take_page_for_write(&mut self, vpid: u64) -> io::Result<crate::page_pool::PageBuf> {
+    pub async fn take_page_for_write(
+        &mut self,
+        vpid: u64,
+    ) -> io::Result<crate::page_pool::PageBuf> {
         self.read(vpid).await
     }
 
@@ -917,7 +940,11 @@ impl Pager {
     /// 而在 `PageWriteBatch::submit` 内部 `nowchunks.write_page_with_vpid`
     /// 静默写入到错误位置. caller 应保证 vpid 存在 (recover 后从 MetaPage
     /// 拿到的 root_vpid 都已映射).
-    pub async fn write_page(&mut self, vpid: u64, data: impl Into<crate::page_pool::PageBuf>) -> io::Result<()> {
+    pub async fn write_page(
+        &mut self,
+        vpid: u64,
+        data: impl Into<crate::page_pool::PageBuf>,
+    ) -> io::Result<()> {
         let data = data.into();
         // 验证 vpid 已映射 (防御性)
         if self.meta.read(vpid).is_none() {
@@ -1249,7 +1276,10 @@ mod tests {
     fn page_write_batch_max_pages_limit() {
         let mut b = PageWriteBatch::new();
         for i in 0..MAX_BATCH_PAGES {
-            b.add(i as u64, crate::page_pool::PageBuf::from_array([0u8; PAGE_SIZE]));
+            b.add(
+                i as u64,
+                crate::page_pool::PageBuf::from_array([0u8; PAGE_SIZE]),
+            );
         }
         assert_eq!(b.len(), MAX_BATCH_PAGES);
 
@@ -1257,7 +1287,10 @@ mod tests {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut b = PageWriteBatch::new();
             for i in 0..MAX_BATCH_PAGES + 1 {
-                b.add(i as u64, crate::page_pool::PageBuf::from_array([0u8; PAGE_SIZE]));
+                b.add(
+                    i as u64,
+                    crate::page_pool::PageBuf::from_array([0u8; PAGE_SIZE]),
+                );
             }
         }));
         assert!(result.is_err(), "超过 16 page 应 panic");

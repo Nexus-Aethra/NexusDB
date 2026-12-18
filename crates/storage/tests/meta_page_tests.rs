@@ -249,9 +249,9 @@ fn meta_page_flush_yields_valid_pager_parseable_page() {
         // 用 leaf_get 验证
         use page::leaf_get;
         let v = leaf_get(page.as_ref(), b"default").unwrap();
-        assert_eq!(v, 1u64.to_le_bytes().to_vec());
+        assert_eq!(v, storage::DbEntry::legacy(1).encode().to_vec());
         let v = leaf_get(page.as_ref(), b"analytics").unwrap();
-        assert_eq!(v, 2u64.to_le_bytes().to_vec());
+        assert_eq!(v, storage::DbEntry::legacy(2).encode().to_vec());
     });
 }
 

@@ -250,16 +250,14 @@ impl StorageEngine {
             }
             for other_pk in candidates {
                 let other_rk = ks::encode_string(&other_pk);
-                let Some(other_row) = self.stage_read(stage, db, table, &other_rk).await?
-                else {
+                let Some(other_row) = self.stage_read(stage, db, table, &other_rk).await? else {
                     continue;
                 };
                 if other_row.first() != Some(&row::TAG_ROW) {
                     continue;
                 }
                 let other_values = row::decode_row(&schema, &other_row).map_err(schema_err)?;
-                if crate::sql_rows::index_vals_bytes(&schema, idx, &other_values)
-                    .as_deref()
+                if crate::sql_rows::index_vals_bytes(&schema, idx, &other_values).as_deref()
                     == Some(nv.as_slice())
                 {
                     let colnames = if idx.cols.len() == 1 {
@@ -307,10 +305,8 @@ impl StorageEngine {
                     .insert(ks::encode_index_entry(idx.iid, &ov, pk), None);
             }
             if let Some(nv) = new_iv {
-                st.overlay.insert(
-                    ks::encode_index_entry(idx.iid, &nv, pk),
-                    Some(Vec::new()),
-                );
+                st.overlay
+                    .insert(ks::encode_index_entry(idx.iid, &nv, pk), Some(Vec::new()));
             }
         }
         if count_delta && old.is_none() {
@@ -535,7 +531,10 @@ impl StorageEngine {
         }
         let next = match (schema.columns[i].ty, &values[i], delta) {
             (ColType::I64, ColValue::I64(v), crate::sql_rows::RowIncrDelta::Int(d)) => {
-                ColValue::I64(v.checked_add(*d).ok_or_else(|| schema_err("integer increment overflow"))?)
+                ColValue::I64(
+                    v.checked_add(*d)
+                        .ok_or_else(|| schema_err("integer increment overflow"))?,
+                )
             }
             (ColType::F64, ColValue::F64(v), crate::sql_rows::RowIncrDelta::Float(d)) => {
                 let n = *v + d;
@@ -731,7 +730,9 @@ impl StorageEngine {
                         };
                         let seq = next_seq;
                         next_seq += 1;
-                        let loc = backend.segments.write_value(data_id, txn_id, seq, val, false)?;
+                        let loc = backend
+                            .segments
+                            .write_value(data_id, txn_id, seq, val, false)?;
                         prepared.push(Prepared {
                             db: db.clone(),
                             table: table.clone(),
@@ -764,7 +765,11 @@ impl StorageEngine {
                                 table: table.clone(),
                                 pkey: pkey.clone(),
                                 value: None,
-                                action: PrepAction::Delete { data_id: id, seq, loc },
+                                action: PrepAction::Delete {
+                                    data_id: id,
+                                    seq,
+                                    loc,
+                                },
                             });
                         }
                     }

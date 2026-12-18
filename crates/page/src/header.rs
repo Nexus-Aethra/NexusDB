@@ -18,8 +18,16 @@
 
 use crate::error::PageError;
 
-/// Page 固定大小: 16 KiB (与 DESIGN 4.3.1 一致).
+/// Default/legacy page size: 16 KiB.
 pub const PAGE_SIZE: usize = 16 * 1024;
+
+/// Runtime page sizes supported by the page layout.
+pub const SUPPORTED_PAGE_SIZES: [usize; 4] = [4 * 1024, 8 * 1024, 16 * 1024, 32 * 1024];
+
+/// Return whether `page_size` is one of the supported runtime layouts.
+pub fn is_supported_page_size(page_size: usize) -> bool {
+    SUPPORTED_PAGE_SIZES.contains(&page_size)
+}
 
 /// Page Header 大小.
 pub const PAGE_HEADER_SIZE: usize = 40;
@@ -89,13 +97,17 @@ pub struct PageHeader {
 const _: [(); 40] = [(); std::mem::size_of::<PageHeader>()];
 
 impl PageHeader {
-    /// 从 page buffer 借用 header. 仅在 PAGE_SIZE 缓冲上调用.
-    pub fn from_page(page: &[u8; PAGE_SIZE]) -> &Self {
-        unsafe { &*(page.as_ptr() as *const PageHeader) }
+    /// Borrow the header from a page buffer. Short slices return `None`
+    /// instead of creating an out-of-bounds reference.
+    pub fn from_page(page: &[u8]) -> Option<&Self> {
+        (page.len() >= std::mem::size_of::<PageHeader>())
+            .then(|| unsafe { &*(page.as_ptr() as *const PageHeader) })
     }
 
-    pub fn from_page_mut(page: &mut [u8; PAGE_SIZE]) -> &mut Self {
-        unsafe { &mut *(page.as_mut_ptr() as *mut PageHeader) }
+    /// Mutably borrow the header from a page buffer. Short slices return `None`.
+    pub fn from_page_mut(page: &mut [u8]) -> Option<&mut Self> {
+        (page.len() >= std::mem::size_of::<PageHeader>())
+            .then(|| unsafe { &mut *(page.as_mut_ptr() as *mut PageHeader) })
     }
 }
 
@@ -234,8 +246,9 @@ pub fn page_free_space(page: &[u8]) -> usize {
         (hdr.checkpoint_count as usize).max(crate::checkpoint::needed_checkpoint_count(key_count));
     let cp_size = crate::checkpoint::checkpoint_area_size(seg_count);
 
-    // checkpoint array 起始 = CHECKPOINT_AREA_END - cp_size
-    let cp_start = CHECKPOINT_AREA_END.saturating_sub(cp_size);
+    // checkpoint array 起始 = page_end - cp_size (runtime slice length)
+    let cp_end = page.len().saturating_sub(PAGE_FOOTER_SIZE);
+    let cp_start = cp_end.saturating_sub(cp_size);
 
     cp_start.saturating_sub(free_off)
 }
@@ -249,13 +262,49 @@ pub fn page_check_magic(page: &[u8]) -> Result<(), PageError> {
     }
 }
 
+/// Page size is self-described in the former reserved header bytes.  Zero is
+/// interpreted as the legacy 16 KiB size so existing directories stay readable.
+pub const PAGE_SIZE_FIELD_OFF: usize = 0x22;
+
+/// Read the declared page size.  Unsupported/corrupt values return `None`.
+pub fn page_declared_page_size(page: &[u8]) -> Option<usize> {
+    if page.len() < PAGE_SIZE_FIELD_OFF + 2 {
+        return None;
+    }
+    let raw = u16::from_le_bytes(
+        page[PAGE_SIZE_FIELD_OFF..PAGE_SIZE_FIELD_OFF + 2]
+            .try_into()
+            .expect("2B page size"),
+    );
+    let size = if raw == 0 { PAGE_SIZE } else { raw as usize };
+    is_supported_page_size(size).then_some(size)
+}
+
+/// Read the declared page size, falling back to the legacy default for old or
+/// best-effort callers.  Recovery/scanner validation should use
+/// [`page_declared_page_size`] instead.
+pub fn page_page_size(page: &[u8]) -> usize {
+    page_declared_page_size(page).unwrap_or(PAGE_SIZE)
+}
+
+/// Record the runtime page size in the header.
+pub fn page_set_page_size(page: &mut [u8], page_size: usize) {
+    let raw = if page_size == PAGE_SIZE {
+        0
+    } else {
+        page_size as u16
+    };
+    page[PAGE_SIZE_FIELD_OFF..PAGE_SIZE_FIELD_OFF + 2].copy_from_slice(&raw.to_le_bytes());
+}
+
 /// 把 page header 初始化 (清零 + 写 magic + type).
-pub fn page_init_header(page: &mut [u8; PAGE_SIZE], pt: PageType) {
+pub fn page_init_header(page: &mut [u8], pt: PageType) {
     page.fill(0);
     page[0..4].copy_from_slice(&PAGE_MAGIC);
     page[4] = pt as u8;
     page_set_free_off(page, PAGE_HEADER_SIZE as u16);
     page_set_key_count(page, 0);
+    page_set_page_size(page, page.len());
 }
 
 #[cfg(test)]
@@ -304,6 +353,17 @@ mod tests {
         // 全零页 (未初始化) 不得误报
         let zero = [0u8; PAGE_SIZE];
         assert!(page_validate_checksum(&zero).is_ok(), "全零页 = 旧版页");
+    }
+
+    #[test]
+    fn short_header_access_is_rejected() {
+        let short = [0u8; 8];
+        assert!(PageHeader::from_page(&short).is_none());
+        assert!(PageHeader::from_page_mut(&mut [0u8; 8]).is_none());
+        assert!(page_declared_page_size(&[]).is_none());
+        assert!(page_declared_page_size(&short).is_none());
+        let full = [0u8; PAGE_SIZE];
+        assert!(PageHeader::from_page(&full).is_some());
     }
 
     /// 校验和必须覆盖**除自身外**的全部字节 (改 vpid / key_count / item 区都算).

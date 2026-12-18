@@ -45,7 +45,7 @@ pub fn run<W: Write>(globals: &Globals, vpid: u64, neighbors: bool, mut out: W) 
         }
 
         if neighbors {
-            let neighbor_vpids = compute_neighbor_vpids(vpid);
+            let neighbor_vpids = compute_neighbor_vpids(vpid, coord.page_size);
             for nvpid in &neighbor_vpids {
                 let ncoord = match locate.resolve(*nvpid, crate::pid::Strategy::MateThenArithmetic)
                 {
@@ -73,9 +73,16 @@ pub fn run<W: Write>(globals: &Globals, vpid: u64, neighbors: bool, mut out: W) 
 }
 
 /// Compute the set of neighbour vpids to read for context.
-fn compute_neighbor_vpids(vpid: u64) -> Vec<u64> {
+fn compute_neighbor_vpids(vpid: u64, page_size: u16) -> Vec<u64> {
     let mut out = Vec::new();
-    // Same chunk boundaries: PAGES_PER_CHUNK = 64, so chunk_start = (vpid/64)*64
+    if page_size != 16 * 1024 {
+        if vpid > 0 {
+            out.push(vpid - 1);
+        }
+        out.push(vpid + 1);
+        return out;
+    }
+    // Legacy 16 KiB vpid arithmetic keeps the original chunk-neighbour view.
     let chunk_start = (vpid / 64) * 64;
     let chunk_end = chunk_start + 64;
     // Add the immediate neighbours
@@ -97,7 +104,7 @@ fn compute_neighbor_vpids(vpid: u64) -> Vec<u64> {
     out
 }
 
-fn emit_row<W: Write>(out: &mut W, globals: &Globals, shard_id: u32, vpid: u64, buf: &[u8; 16384]) {
+fn emit_row<W: Write>(out: &mut W, globals: &Globals, shard_id: u32, vpid: u64, buf: &[u8]) {
     let r = crate::page_decode::PageReport::decode(buf, vpid);
     let vpid_str = format_vpid(vpid, globals.hex_vpid);
 
@@ -166,7 +173,7 @@ fn emit_neighbor_row<W: Write>(
     globals: &Globals,
     shard_id: u32,
     vpid: u64,
-    buf: &[u8; 16384],
+    buf: &[u8],
 ) {
     let r = crate::page_decode::PageReport::decode(buf, vpid);
     let vpid_str = format_vpid(vpid, globals.hex_vpid);

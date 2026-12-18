@@ -157,8 +157,7 @@ fn encode_record_v2(
         ));
     }
     let val = value.unwrap_or(&[]);
-    let payload_len =
-        1 + 2 + db.len() + 2 + table.len() + 4 + pkey.len() + 24 + 4 + val.len();
+    let payload_len = 1 + 2 + db.len() + 2 + table.len() + 4 + pkey.len() + 24 + 4 + val.len();
     buf.reserve(8 + payload_len);
     buf.extend_from_slice(&(payload_len as u32).to_le_bytes());
     let crc_pos = buf.len();
@@ -538,8 +537,7 @@ mod tests {
     fn v2_record_roundtrip_and_v1_compat() {
         let mut buf = Vec::new();
         encode_record(&mut buf, "db", "t", b"old", Some(b"v0")).unwrap();
-        encode_record_v2(&mut buf, OP_PUT_V2, "db", "t", b"k", Some(b"v1"), 42, 7, 99)
-            .unwrap();
+        encode_record_v2(&mut buf, OP_PUT_V2, "db", "t", b"k", Some(b"v1"), 42, 7, 99).unwrap();
         encode_record_v2(&mut buf, OP_DEL_V2, "db", "t", b"k", None, 42, 7, 100).unwrap();
         let recs = decode_records(&buf);
         assert_eq!(recs.len(), 3);

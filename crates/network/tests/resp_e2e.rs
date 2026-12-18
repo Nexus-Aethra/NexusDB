@@ -192,13 +192,13 @@ fn has_segment_store(root: &std::path::Path) -> bool {
             if ent.file_name() == "segments"
                 && let Ok(sub) = std::fs::read_dir(&path)
             {
-                 for s in sub.flatten() {
-                     if s.file_name().to_string_lossy().starts_with("db_")
-                         && s.path().join("handles").join("handle.base").exists()
-                     {
-                         return true;
-                     }
-                 }
+                for s in sub.flatten() {
+                    if s.file_name().to_string_lossy().starts_with("db_")
+                        && s.path().join("handles").join("handle.base").exists()
+                    {
+                        return true;
+                    }
+                }
             }
             if walk(&path) {
                 return true;
@@ -2117,9 +2117,11 @@ fn resp_segment_table_format_e2e() {
     assert_eq!(read_replies(&mut s, 1)[0], b"+OK\r\n");
     s.write_all(&cmd(&[b"GET", b"k1"])).unwrap();
     assert_eq!(read_replies(&mut s, 1)[0], b"$10\r\nv1-updated\r\n");
-    s.write_all(&cmd(&[b"MSET", b"m1", b"a", b"m2", b"b"])).unwrap();
+    s.write_all(&cmd(&[b"MSET", b"m1", b"a", b"m2", b"b"]))
+        .unwrap();
     assert_eq!(read_replies(&mut s, 1)[0], b"+OK\r\n");
-    s.write_all(&cmd(&[b"MGET", b"m1", b"missing", b"m2"])).unwrap();
+    s.write_all(&cmd(&[b"MGET", b"m1", b"missing", b"m2"]))
+        .unwrap();
     assert_eq!(
         read_replies(&mut s, 1)[0],
         b"*3\r\n$1\r\na\r\n$-1\r\n$1\r\nb\r\n"

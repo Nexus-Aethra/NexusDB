@@ -83,7 +83,7 @@ pub fn run<W: Write>(
         };
         any_ok = true;
 
-        let page_bytes: &[u8] = &*buf;
+        let page_bytes: &[u8] = &buf;
         let pt = page_type(page_bytes);
 
         if pt != page::PageType::Leaf && pt != page::PageType::Meta {

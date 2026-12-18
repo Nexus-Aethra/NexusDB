@@ -29,7 +29,7 @@ pub const PAGE_SIZE: usize = 16 * 1024;
 #[derive(Debug)]
 pub enum PageRead {
     /// Page bytes read successfully from disk.
-    Ok(Box<[u8; PAGE_SIZE]>),
+    Ok(Box<[u8]>),
     /// `.block` file for `DiskCoord::file_id` does not exist on disk.
     BlockFileMissing { file_id: u32 },
     /// The `.block` file is too short to contain this page.
@@ -67,11 +67,12 @@ pub fn read_page(shard: &ShardDir, coord: DiskCoord) -> PageRead {
     let block = block.clone();
 
     let offset = coord.file_offset();
+    let page_size = coord.page_size as usize;
 
     // Sanity check size before opening. A too-short block file is not an
     // error -- it just means the page lives past the end of the file
     // (vacant or never written).
-    if block.size_bytes < offset + PAGE_SIZE as u64 {
+    if block.size_bytes < offset + page_size as u64 {
         return PageRead::BlockFileTruncated {
             file_id: block.file_id,
             path: block.path.clone(),
@@ -99,7 +100,7 @@ pub fn read_page(shard: &ShardDir, coord: DiskCoord) -> PageRead {
         };
     }
 
-    let mut buf = vec![0u8; PAGE_SIZE].into_boxed_slice();
+    let mut buf = vec![0u8; page_size].into_boxed_slice();
     let buf_mut: &mut [u8] = &mut buf;
     if let Err(e) = file.read_exact(buf_mut) {
         return PageRead::IoError {
@@ -110,25 +111,13 @@ pub fn read_page(shard: &ShardDir, coord: DiskCoord) -> PageRead {
         };
     }
 
-    let arr: [u8; PAGE_SIZE] = match buf.into_vec().try_into() {
-        Ok(a) => a,
-        Err(_) => {
-            // Cannot happen -- we asked for exactly PAGE_SIZE bytes.
-            return PageRead::IoError {
-                file_id: block.file_id,
-                path: block.path,
-                offset,
-                source: std::io::Error::other("read_exact returned wrong length"),
-            };
-        }
-    };
-    PageRead::Ok(Box::new(arr))
+    PageRead::Ok(buf)
 }
 
 /// Convenience: return the bytes wrapped in `Some`, or convert any failure
 /// path into an `Err(ScannerError)`. Used by code paths that *require* a page
 /// to proceed (e.g. `header -vpid N` in strict mode).
-pub fn read_page_strict(shard: &ShardDir, coord: DiskCoord) -> Result<Box<[u8; PAGE_SIZE]>> {
+pub fn read_page_strict(shard: &ShardDir, coord: DiskCoord) -> Result<Box<[u8]>> {
     match read_page(shard, coord) {
         PageRead::Ok(b) => Ok(b),
         PageRead::BlockFileMissing { file_id } => Err(ScannerError::VpidUnlocatable {
@@ -144,7 +133,7 @@ pub fn read_page_strict(shard: &ShardDir, coord: DiskCoord) -> Result<Box<[u8; P
             offset: coord.file_offset(),
             source: std::io::Error::other(format!(
                 "block {file_id} truncated: size={size}, need >={}",
-                coord.file_offset() + PAGE_SIZE as u64
+                coord.file_offset() + coord.page_size as u64
             )),
         }),
         PageRead::IoError {
