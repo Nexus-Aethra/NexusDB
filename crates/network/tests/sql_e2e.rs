@@ -102,16 +102,16 @@ fn has_segment_store(root: &std::path::Path) -> bool {
             if !path.is_dir() {
                 continue;
             }
-            if ent.file_name() == "segments" {
-                if let Ok(sub) = std::fs::read_dir(&path) {
-                    for s in sub.flatten() {
-                        if s.file_name().to_string_lossy().starts_with("db_")
-                            && s.path().join("handles").join("handle.base").exists()
-                        {
-                            return true;
-                        }
-                    }
-                }
+            if ent.file_name() == "segments"
+                && let Ok(sub) = std::fs::read_dir(&path)
+            {
+                 for s in sub.flatten() {
+                     if s.file_name().to_string_lossy().starts_with("db_")
+                         && s.path().join("handles").join("handle.base").exists()
+                     {
+                         return true;
+                     }
+                 }
             }
             if walk(&path) {
                 return true;
