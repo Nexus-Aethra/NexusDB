@@ -56,10 +56,19 @@ pub struct WalRecord {
     pub pkey: Vec<u8>,
     /// Some = put, None = delete.
     pub value: Option<Vec<u8>>,
+    /// v2 fields: segment data_id / txn id / logical seq (0 for legacy v1).
+    pub data_id: u64,
+    pub txn_id: u64,
+    pub seq: u64,
+    /// True for an `OP_TXN_COMMIT` decision record.
+    pub txn_commit: bool,
 }
 
 const OP_PUT: u8 = 1;
 const OP_DEL: u8 = 2;
+const OP_PUT_V2: u8 = 3;
+const OP_DEL_V2: u8 = 4;
+const OP_TXN_COMMIT: u8 = 5;
 
 /// CRC32 (IEEE) 查表实现 (零依赖; ⭐ v2/F62 pub — OCC 读集指纹复用).
 pub fn crc32(data: &[u8]) -> u32 {
@@ -129,6 +138,49 @@ fn encode_record(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn encode_record_v2(
+    buf: &mut Vec<u8>,
+    op: u8,
+    db: &str,
+    table: &str,
+    pkey: &[u8],
+    value: Option<&[u8]>,
+    data_id: u64,
+    txn_id: u64,
+    seq: u64,
+) -> io::Result<()> {
+    if db.len() > u16::MAX as usize || table.len() > u16::MAX as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "WAL record name too long",
+        ));
+    }
+    let val = value.unwrap_or(&[]);
+    let payload_len =
+        1 + 2 + db.len() + 2 + table.len() + 4 + pkey.len() + 24 + 4 + val.len();
+    buf.reserve(8 + payload_len);
+    buf.extend_from_slice(&(payload_len as u32).to_le_bytes());
+    let crc_pos = buf.len();
+    buf.extend_from_slice(&[0u8; 4]);
+    let p0 = buf.len();
+    buf.push(op);
+    buf.extend_from_slice(&(db.len() as u16).to_le_bytes());
+    buf.extend_from_slice(db.as_bytes());
+    buf.extend_from_slice(&(table.len() as u16).to_le_bytes());
+    buf.extend_from_slice(table.as_bytes());
+    buf.extend_from_slice(&(pkey.len() as u32).to_le_bytes());
+    buf.extend_from_slice(pkey);
+    buf.extend_from_slice(&data_id.to_le_bytes());
+    buf.extend_from_slice(&txn_id.to_le_bytes());
+    buf.extend_from_slice(&seq.to_le_bytes());
+    buf.extend_from_slice(&(val.len() as u32).to_le_bytes());
+    buf.extend_from_slice(val);
+    let crc = crc32(&buf[p0..]);
+    buf[crc_pos..crc_pos + 4].copy_from_slice(&crc.to_le_bytes());
+    Ok(())
+}
+
 /// 从字节流解码全部完好记录 (torn tail 静默截断).
 pub fn decode_records(data: &[u8]) -> Vec<WalRecord> {
     let mut out = Vec::new();
@@ -171,21 +223,50 @@ fn decode_payload(p: &[u8]) -> Option<WalRecord> {
     pos += 4;
     let pkey = p.get(pos..pos + key_len)?.to_vec();
     pos += key_len;
+    let (data_id, txn_id, seq) = if op >= OP_PUT_V2 {
+        let data_id = u64::from_le_bytes(p.get(pos..pos + 8)?.try_into().ok()?);
+        pos += 8;
+        let txn_id = u64::from_le_bytes(p.get(pos..pos + 8)?.try_into().ok()?);
+        pos += 8;
+        let seq = u64::from_le_bytes(p.get(pos..pos + 8)?.try_into().ok()?);
+        pos += 8;
+        (data_id, txn_id, seq)
+    } else {
+        (0, 0, 0)
+    };
     let val_len = u32::from_le_bytes(p.get(pos..pos + 4)?.try_into().ok()?) as usize;
     pos += 4;
     let val = p.get(pos..pos + val_len)?.to_vec();
     match op {
-        OP_PUT => Some(WalRecord {
+        OP_PUT | OP_PUT_V2 => Some(WalRecord {
             db,
             table,
             pkey,
             value: Some(val),
+            data_id,
+            txn_id,
+            seq,
+            txn_commit: false,
         }),
-        OP_DEL => Some(WalRecord {
+        OP_DEL | OP_DEL_V2 => Some(WalRecord {
             db,
             table,
             pkey,
             value: None,
+            data_id,
+            txn_id,
+            seq,
+            txn_commit: false,
+        }),
+        OP_TXN_COMMIT => Some(WalRecord {
+            db,
+            table,
+            pkey,
+            value: None,
+            data_id: 0,
+            txn_id,
+            seq,
+            txn_commit: true,
         }),
         _ => None,
     }
@@ -276,6 +357,76 @@ impl WalWriter {
     /// 记录一次 delete.
     pub fn append_del(&mut self, db: &str, table: &str, pkey: &[u8]) -> io::Result<()> {
         encode_record(&mut self.buf, db, table, pkey, None)
+    }
+
+    /// WAL v2 put: carries segment data_id / txn_id / seq for idempotent replay.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_put_v2(
+        &mut self,
+        db: &str,
+        table: &str,
+        pkey: &[u8],
+        value: &[u8],
+        data_id: u64,
+        txn_id: u64,
+        seq: u64,
+    ) -> io::Result<()> {
+        encode_record_v2(
+            &mut self.buf,
+            OP_PUT_V2,
+            db,
+            table,
+            pkey,
+            Some(value),
+            data_id,
+            txn_id,
+            seq,
+        )
+    }
+
+    /// WAL v2 delete: carries data_id / txn_id / seq.
+    pub fn append_del_v2(
+        &mut self,
+        db: &str,
+        table: &str,
+        pkey: &[u8],
+        data_id: u64,
+        txn_id: u64,
+        seq: u64,
+    ) -> io::Result<()> {
+        encode_record_v2(
+            &mut self.buf,
+            OP_DEL_V2,
+            db,
+            table,
+            pkey,
+            None,
+            data_id,
+            txn_id,
+            seq,
+        )
+    }
+
+    /// WAL v2 transaction commit decision: recovery only applies records
+    /// tagged with `txn_id` when this record is present and durable.
+    pub fn append_txn_commit(
+        &mut self,
+        db: &str,
+        table: &str,
+        txn_id: u64,
+        seq: u64,
+    ) -> io::Result<()> {
+        encode_record_v2(
+            &mut self.buf,
+            OP_TXN_COMMIT,
+            db,
+            table,
+            &[],
+            None,
+            0,
+            txn_id,
+            seq,
+        )
     }
 
     /// 有未持久化内容 (buf 或已写未 sync).
@@ -381,6 +532,26 @@ mod tests {
         assert_eq!(recs[0].value.as_deref(), Some(b"val-a".as_ref()));
         assert_eq!(recs[1].table, "t2");
         assert_eq!(recs[1].value, None);
+    }
+
+    #[test]
+    fn v2_record_roundtrip_and_v1_compat() {
+        let mut buf = Vec::new();
+        encode_record(&mut buf, "db", "t", b"old", Some(b"v0")).unwrap();
+        encode_record_v2(&mut buf, OP_PUT_V2, "db", "t", b"k", Some(b"v1"), 42, 7, 99)
+            .unwrap();
+        encode_record_v2(&mut buf, OP_DEL_V2, "db", "t", b"k", None, 42, 7, 100).unwrap();
+        let recs = decode_records(&buf);
+        assert_eq!(recs.len(), 3);
+        assert_eq!(recs[0].value.as_deref(), Some(b"v0".as_ref()));
+        assert_eq!(recs[0].data_id, 0);
+        assert_eq!(recs[1].value.as_deref(), Some(b"v1".as_ref()));
+        assert_eq!(recs[1].data_id, 42);
+        assert_eq!(recs[1].txn_id, 7);
+        assert_eq!(recs[1].seq, 99);
+        assert_eq!(recs[2].value, None);
+        assert_eq!(recs[2].data_id, 42);
+        assert_eq!(recs[2].seq, 100);
     }
 
     #[test]

@@ -37,6 +37,8 @@ use crate::pager::Pager;
 use crate::pager_io::PagerIo;
 use crate::recover::{recover_for_shard_with_log, recover_with_log, shard_dir_path};
 use crate::registry::{DbHandle, DbRegistry, RegistryError};
+use crate::segment_table::SegmentBackend;
+use crate::table_directory::TABLE_FORMAT_SEGMENT_V2;
 use crate::table_directory::TableDirectory;
 use crate::types::{
     DEFAULT_DB_ID, DEFAULT_DB_NAME, DEFAULT_SHARD_ID, DbId, IoBackend, IoBackendConfig, PAGE_SIZE,
@@ -170,6 +172,14 @@ pub struct StorageEngine {
     pub bloom_skip_count: u64,
     /// ⭐ WAL (F60): per-shard 预写日志 (None = Off 档 / 重放期间).
     pub(crate) wal: Option<crate::wal::WalWriter>,
+    /// ⭐ Phase 1: per-(shard, db) segment backends (handles + segments), lazy opened.
+    pub(crate) segment_backends: std::collections::HashMap<String, SegmentBackend>,
+    /// ⭐ Phase 2: monotonic transaction id generator for WAL v2 TxnCommit.
+    pub(crate) next_txn_id: u64,
+    /// ⭐ Phase 2: tombstone count per (db, table) for background purge trigger.
+    pub(crate) segment_tombstone_counts: std::collections::HashMap<(String, String), usize>,
+    /// ⭐ Phase 2: last background segment maintenance tick.
+    pub(crate) last_segment_maint: std::time::Instant,
     /// ⭐ M3-1 (CBO 统计): 每 (db, table) 近似行数 (内存增量维护).
     /// put 新 key +1 (覆盖不加, 由 put_physical 返回 existed), delete -1;
     /// put_many 近似 +N (覆盖会高估). 重启后从 0 重算 (持久化 M3-1b).
@@ -398,6 +408,14 @@ impl StorageEngine {
             index_blooms: std::collections::HashMap::new(),
             bloom_skip_count: 0,
             wal: None, // 重放期间保持 None (append 自动跳过)
+            segment_backends: std::collections::HashMap::new(),
+            next_txn_id: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(1)
+                .max(1),
+            segment_tombstone_counts: std::collections::HashMap::new(),
+            last_segment_maint: std::time::Instant::now(),
             row_counts: std::collections::HashMap::new(),
             distinct_counts: std::collections::HashMap::new(),
             range_counts: std::collections::HashMap::new(),
@@ -424,8 +442,9 @@ impl StorageEngine {
             let segs = crate::wal::WalWriter::existing_segments(&wal_dir, shard_id);
             if !segs.is_empty() {
                 engine.replay_wal_segments(&segs).await;
-                // 重放产物立即全量落盘 (数据+meta), 之后段可安全删除
+                // 重放产物立即全量落盘 (数据+meta+segment), 之后段可安全删除
                 engine.pager.flush().await?;
+                engine.sync_segment_backends()?;
                 crate::wal::WalWriter::purge_replayed(&segs);
             }
             engine.wal = Some(
@@ -451,10 +470,9 @@ impl StorageEngine {
         let mut applied = 0u64;
         let mut skipped = 0u64;
         let mut errors = 0u64;
+        let mut all: Vec<crate::wal::WalRecord> = Vec::new();
         for seg in segs {
             // ⭐ 2026-10-17 (审计新 P1-2): 段文件读失败必须显式记录.
-            // 旧实现 `let Ok(data) = ... else { continue }` 静默跳过 —
-            // 段被 purge/损坏时, 该段全部记录丢失且无迹可查.
             let data = match std::fs::read(seg) {
                 Ok(d) => d,
                 Err(e) => {
@@ -466,49 +484,71 @@ impl StorageEngine {
                     continue;
                 }
             };
-            for rec in crate::wal::decode_records(&data) {
-                let r = match &rec.value {
-                    Some(v) => {
-                        // 惰性建表窗口: 表未持久化时重建 (db 必须存在 —
-                        // create_db 路径已强制落盘; 不存在 = 已 drop, 跳过)
-                        if self.ensure_table(&rec.db, &rec.table).await.is_err() {
-                            skipped += 1;
-                            continue;
-                        }
-                        self.put_physical(&rec.db, &rec.table, &rec.pkey, v)
-                            .await
-                            .map(|_| ())
-                    }
+            all.extend(crate::wal::decode_records(&data));
+        }
+        // Phase 2: only transactions with a durable TxnCommit decision are
+        // replayed; uncommitted tagged records are ignored.
+        let committed: std::collections::HashSet<u64> = all
+            .iter()
+            .filter(|r| r.txn_commit)
+            .map(|r| r.txn_id)
+            .collect();
+        for rec in all {
+            if rec.txn_commit {
+                applied += 1;
+                continue;
+            }
+            if !crate::segment_txn::wal_record_committed(&rec, &committed) {
+                skipped += 1;
+                continue;
+            }
+            // 惰性建表窗口: 表未持久化时重建 (db 必须存在 —
+            // create_db 路径已强制落盘; 不存在 = 已 drop, 跳过)
+            if self.ensure_table(&rec.db, &rec.table).await.is_err() {
+                skipped += 1;
+                continue;
+            }
+            let is_seg = matches!(
+                self.table_entry(&rec.db, &rec.table).await,
+                Ok(Some(e)) if e.format == TABLE_FORMAT_SEGMENT_V2
+            );
+            let r = if is_seg && rec.data_id != 0 {
+                self.replay_segment_wal_record(&rec).await.map(|_| ())
+            } else {
+                match &rec.value {
+                    Some(v) => self
+                        .put_physical(&rec.db, &rec.table, &rec.pkey, v)
+                        .await
+                        .map(|_| ()),
                     None => self
                         .delete_physical(&rec.db, &rec.table, &rec.pkey)
                         .await
                         .map(|_| ()),
-                };
-                match r {
-                    Ok(()) => applied += 1,
-                    // db/table 已删等陈旧记录 — 预期内, 计次不刷屏
-                    Err(e) if is_stale_replay_err(&e) => {
-                        skipped += 1;
-                    }
-                    // ⭐ 2026-10-17 (审计新 P1-2): 其他错误 (IO/页损坏/解码失败)
-                    // 必须显式记录. 旧实现全部计入 skipped 并归因 "stale db/table",
-                    // 真实故障被静默吞掉 → 数据丢失且无日志无指标.
-                    Err(e) => {
-                        errors += 1;
-                        if errors <= 10 {
-                            // 防刷屏: 前 10 条打详情, 其余计入总数
-                            eprintln!(
-                                "[storage] WAL replay ERROR: db={} table={} : {e}",
-                                rec.db, rec.table
-                            );
-                        }
+                }
+            };
+            match r {
+                Ok(()) => applied += 1,
+                // db/table 已删等陈旧记录 — 预期内, 计次不刷屏
+                Err(e) if is_stale_replay_err(&e) => {
+                    skipped += 1;
+                }
+                // ⭐ 2026-10-17 (审计新 P1-2): 其他错误 (IO/页损坏/解码失败)
+                // 必须显式记录. 旧实现全部计入 skipped 并归因 "stale db/table",
+                // 真实故障被静默吞掉 → 数据丢失且无日志无指标.
+                Err(e) => {
+                    errors += 1;
+                    if errors <= 10 {
+                        eprintln!(
+                            "[storage] WAL replay ERROR: db={} table={} : {e}",
+                            rec.db, rec.table
+                        );
                     }
                 }
             }
         }
         if applied + skipped + errors > 0 {
             eprintln!(
-                "[storage] WAL replay: {applied} applied, {skipped} skipped (stale db/table), {errors} ERRORS"
+                "[storage] WAL replay: {applied} applied, {skipped} skipped (stale/uncommitted), {errors} ERRORS"
             );
         }
     }
@@ -526,6 +566,7 @@ impl StorageEngine {
     /// 显式 flush: nowchunks → .block (pwrite + fsync) → chunk_list → meta flush.
     pub async fn flush(&mut self) -> io::Result<()> {
         self.pager.flush().await?;
+        self.sync_segment_backends()?;
         // ⭐ M3-1b: 统计随 flush 持久化 (重启后保留近似统计)
         self.save_stats();
         Ok(())
@@ -607,6 +648,7 @@ impl StorageEngine {
     pub fn wal_drop_sealed_if_meta_flushed(&mut self) {
         if self.pager.meta_all_flushed()
             && !self.pager.has_dirty_nowchunks()
+            && self.segments_clean()
             && let Some(w) = self.wal.as_mut()
         {
             w.drop_sealed();
@@ -689,9 +731,11 @@ impl StorageEngine {
         self.registry.create_db(&mut self.pager, name).await
     }
 
-    /// 删除一个 db. **不**清理 db 内 table 的 page (孤儿 vpid, LRU 自然驱逐).
+    /// 删除一个 db. 新格式 segment 数据目录会同步清理；旧格式页仍为孤儿页.
     pub async fn drop_db(&mut self, name: &str) -> Result<(), RegistryError> {
-        self.registry.drop_db(&mut self.pager, name).await
+        self.registry.drop_db(&mut self.pager, name).await?;
+        self.drop_segment_db_cleanup(name);
+        Ok(())
     }
 
     /// 拿 db 句柄. 不存在返回 `DbNotFound`.
@@ -722,6 +766,13 @@ impl StorageEngine {
 
     /// 删除指定 db 中的一张表.
     pub async fn drop_table(&mut self, db: &str, table: &str) -> Result<bool, RegistryError> {
+        let entry = {
+            let db_handle = self.registry.open_db(db)?;
+            db_handle.open_table_entry(&mut self.pager, table).await?
+        };
+        if entry.is_some_and(|e| e.format == TABLE_FORMAT_SEGMENT_V2) {
+            let _ = self.drop_segment_table_cleanup(db, table).await?;
+        }
         let db_handle = self.registry.open_db(db)?;
         db_handle.drop_table(&mut self.pager, table).await
     }
