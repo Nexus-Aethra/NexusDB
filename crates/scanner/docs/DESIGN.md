@@ -11,15 +11,15 @@
 > - `fix-mate`: rewrite page.mate slots in-place. Two modes: `--auto`
 >   (auto-repair via orphan copy scan) and `--vpid N --page-idx M` (explicit).
 >   In single-slot mode `--page-idx` is a file-wide page index. The physical
->   page size is inferred from dynamic slot flags, the target page header, or
->   consistent block metadata; when none is reliable,
+>   page size is inferred from dynamic slot flags or the target page header;
+>   when neither is reliable,
 >   `--page-size 4096|8192|16384|32768` is required.
 >   Conflicting evidence is rejected rather than silently assuming 16 KiB.
 >   Only scanner command that writes to disk.
 > - `export-force`: brute-force scan every page in every block, decode Leaf
 >   items, dedup by later-writes-wins, emit in key order. Does not rely on
 >   page.mate correctness — rescues data even when the engine cannot open.
-> - SegmentV2 toolchain (new 16 KiB segment table format):
+> - SegmentV2 toolchain:
 >   - `segments`: list `segments/db_<hex>/segments/seg_*.dat` files and their
 >     committed A/B headers (bytes, records, max_lsn, sequence, epoch).
 >   - `segment-dump`: decode committed records (`value`, `tombstone`,
@@ -31,19 +31,11 @@
 >     pages/log CRC and every alive handle reference (segment exists, record
 >     data_id matches, value/extent resolves). `--strict` exits non-zero on
 >     any error.
->   - `export-table`: export one table by name across all shards, from either
->     format; legacy expands overflow chains, segment_v2 resolves
->     index `key -> data_id` through the handle table and segment/extent
->     records.
->   - `migrate --db <db> --table <table> --out-dir <path>`: offline copy-based
->     migration of a legacy table to segment_v2. The source directory is never
->     modified; `--out-dir` must not exist. Writes the segment store + handle
->     table, rewrites data leaf values to 8-byte `data_id`s and upgrades the
->     TableDirectory entry to the 16-byte `segment_v2` form. Refuses when the
->     db already has a segment store or a leaf page cannot hold the compacted
->     values (export/reimport in that case).
->   - `dbs` now decodes both 8-byte legacy and 16-byte `TableEntry` values and
->     reports `format` + `page_size`.
+>   - `export-table`: export one segment_v2 table by name across all shards by
+>     resolving index `key -> data_id` through the handle table and
+>     segment/extent records.
+>   - `dbs` accepts only the 16-byte segment_v2 `TableEntry` form and reports
+>     `format` + `page_size`. B+Tree index pages support 4/8/16/32 KiB pages.
 
 This document is the contract. Implementation PRs (PR1..PR5) are expected to
 honour every "must" clause below. Any deviation needs a written rationale
@@ -466,7 +458,7 @@ vpid   page_type   items   first_key(last 8B hex)   last_key(last 8B hex)
 128    Internal    18      ...                      ...
 192    Leaf        9       ...
 
-$ nexusdb-scanner --dir E:\study export -tree 192 -format json > rescued.ndjson
+$ nexusdb-scanner --dir E:\study export-table --table chapters --db study --format json > rescued.ndjson
 $ wc -l rescued.ndjson
 ```
 
@@ -504,7 +496,7 @@ figuring out *why* the engine refused to open it.
 | PR | Scope | Date | Status |
 |---|---|---|---|---|
 | PR1 | Design docs + skeleton + `dbs`/`header`/`vpid` commands | 2026-08-21 | committed (`bc3018e`, `ba06683`) |
-| PR2.1 | dir module split + layout auto-discovery (L1/L2/L3/L4) | 2026-08-21 | committed (`77950b2`) |
+| PR2.1 | dir module split + layout auto-discovery (L1/L2/L3) | 2026-08-21 | committed (`77950b2`) |
 | PR2.2 | `tree.rs` (BFS traversal) + `verify` command | 2026-08-21 | committed (`4f1a7fd`) |
 | PR2.3 | `header --neighbors` | 2026-08-21 | committed | reading same-chunk neighbour pages |
 | PR2.4 | `commands/blame.rs` | 2026-08-21 | committed | bad page → tree path → impact range |

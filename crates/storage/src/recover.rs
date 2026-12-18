@@ -30,9 +30,7 @@ use std::path::{Path, PathBuf};
 use crate::alloc::{PidAllocator, VpidAllocator};
 use crate::file_at::FileAt;
 use crate::meta_cache::MetaCache;
-use crate::types::{
-    DEFAULT_DB_NAME, DEFAULT_SHARD_ID, PidLocation, offset_to_pid_sized, pages_per_chunk_for,
-};
+use crate::types::{PidLocation, offset_to_pid_sized, pages_per_chunk_for};
 
 /// Page magic "LCBP" = [0x4C, 0x43, 0x42, 0x50].
 const PAGE_MAGIC: [u8; 4] = [0x4C, 0x43, 0x42, 0x50];
@@ -82,19 +80,16 @@ pub struct RecoveredState {
 // 公开 API: recover(block_dir)
 // =====================================================================
 
-/// 启动 recover: 加载 `page.mate` (作为初值) + 扫描 `.block` 文件重建.
+/// 启动 recover: 直接加载 `block_dir/page.mate` + 扫描 `block_dir/*.block`.
 ///
-/// **Compat API**: 单 db 模式直接传 block_dir. 仍可工作, 内部委托给 `recover_for_shard`.
-///
-/// **新代码推荐用**: `recover_for_shard(block_root, shard_id)` 走
-/// `block_root/default/shard_{N}/` 路径, 跟 T12.13 多 db 命名空间统一.
+/// 显式直达目录模式适用于单 db 单 shard 调用方；不会推断或回退到其他布局。
 pub fn recover(block_dir: &Path) -> io::Result<RecoveredState> {
     recover_with_log(block_dir, false)
 }
 
 /// ⭐ meta log (实验): 指定是否启用日志继续追加.
 pub fn recover_with_log(block_dir: &Path, meta_log: bool) -> io::Result<RecoveredState> {
-    recover_for_shard_with_log(block_dir, DEFAULT_DB_NAME, DEFAULT_SHARD_ID, meta_log)
+    recover_dir_with_log(block_dir, meta_log)
 }
 
 /// ⭐ T12.12 公开 API: 按 `(block_root, db_name, shard_id)` 定位单 db 单 shard 目录
@@ -110,13 +105,7 @@ pub fn recover_with_log(block_dir: &Path, meta_log: bool) -> io::Result<Recovere
 ///         └── page.mate
 /// ```
 ///
-/// **单 db 兼容**: 调用方传 `("default", 0)`, 路径 = `block_root/default/shard_0/`.
-/// 等价于旧 `block_dir = block_root/default/shard_0/` 用法.
-///
-/// **Compat 模式**: 如果 `block_root` 本身直接是 block_dir (即里面已经有 `page.mate`
-/// 或 `.block` 文件, 没有 `db_name/shard_N/` 子目录), 自动 fallback 到旧行为.
-/// 这保证旧测试用 `OpenOptions::default().block_dir = "./data"` 直接当 block_dir 用
-/// 时仍然能 recover (而不要求先建子目录).
+/// 该 API 只接受上述 shard 目录布局；`block_root` 本身不会被视为 block_dir。
 pub fn recover_for_shard(
     block_root: &Path,
     db_name: &str,
@@ -128,7 +117,7 @@ pub fn recover_for_shard(
 /// ⭐ meta log (实验): recover + 日志开关.
 ///
 /// `meta_log=false` 且目录存在 `page.metlog.*` 时, `MetaCache::open_with_log`
-/// 会先把日志尾巴合并进 mate 再删段 (数据安全 + 旧路径兼容).
+/// 会先把日志尾巴合并进 mate 再删段.
 pub fn recover_for_shard_with_log(
     block_root: &Path,
     db_name: &str,
@@ -136,18 +125,10 @@ pub fn recover_for_shard_with_log(
     meta_log: bool,
 ) -> io::Result<RecoveredState> {
     let shard_dir = shard_dir_path(block_root, db_name, shard_id);
+    recover_dir_with_log(&shard_dir, meta_log)
+}
 
-    // 优先用 shard_dir; 如果不存在, 但 block_root 直接是旧 block_dir, fallback.
-    let block_dir: PathBuf = if shard_dir.exists() {
-        shard_dir
-    } else if block_root.join("page.mate").exists() || has_any_block(block_root) {
-        // 旧 layout: block_root 就是 block_dir (OpenOptions::default 单 db 模式)
-        block_root.to_path_buf()
-    } else {
-        // 全新 db, 用 shard_dir (后面会 ensure created)
-        shard_dir
-    };
-
+fn recover_dir_with_log(block_dir: &Path, meta_log: bool) -> io::Result<RecoveredState> {
     let mate_path = block_dir.join("page.mate");
     // ⭐ 审计 P2 (2026-10-17): 旧实现在 page.mate 缺失时用**固定共享路径**
     // `/tmp/nexus_recover_empty.mate` 兜底, 有两个严重后果:
@@ -180,7 +161,7 @@ pub fn recover_for_shard_with_log(
     //    旧位置数据仍有效).
 
     // 2. 收集 .block 文件, 按 file_id 升序 (G4 后可能有 file_id 空洞, 天然兼容)
-    let block_files = collect_block_files(&block_dir)?;
+    let block_files = collect_block_files(block_dir)?;
 
     // 3. ⭐ 扫描 .block 文件提取 (vpid → pid) 候选.
     //    ⭐ G3 主源切换: chunk 复用后 "pid 越大越新" 不再成立, 扫描 union
@@ -242,14 +223,14 @@ pub fn recover_for_shard_with_log(
         let cur = pid_alloc.current();
         let scanned_tuple = (cur.0, cur.1, cur.2 as u16);
         let saved_size = crate::types::pid_page_size(&saved);
-        let saved_chunk_legacy = scan
+        let saved_chunk_matches_size = scan
             .chunk_sizes
             .get(&(saved.file_id, saved.chunk_idx))
             .is_none_or(|set| set.len() == 1 && set.contains(&saved_size));
         // ⭐ 2026-10-17 (审计 P2): page_idx 的有效上界按页大小动态计算.
         if saved_tuple > scanned_tuple
             && saved.page_idx < pages_per_chunk_for(saved_size) as u16
-            && saved_chunk_legacy
+            && saved_chunk_matches_size
         {
             pid_alloc.set_initial_for_page_size(
                 saved_size,
@@ -272,19 +253,6 @@ pub fn recover_for_shard_with_log(
 /// 拼出单 db 单 shard 目录: `{block_root}/{db_name}/shard_{N}`.
 pub fn shard_dir_path(block_root: &Path, db_name: &str, shard_id: u32) -> PathBuf {
     block_root.join(db_name).join(format!("shard_{shard_id}"))
-}
-
-/// 检查 `dir` 是否有任何 `.block` 文件 (compat 探测).
-fn has_any_block(dir: &Path) -> bool {
-    if !dir.exists() {
-        return false;
-    }
-    std::fs::read_dir(dir)
-        .map(|rd| {
-            rd.filter_map(|e| e.ok())
-                .any(|e| e.file_name().to_string_lossy().ends_with(".block"))
-        })
-        .unwrap_or(false)
 }
 
 // =====================================================================
@@ -339,9 +307,9 @@ fn collect_block_files(block_dir: &Path) -> io::Result<Vec<(u32, std::path::Path
     Ok(files)
 }
 
-/// Recovery scans at the 4 KiB common denominator. New pages declare
-/// their runtime size in the header; legacy pages declare zero, which means
-/// 16 KiB. This finds every supported layout without changing old directories.
+/// Recovery scans at the 4 KiB common denominator. Pages declare their
+/// runtime size in the header; the page format encodes the default 16 KiB size
+/// as zero. This finds every supported layout without changing directories.
 const SCAN_UNIT: usize = 4 * 1024;
 const SCAN_UNITS_PER_CHUNK: usize = CHUNK_SIZE as usize / SCAN_UNIT;
 
@@ -543,7 +511,7 @@ mod tests {
     }
 
     // =================================================================
-    // T12.12 单元测试: recover_for_shard 路径拼接 + compat fallback
+    // T12.12 单元测试: recover_for_shard 路径拼接 + shard layout only
     // =================================================================
 
     #[test]
@@ -557,8 +525,7 @@ mod tests {
     }
 
     #[test]
-    fn recover_for_shard_compat_fallback_to_block_dir() {
-        // 旧 layout: block_root 本身就是 block_dir (有 page.mate)
+    fn recover_for_shard_ignores_root_block_dir() {
         let tmp = tempfile::tempdir().unwrap();
         let mate = tmp.path().join("page.mate");
         std::fs::File::create(&mate)
@@ -571,11 +538,12 @@ mod tests {
             .set_len(BLOCK_FILE_SIZE)
             .unwrap();
 
-        // 传 (block_root, "default", 0) → block_root/default/shard_0 不存在
-        // 但 block_root 本身有 page.mate → fallback 到 block_root 直接
-        let state = recover_for_shard(tmp.path(), "default", 0).expect("compat fallback ok");
-        assert_eq!(state.next_vpid, 0, "空库 → next_vpid = 0");
-        assert_eq!(state.next_file_id, 0, "空库 → next_file_id = 0");
+        // block_root 不是 shard 目录时必须忽略根级 page.mate/.block。
+        let state = recover_for_shard(tmp.path(), "default", 0).expect("shard layout only");
+        assert_eq!(state.next_vpid, 0, "根级 block_dir 不得被隐式采用");
+        assert_eq!(state.next_file_id, 0);
+        assert!(mate.exists());
+        assert!(block.exists());
     }
 
     #[test]

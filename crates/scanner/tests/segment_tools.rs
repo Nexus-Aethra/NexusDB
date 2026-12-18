@@ -1,12 +1,12 @@
 //! End-to-end tests for the scanner SegmentV2 toolchain commands against
-//! real engine data directories (segment_v2 and legacy fixtures).
+//! real segment_v2 engine data directories.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use shard_manager::{ShardManager, ShardManagerOptions};
-use storage::{IoBackend, IoBackendConfig, TableFormat};
+use storage::{IoBackend, IoBackendConfig};
 
 struct Fixture {
     _tmp: tempfile::TempDir,
@@ -14,7 +14,7 @@ struct Fixture {
     keys: Vec<(String, Vec<u8>)>,
 }
 
-fn setup_with_format(format: TableFormat, num_shards: usize) -> Fixture {
+fn setup_segment_v2(num_shards: usize) -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let opts = ShardManagerOptions {
         num_shards,
@@ -25,7 +25,6 @@ fn setup_with_format(format: TableFormat, num_shards: usize) -> Fixture {
         chunk_cache_size: 4,
         reply_bus_count: None,
         wal_mode: Default::default(),
-        table_format: format,
         page_size: 16384,
     };
     let mgr = ShardManager::open(opts).expect("open mgr");
@@ -38,13 +37,13 @@ fn setup_with_format(format: TableFormat, num_shards: usize) -> Fixture {
         mgr.put("app", "kv", key.as_bytes(), &val, 0).expect("put");
         keys.push((key, val));
     }
-    // Large value: legacy -> overflow chain; segment_v2 -> extent manifest.
+    // Large value is stored through a segment extent manifest.
     let big_key = "bigblob".to_string();
     let big_val = vec![0xA5u8; 70 * 1024];
     mgr.put("app", "kv", big_key.as_bytes(), &big_val, 0)
         .expect("put big");
     keys.push((big_key, big_val));
-    // Overflow-threshold value for legacy (> 4000 bytes).
+    // Multi-page value exercises segment extent resolution.
     let ov_key = "overflow".to_string();
     let ov_val = vec![0x5Au8; 5000];
     mgr.put("app", "kv", ov_key.as_bytes(), &ov_val, 0)
@@ -96,7 +95,7 @@ fn export_table_map(stdout: &str) -> BTreeMap<String, String> {
 
 #[test]
 fn segment_toolchain_inspects_segment_v2_store() {
-    let fx = setup_with_format(TableFormat::SegmentV2, 2);
+    let fx = setup_segment_v2(2);
 
     // dbs: new 16B table entry reports format + page_size.
     let (stdout, _stderr, code) = run_scan(&fx.root, true, &["--json", "dbs"]);
@@ -173,138 +172,4 @@ fn segment_toolchain_inspects_segment_v2_store() {
         let got = map.get(&pk).unwrap_or_else(|| panic!("missing key {k}"));
         assert_eq!(got, &hex::encode(v), "value mismatch for {k}");
     }
-}
-
-#[test]
-fn migrate_legacy_table_to_segment_v2_copy() {
-    let fx = setup_with_format(TableFormat::Legacy, 2);
-
-    // Baseline export (legacy path expands overflow values).
-    let (baseline_stdout, _e, code) = run_scan(
-        &fx.root,
-        true,
-        &[
-            "--json",
-            "export-table",
-            "--table",
-            "kv",
-            "--db",
-            "app",
-            "--format",
-            "json",
-        ],
-    );
-    assert_eq!(
-        code, 0,
-        "legacy export-table should succeed: stdout={baseline_stdout}"
-    );
-    let baseline = export_table_map(&baseline_stdout);
-    assert_eq!(baseline.len(), fx.keys.len());
-
-    let tmp = tempfile::tempdir().unwrap();
-    let out_dir = tmp.path().join("migrated");
-    let out_str = out_dir.to_string_lossy().to_string();
-    let (stdout, stderr, code) = run_scan(
-        &fx.root,
-        true,
-        &[
-            "--json",
-            "migrate",
-            "--db",
-            "app",
-            "--table",
-            "kv",
-            "--out-dir",
-            &out_str,
-        ],
-    );
-    assert_eq!(
-        code, 0,
-        "migrate should succeed: stdout={stdout} stderr={stderr}"
-    );
-    let rows = json_lines(&stdout);
-    assert!(rows.iter().any(|r| r["state"] == "migrated"));
-
-    // Migrate refuses to overwrite an existing output directory.
-    let (_stdout, stderr2, code2) = run_scan(
-        &fx.root,
-        true,
-        &[
-            "--json",
-            "migrate",
-            "--db",
-            "app",
-            "--table",
-            "kv",
-            "--out-dir",
-            &out_str,
-        ],
-    );
-    assert_ne!(code2, 0, "migrate must refuse existing out-dir");
-    assert!(stderr2.contains("already exists"), "stderr={stderr2}");
-
-    // dbs on migrated copy: segment_v2 + 16KiB.
-    let (stdout, _stderr, code) = run_scan(&out_dir, true, &["--json", "dbs"]);
-    assert_eq!(code, 0);
-    let dbs = json_lines(&stdout);
-    assert!(!dbs.is_empty());
-    assert!(dbs
-        .iter()
-        .all(|r| r["format"] == "segment_v2" && r["page_size"] == 16384));
-
-    // verify clean.
-    let (stdout, _stderr, code) = run_scan(&out_dir, false, &["--json", "segment-verify"]);
-    assert_eq!(code, 0);
-    let rows = json_lines(&stdout);
-    let summary = rows
-        .iter()
-        .find(|r| r["event"] == "segment_verify_summary")
-        .expect("verify summary row");
-    assert_eq!(summary["errors"], 0, "verify errors: {stdout}");
-
-    // export-table on migrated copy matches baseline.
-    let (stdout, _stderr, code) = run_scan(
-        &out_dir,
-        true,
-        &[
-            "--json",
-            "export-table",
-            "--table",
-            "kv",
-            "--db",
-            "app",
-            "--format",
-            "json",
-        ],
-    );
-    assert_eq!(code, 0);
-    let migrated = export_table_map(&stdout);
-    assert_eq!(migrated, baseline, "exported rows must match pre-migration");
-
-    // The real engine can open the migrated copy and read every value via the
-    // segment_v2 path (index -> data_id -> handle -> segment/extent).
-    let opts = ShardManagerOptions {
-        num_shards: 2,
-        block_root: out_dir.clone(),
-        create_if_missing: false,
-        io_backend: IoBackend::StdFs,
-        io_config: IoBackendConfig::default(),
-        chunk_cache_size: 4,
-        reply_bus_count: None,
-        wal_mode: Default::default(),
-        table_format: TableFormat::Legacy,
-        page_size: 16384,
-    };
-    let mgr = ShardManager::open(opts).expect("open migrated dir");
-    for (k, v) in &fx.keys {
-        let got = mgr
-            .get("app", "kv", k.as_bytes(), 0)
-            .unwrap_or_else(|e| panic!("get {k}: {e:?}"));
-        assert_eq!(
-            got.as_deref(),
-            Some(v.as_slice()),
-            "engine read mismatch for {k}"
-        );
-    }
-    mgr.close().expect("close migrated");
 }

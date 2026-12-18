@@ -394,7 +394,7 @@ pub(crate) fn exec_index_scan(
 /// 1. 全部 op 的表 ensure_table (惰性建表)
 /// 2. segment 表事务走暂存式 `apply_segment_txn` (WAL v2 + TxnCommit 先落盘,
 ///    验证/唯一约束在该路径内基于暂存视图完成)
-/// 3. 仅当命中 legacy/混合表时回退旧顺序路径: 先 RowPut 预检 + 批内 UNIQUE 冲突检查,
+/// 3. 无法暂存的操作回退顺序路径: 先 RowPut 预检 + 批内 UNIQUE 冲突检查,
 ///    再逐 op 执行 + wal_barrier
 pub(crate) fn exec_txn_apply(
     e: &mut StorageEngine,
@@ -527,11 +527,11 @@ pub(crate) fn exec_txn_apply(
     if let Some(stage_ops) = stage_ops {
         match block_on_io(e.apply_segment_txn(&stage_ops)) {
             Ok(Some(n)) => return BatchResult::TxnApplied(n),
-            Ok(None) => {} // legacy/mixed table(s) → fall through to legacy apply
+            Ok(None) => {} // 无法暂存 → 回退顺序应用
             Err(err) => return BatchResult::Error(format!("txn apply failed: {err}")),
         }
     }
-    // --- legacy fallback preflight ---
+    // --- 顺序应用前预检 ---
     let mut batch_uniques: std::collections::HashMap<(String, u32, Vec<u8>), Vec<u8>> =
         std::collections::HashMap::new();
     for op in &ops {
@@ -1313,11 +1313,10 @@ pub(crate) fn exec_task_op(
                     Ok(None) => continue,
                     Err(err) => return crate::request::BatchResult::Error(err.to_string()),
                 };
-                let format = storage::TableFormat::from_code(entry.format).unwrap_or_default();
                 out.push(crate::request::CatalogTable {
                     table: t,
                     schema,
-                    format,
+                    format: storage::TableFormat::SegmentV2,
                     page_size: entry.page_size,
                 });
             }

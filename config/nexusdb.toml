@@ -23,7 +23,6 @@ num_shards = 6
 io_backend = "io_uring"        # "stdfs" | "io_uring"
 chunk_cache_size = 16
 wal_mode = "periodic"          # WAL 档位: off (无) | periodic (每秒 fsync, 窗口 ~1s) | strict (回复前 fsync, 零丢失)
-table_format = "legacy"        # 表存储格式: legacy (旧页格式, 默认) | segment_v2 (Segment+LCB-Tree, 支持 4/8/16/32 KiB 索引页)
 page_size = 16384            # 默认 DB 页大小 (字节): 4096/8192/16384/32768; 表级 PAGE_SIZE 缺省时继承 DB
 create_if_missing = true
 default_db = "default"

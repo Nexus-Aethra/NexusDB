@@ -134,8 +134,6 @@ pub enum ShardRequest {
     PrepareCreateTable {
         db: String,
         table: String,
-        /// 显式存储格式 (None = 使用 shard 默认表格式).
-        format: Option<storage::TableFormat>,
         /// 显式页大小 (None = 继承所属 DB 的页大小).
         page_size: Option<u16>,
         txn_id: TxnId,
@@ -787,8 +785,6 @@ pub enum BatchOp {
         db: std::sync::Arc<str>,
         table: std::sync::Arc<str>,
         bytes: Vec<u8>,
-        /// CREATE TABLE 可显式指定存储格式；ALTER TABLE 等既有表传 None.
-        format: Option<storage::TableFormat>,
         /// CREATE TABLE 可显式指定页大小；None = 继承所属 DB 的页大小。
         page_size: Option<u16>,
     },

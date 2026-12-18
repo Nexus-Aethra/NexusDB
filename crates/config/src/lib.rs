@@ -130,10 +130,6 @@ pub struct StorageConfig {
     /// 丢失窗口 ~1s) | "strict" (回复前 fsync + 组提交, crash 零丢失).
     #[serde(default = "default_wal_mode")]
     pub wal_mode: String,
-    /// ⭐ Segment 存储格式: "legacy" (默认, 兼容旧表) | "segment_v2"
-    /// (新表使用 B+Tree 索引 + append-only segment 数据区, 16 KiB 索引页).
-    #[serde(default = "default_table_format")]
-    pub table_format: String,
     /// Default index page size for new tables (Phase 1/2 supports 16384 only).
     #[serde(default = "default_page_size")]
     pub page_size: u16,
@@ -142,11 +138,6 @@ pub struct StorageConfig {
 /// ⭐ 页大小缺省: 16 KiB.
 fn default_page_size() -> u16 {
     storage::TABLE_DEFAULT_PAGE_SIZE
-}
-
-/// ⭐ 表存储格式缺省.
-fn default_table_format() -> String {
-    "legacy".to_string()
 }
 
 /// ⭐ WAL (F60): 档位缺省.
@@ -165,7 +156,6 @@ impl Default for StorageConfig {
             default_db: "default".to_string(),
             default_table: "default".to_string(),
             wal_mode: default_wal_mode(),
-            table_format: default_table_format(),
             page_size: default_page_size(),
             precreate_dbs: 0,
         }
@@ -222,7 +212,6 @@ impl NexusConfig {
     /// 校验字段合法性 (io_backend / level / 数值范围).
     pub fn validate(&self) -> Result<(), String> {
         self.storage.io_backend()?;
-        self.storage.table_format()?;
         self.storage.page_size()?;
         match self.log.level.to_ascii_lowercase().as_str() {
             "error" | "warn" | "info" | "debug" | "trace" => {}
@@ -314,15 +303,6 @@ impl StorageConfig {
     }
 
     /// io_backend 字符串 → storage::IoBackend.
-    pub fn table_format(&self) -> Result<storage::TableFormat, String> {
-        storage::TableFormat::parse(&self.table_format).ok_or_else(|| {
-            format!(
-                "storage.table_format invalid: {:?} (expect legacy|segment_v2)",
-                self.table_format
-            )
-        })
-    }
-
     pub fn io_backend(&self) -> Result<storage::IoBackend, String> {
         match self.io_backend.to_ascii_lowercase().as_str() {
             "stdfs" => Ok(storage::IoBackend::StdFs),
@@ -395,28 +375,6 @@ num_shards = 2
         assert_eq!(cfg.server.listen_addr, "127.0.0.1:5433");
         assert_eq!(cfg.storage.io_backend, "io_uring");
         assert_eq!(cfg.log.level, "info");
-    }
-
-    #[test]
-    fn table_format_default_and_validation() {
-        let cfg = NexusConfig::default();
-        assert_eq!(cfg.storage.table_format, "legacy");
-        assert_eq!(
-            cfg.storage.table_format().unwrap(),
-            storage::TableFormat::Legacy
-        );
-
-        let mut seg = cfg.clone();
-        seg.storage.table_format = "segment_v2".to_string();
-        seg.validate().unwrap();
-        assert_eq!(
-            seg.storage.table_format().unwrap(),
-            storage::TableFormat::SegmentV2
-        );
-
-        let mut bad = cfg.clone();
-        bad.storage.table_format = "bogus".to_string();
-        assert!(bad.validate().is_err());
     }
 
     #[test]

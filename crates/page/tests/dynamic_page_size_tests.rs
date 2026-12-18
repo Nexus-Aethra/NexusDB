@@ -1,10 +1,10 @@
 //! Runtime page-layout coverage for every supported page size.
 
 use page::{
-    CHECKPOINT_HEADER_SIZE, ItemKind, PAGE_FOOTER_SIZE, PAGE_SIZE, PageError, PageIndex, PageType,
+    CHECKPOINT_HEADER_SIZE, ItemKind, PAGE_FOOTER_SIZE, PageError, PageIndex, PageType,
     SUPPORTED_PAGE_SIZES, internal_child, internal_insert, internal_new_sized, internal_split,
-    leaf_get, leaf_insert, leaf_new_sized, leaf_split, page_declared_page_size, page_init_header,
-    page_key_count, page_set_vpid, page_type, read_checkpoint_header,
+    leaf_get, leaf_insert, leaf_new_sized, leaf_split, page_declared_page_size, page_key_count,
+    page_set_vpid, page_type, read_checkpoint_header,
 };
 
 type LeafItems = Vec<(Vec<u8>, Vec<u8>)>;
@@ -95,12 +95,4 @@ fn internal_layout_and_split_cover_all_page_sizes() {
             assert_eq!(internal_child(page, &key), Some(child), "size={page_size}");
         }
     }
-}
-
-#[test]
-fn legacy_header_zero_means_sixteen_kib() {
-    let mut page = [0u8; PAGE_SIZE];
-    page_init_header(&mut page, PageType::Leaf);
-    page[0x22..0x24].copy_from_slice(&[0, 0]);
-    assert_eq!(page_declared_page_size(&page), Some(PAGE_SIZE));
 }

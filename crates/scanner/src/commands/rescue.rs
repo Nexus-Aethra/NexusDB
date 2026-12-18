@@ -169,7 +169,7 @@ fn run_human<W: Write>(
         .ok();
         writeln!(
             out,
-            "  Try: nexusdb-scanner --dir <PATH> export -tree <root_vpid> -format json"
+            "  Try: nexusdb-scanner --dir <PATH> export-table --table <table> --db <db> --format json"
         )
         .ok();
     } else {
@@ -185,8 +185,8 @@ fn run_human<W: Write>(
             .ok();
             writeln!(
                 out,
-                "    To export reachable data: nexusdb-scanner --dir {} export -tree {} -format json > {}_{}.ndjson",
-                globals.dir.display(), root_vpid, db, table
+                "    To export reachable data: nexusdb-scanner --dir {} export-table --table {} --db {} --format json > {}_{}.ndjson",
+                globals.dir.display(), table, db, db, table
             ).ok();
             writeln!(
                 out,

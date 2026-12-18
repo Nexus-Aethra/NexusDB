@@ -162,7 +162,8 @@ fn wal_replay_error_retains_segments_for_retry() {
         // Empty physical keys are invalid, so this record deterministically
         // fails during replay and exercises the retention guard.
         let mut wal = WalWriter::open(&root, 0, WalMode::Strict, false).unwrap();
-        wal.append_put("default", "t", b"", b"v").unwrap();
+        wal.append_put_v2("default", "t", b"", b"v", 1, 0, 1)
+            .unwrap();
         wal.flush_and_sync().await.unwrap();
         drop(wal);
         let segment = WalWriter::existing_segments(&root, 0)
@@ -232,18 +233,21 @@ fn wal_append_rejects_overlong_names() {
 
     // 超长 db 名 → 显式 Err (旧实现静默截断)
     assert!(
-        w.append_put(&long, "t", b"k", b"v").is_err(),
+        w.append_put_v2(&long, "t", b"k", b"v", 1, 0, 1).is_err(),
         "超长 db 名必须报错"
     );
     // 超长 table 名 → 显式 Err
     assert!(
-        w.append_put("db", &long, b"k", b"v").is_err(),
+        w.append_put_v2("db", &long, b"k", b"v", 2, 0, 2).is_err(),
         "超长 table 名必须报错"
     );
-    assert!(w.append_del(&long, "t", b"k").is_err(), "delete 同律");
+    assert!(
+        w.append_del_v2(&long, "t", b"k", 3, 0, 3).is_err(),
+        "delete 同律"
+    );
     // 正常名字不受影响
-    assert!(w.append_put("db", "t", b"k", b"v").is_ok());
-    assert!(w.append_del("db", "t", b"k").is_ok());
+    assert!(w.append_put_v2("db", "t", b"k", b"v", 4, 0, 4).is_ok());
+    assert!(w.append_del_v2("db", "t", b"k", 5, 0, 5).is_ok());
 }
 
 /// 已刷盘旧值 + strict WAL 覆盖写 + crash: 重放必须恢复全部新值.

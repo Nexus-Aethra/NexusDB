@@ -6,6 +6,10 @@ This binary exists for one reason: when the engine refuses to open a data
 directory, *something* should still be able to read the on-disk artifacts.
 That something is this tool.
 
+The scanner accepts segment_v2 tables only. 8-byte table entries and the old
+terminal directory layout are rejected; B+Tree index pages may still use
+4/8/16/32 KiB runtime page sizes.
+
 > See [`docs/DESIGN.md`](docs/DESIGN.md) for the architecture, invariants, and
 > CLI reference. This README is the user manual.
 
@@ -69,8 +73,8 @@ nexusdb-scanner --dir /var/data/nexusdb vpid   -vpid 5
 # 3. Verify an entire tree
 nexusdb-scanner --dir /var/data/nexusdb verify -tree 192
 
-# 4. Export the data — this is the rescue path
-nexusdb-scanner --dir /var/data/nexusdb export -tree 192 -format json > rescue.ndjson
+# 4. Export a segment_v2 table — this is the rescue path
+nexusdb-scanner --dir /var/data/nexusdb export-table --table kv --db app --format json > rescue.ndjson
 
 # 5. Inspect WAL segments
 nexusdb-scanner --dir /var/data/nexusdb wal list
@@ -119,7 +123,7 @@ nexusdb-scanner --dir E:\study walk -tree 192 -items-limit 5
 nexusdb-scanner --dir E:\study verify -tree 192
 
 # Export whatever is reachable
-nexusdb-scanner --dir E:\study export -tree 192 -format json > rescued.ndjson
+nexusdb-scanner --dir E:\study export-table --table chapters --db study --format json > rescued.ndjson
 wc -l rescued.ndjson
 ```
 
@@ -172,6 +176,8 @@ All PRs (PR1–PR5) are implemented. The scanner supports the full CLI surface:
 - **range** — per-page key range scan
 - **fix-mate** — repair page.mate slots in-place (`--auto` or `--vpid N --page-idx M` + `--apply`)
 - **export-force** — brute-force scan every page, decode Leaf items, dedup by later-writes-wins (kv/json output)
+- **segments / segment-dump / handle-dump / segment-verify** — inspect and validate segment_v2 stores
+- **export-table** — resolve a segment_v2 table index through handles and segment records
 
 ### Global flags
 

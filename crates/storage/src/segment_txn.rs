@@ -14,7 +14,7 @@ use crate::registry::RegistryError;
 use crate::row::{self, ColValue, SetVal};
 use crate::schema::{ColType, TableSchema};
 use crate::segment_store::{REC_KIND_TOMBSTONE, RecordLoc};
-use crate::table_directory::{TABLE_FORMAT_SEGMENT_V2, TableEntry};
+use crate::table_directory::TableEntry;
 use crate::wal::WalRecord;
 
 /// Storage-level transaction write op (converted from shard_manager::BatchOp).
@@ -565,11 +565,9 @@ impl StorageEngine {
 
     /// Apply a transaction atomically for segment-format tables.
     ///
-    /// Returns:
-    /// - `Ok(Some(n))`: applied via staged segment transaction (WAL v2 +
-    ///   TxnCommit barrier done before publishing);
-    /// - `Ok(None)`: any touched table is legacy format → caller falls back to
-    ///   the existing sequential TxnApply path.
+    /// Returns `Ok(Some(n))` after the staged segment transaction (WAL v2 +
+    /// TxnCommit barrier before publishing). The Option is retained for caller
+    /// compatibility; this implementation never returns `None`.
     pub async fn apply_segment_txn(
         &mut self,
         ops: &[TxnWriteOp],
@@ -587,12 +585,10 @@ impl StorageEngine {
             }
         }
         for (db, table) in needed {
-            let Some(entry) = self.table_entry(&db, &table).await? else {
-                return Ok(None);
-            };
-            if entry.format != TABLE_FORMAT_SEGMENT_V2 {
-                return Ok(None);
-            }
+            let entry = self
+                .table_entry(&db, &table)
+                .await?
+                .ok_or_else(|| RegistryError::TableNotFound(db.clone(), table.clone()))?;
             stage.tables.insert(
                 (db, table),
                 StagedTable {

@@ -550,7 +550,6 @@ pub(crate) fn drain_async_flush(
 pub(crate) fn shard_thread_main(
     shard_id: usize,
     storage_opts: OpenOptions,
-    table_format: storage::TableFormat,
     page_size: u16,
     _router: Arc<dyn Router>,
     inbox: crate::inbox::SharedInbox,
@@ -582,7 +581,6 @@ pub(crate) fn shard_thread_main(
         let result = StorageEngine::open(storage_opts).await;
         match result {
             Ok(mut e) => {
-                e.set_default_table_format(table_format);
                 e.set_default_page_size(page_size);
                 *engine_init.borrow_mut() = Some(e);
                 *init_result_clone.borrow_mut() = Some(Ok(()));
@@ -790,29 +788,18 @@ pub(crate) fn shard_thread_main(
                         let mut results = Vec::with_capacity(ops.len());
                         for op in ops {
                             // ⭐ T1: 惰性建表 (已存在 = registry 纯内存查表);
-                            // SetSchemaOp 显式携带格式/页大小时按显式值建表.
+                            // SetSchemaOp 显式携带页大小时按该值建表.
                             {
                                 let ensure = match &op {
                                     crate::request::BatchOp::SetSchemaOp {
                                         db,
                                         table,
-                                        format,
                                         page_size,
                                         ..
-                                    } => match (*format, *page_size) {
-                                        (None, None) => block_on_io(e.ensure_table(db, table)),
-                                        _ => {
-                                            let fmt =
-                                                format.unwrap_or_else(|| e.default_table_format());
-                                            let ps = match page_size {
-                                                Some(ps) => *ps,
-                                                None => e
-                                                    .db_page_size(db)
-                                                    .unwrap_or_else(|| e.default_page_size()),
-                                            };
-                                            block_on_io(
-                                                e.ensure_table_with_options(db, table, fmt, ps),
-                                            )
+                                    } => match page_size {
+                                        None => block_on_io(e.ensure_table(db, table)),
+                                        Some(ps) => {
+                                            block_on_io(e.ensure_table_with_options(db, table, *ps))
                                         }
                                     },
                                     crate::request::BatchOp::SegmentStats { .. } => Ok(()),
@@ -1753,21 +1740,12 @@ pub(crate) fn shard_thread_main(
                                 crate::request::BatchOp::SetSchemaOp {
                                     db,
                                     table,
-                                    format,
                                     page_size,
                                     ..
-                                } => match (*format, *page_size) {
-                                    (None, None) => block_on_io(e.ensure_table(db, table)),
-                                    _ => {
-                                        let fmt =
-                                            format.unwrap_or_else(|| e.default_table_format());
-                                        let ps = match page_size {
-                                            Some(ps) => *ps,
-                                            None => e
-                                                .db_page_size(db)
-                                                .unwrap_or_else(|| e.default_page_size()),
-                                        };
-                                        block_on_io(e.ensure_table_with_options(db, table, fmt, ps))
+                                } => match page_size {
+                                    None => block_on_io(e.ensure_table(db, table)),
+                                    Some(ps) => {
+                                        block_on_io(e.ensure_table_with_options(db, table, *ps))
                                     }
                                 },
                                 _ => block_on_io(e.ensure_table(db, table)),
@@ -2158,18 +2136,15 @@ pub(crate) fn handle_request_blocking(
         ShardRequest::PrepareCreateTable {
             db,
             table,
-            format,
             page_size,
             ..
         } => {
-            let default_format = e.default_table_format();
-            let fmt = format.unwrap_or(default_format);
             let default_ps = e.default_page_size();
             let ps = match page_size {
                 Some(ps) => ps,
                 None => e.db_page_size(&db).unwrap_or(default_ps),
             };
-            let r = block_on_io(e.create_table_with_options(&db, &table, fmt, ps));
+            let r = block_on_io(e.create_table_with_options(&db, &table, ps));
             // ⭐ WAL (F60): DDL 不进 WAL → 立即落盘 (2PC 生产建表路径)
             if r.is_ok() && e.wal_mode() != storage::wal::WalMode::Off {
                 let _ = block_on_io(e.flush());

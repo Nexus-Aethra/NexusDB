@@ -393,6 +393,8 @@ shard 线程在下一轮调度循环自动 pick up → 协程化 → 跑业务 �
 放弃纯 LSM 结构（B+Tree 查询快但随机写慢、LSM 写快但读放大严重），
 采用 **B+Tree 逻辑视图 + Log 物理追加** 的混合架构：**LCB-Tree**。
 
+表存储格式只支持 **`segment_v2`**：B+Tree 保存 `key → data_id` 索引，value 写入 append-only Segment 数据区。配置、SQL、Embedded 与 ShardManager 均不再提供 legacy/格式选择，也不兼容旧 legacy 表目录。
+
 ### 4.1 设计动机
 
 | 结构 | 写 | 读 | 适合场景 |
@@ -449,7 +451,7 @@ data/
 
 #### 4.2.3 Page 与 Item 设计
 
-LCB-Tree 的 Page 是逻辑视图的最小单位；页大小在 DB 创建时选择，支持 **4/8/16/32 KiB**。同一 shard 可同时服务不同页大小的 DB；表级 `PAGE_SIZE` 缺省时继承所属 DB。**16 KiB** 保留为默认值，并兼容既有 legacy 16 KiB 页。
+LCB-Tree 的 Page 是逻辑视图的最小单位；页大小在 DB 创建时选择，支持 **4/8/16/32 KiB**。同一 shard 可同时服务不同页大小的 DB；表级 `PAGE_SIZE` 缺省时继承所属 DB。**16 KiB** 保留为默认值。
 
 ##### 4.2.3.1 三种 Page 类型
 
@@ -615,7 +617,7 @@ page_search(key):
 ##### 4.2.3.7 页面物理布局示例
 
 ```
-Leaf Page (16 KiB，默认/legacy 示例)
+Leaf Page (16 KiB 示例)
 ┌─────────────────────────────────────────────────────────┐
 │ Header: type=Leaf, key_count=180, free_off=14820,        │
 │          vpid=0x0000000000002A3C, version=7               │
@@ -673,7 +675,7 @@ page 末尾预留 16 字节 footer（与 checkpoint 数组分离）：
 
 #### 4.3.1 Page 大小约定
 
-**page_size 支持 4/8/16/32 KiB**，在 DB 创建时确定；同一 shard 可同时服务不同页大小的 DB。表级 `PAGE_SIZE` 缺省时继承所属 DB。**16 KiB** 保留为默认值，并兼容既有 legacy 16 KiB 页。
+**page_size 支持 4/8/16/32 KiB**，在 DB 创建时确定；同一 shard 可同时服务不同页大小的 DB。表级 `PAGE_SIZE` 缺省时继承所属 DB。**16 KiB** 保留为默认值。
 
 理由：
 - NVMe 物理页 4KB，四种页大小都是 4KB 的整数倍，单次 IO 对齐 4KB 边界友好。
@@ -689,12 +691,12 @@ page 末尾预留 16 字节 footer（与 checkpoint 数组分离）：
 pub struct PidLocation {
     pub file_id:   u32,   // 哪个 .block 文件（≤ 2^32，足够）
     pub chunk_idx: u8,    // block 内第几个 chunk（0..=9）
-    pub page_idx:  u16,   // chunk 内 page 索引；容量 = 1MB/page_size（legacy 16KiB 为 0..=63）
-    pub flags:     u8,    // bit0: alive, bit1: in_txn; bit4-5: page_size code (0=16KiB legacy)
+    pub page_idx:  u16,   // chunk 内 page 索引；容量 = 1MB/page_size（16KiB 为 0..=63）
+    pub flags:     u8,    // bit0: alive, bit1: in_txn; bit4-5: page_size code (0=16KiB)
 }
 ```
 
-> `length` 不必存进 PidLocation：页大小由 `flags` 的 2 bit code 携带；code 0 固定表示 16 KiB，保持 legacy PID 含义不变。
+> `length` 不必存进 PidLocation：页大小由 `flags` 的 2 bit code 携带；code 0 固定表示 16 KiB，保持 PID 编码稳定。
 > `page_idx` 用 u16 足够：即使使用 4 KiB 页，1MB chunk 也最多容纳 256 页。
 
 #### 4.3.3 page.mate 文件（映射表）
@@ -997,12 +999,12 @@ impl VpidAllocator {
 
 ##### pid 分配器（chunk 内的 page_idx）
 
-运行时按 `(db, page_size)` 维护独立分配流，每个 chunk 只容纳同一种页大小；legacy 16 KiB 流保留原 API 与槽位语义。下面省略多流状态，展示单流中的容量判断：
+运行时按 `(db, page_size)` 维护独立分配流，每个 chunk 只容纳同一种页大小；16 KiB 流沿用默认 API 与槽位语义。下面省略多流状态，展示单流中的容量判断：
 
 ```rust
 pub struct PidAllocator {
     /// 当前活跃 chunk 内的下一个 page_idx（达到 1MB/page_size 时触发 chunk 切换）
-    next_page_in_chunk: AtomicU16,   // 4KiB: 0..=255; 16KiB legacy: 0..=63
+    next_page_in_chunk: AtomicU16,   // 4KiB: 0..=255; 16KiB: 0..=63
     /// 当前 chunk 的 (file_id, chunk_idx)
     current_chunk: AtomicU32,        // 高 24 位 file_id，低 8 位 chunk_idx
 }
@@ -1033,7 +1035,7 @@ pub fn pid_to_offset(pid: &PidLocation) -> u64 {
     //   block_file_offset = file_id * 10MB
     //   chunk_offset      = chunk_idx * 1MB
     //   page_offset       = page_idx * page_size
-    //                      (page_size 由 PidLocation flags 解码；legacy code 0 = 16KB)
+    //                      (page_size 由 PidLocation flags 解码；code 0 = 16KB)
     let block_off = (pid.file_id as u64) * BLOCK_SIZE;       // 10MB
     let chunk_off = (pid.chunk_idx as u64) * CHUNK_SIZE;     // 1MB
     let page_off  = (pid.page_idx as u64) * pid_page_size(pid) as u64;
@@ -1315,6 +1317,7 @@ max_value_bytes = 3000           # KvLimits: value 上限 (key+value ≤ 4060)
 block_root = "./data"
 num_shards = 6
 io_backend = "io_uring"          # "stdfs" | "io_uring"
+page_size = 16384              # 4/8/16/32 KiB；所有新表固定 segment_v2
 default_db = "default"
 default_table = "default"
 

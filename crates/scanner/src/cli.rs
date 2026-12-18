@@ -263,9 +263,8 @@ pub enum Command {
         page_idx: Option<u64>,
 
         /// Physical page size in bytes: 4096, 8192, 16384, or 32768.
-        /// Single-slot mode first infers this from dynamic slot flags, the
-        /// target page header, or consistent block metadata; this flag is the
-        /// fallback when none of those sources is reliable.
+        /// Single-slot mode first infers this from dynamic slot flags or the
+        /// target page header; this flag is the fallback when neither is reliable.
         #[arg(
             long,
             value_name = "BYTES",
@@ -356,7 +355,7 @@ pub enum Command {
         shard: Option<u32>,
     },
 
-    /// Export one table (legacy inline or segment_v2) across all shards.
+    /// Export one segment_v2 table across all shards.
     ExportTable {
         /// Table name to export.
         #[arg(long)]
@@ -367,20 +366,6 @@ pub enum Command {
         /// Output format: "kv" or "json".
         #[arg(short, long, default_value = "kv")]
         format: String,
-    },
-
-    /// Migrate a legacy table to segment_v2 into a copy of the data
-    /// directory (`--out-dir` must not exist).
-    Migrate {
-        /// Logical db name.
-        #[arg(long)]
-        db: String,
-        /// Table name.
-        #[arg(long)]
-        table: String,
-        /// Destination directory for the migrated copy.
-        #[arg(long)]
-        out_dir: std::path::PathBuf,
     },
 }
 
@@ -408,7 +393,6 @@ impl Command {
             Command::SegmentVerify { .. } => "segment-verify",
             Command::HandleDump { .. } => "handle-dump",
             Command::ExportTable { .. } => "export-table",
-            Command::Migrate { .. } => "migrate",
         }
     }
 }

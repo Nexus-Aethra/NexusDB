@@ -39,9 +39,7 @@ use crate::recover::{recover_for_shard_with_log, recover_with_log, shard_dir_pat
 use crate::registry::{DbHandle, DbRegistry, RegistryError};
 use crate::segment_table::SegmentBackend;
 use crate::table_directory::TableDirectory;
-use crate::table_directory::{
-    SUPPORTED_PAGE_SIZES, TABLE_DEFAULT_PAGE_SIZE, TABLE_FORMAT_SEGMENT_V2, TableFormat,
-};
+use crate::table_directory::{SUPPORTED_PAGE_SIZES, TABLE_DEFAULT_PAGE_SIZE};
 use crate::types::{
     DEFAULT_DB_ID, DEFAULT_DB_NAME, DEFAULT_SHARD_ID, DbId, IoBackend, IoBackendConfig, PAGE_SIZE,
 };
@@ -58,9 +56,8 @@ pub struct OpenOptions {
     /// 默认 db ("default") + 默认 shard (0).
     pub block_root: PathBuf,
 
-    /// **Compat 字段** (T12.12 之前): 直接指定 .block 所在目录. 仍可用, 等价于
-    /// `block_root = block_dir, db = "default", shard = 0` 但**不**走子目录拼接.
-    /// 如果显式设置 (非 None), 优先用此字段 (旧测试 / 旧 API 路径).
+    /// 直接指定 `.block` 所在目录. 显式设置后优先使用此目录,
+    /// 不再拼接 `block_root/{db}/shard_{N}`; 适用于单 db 单 shard 调用方.
     pub block_dir: Option<PathBuf>,
 
     /// ⭐ T12.12: shard id (per-shard 独立 io_uring). 默认 0 = 单 shard.
@@ -75,7 +72,7 @@ pub struct OpenOptions {
     /// **单 db 模式**: 留 `None` 或设 `"default"`, 行为与之前完全一致.
     /// 不显式传 db_name 时, 用 `DEFAULT_DB_NAME` (= "default").
     ///
-    /// **Compat 模式**: 如果设了 `block_dir`, db_name 被忽略 (compat 路径不拼接).
+    /// 如果设了 `block_dir`, `db_name` 被忽略 (直达目录路径不拼接).
     pub db_name: Option<String>,
 
     /// 目录不存在时是否自动创建.
@@ -89,7 +86,7 @@ pub struct OpenOptions {
     /// 默认 `IoBackendConfig::default()` (use_fixed_file=true, 其余关闭).
     pub io_config: IoBackendConfig,
     /// ⭐ WAL (F60): 预写日志档位 (Off / Periodic 默认 / Strict).
-    /// 段文件在 `{block_root}/shard_{N}.wal.{seq}` (compat 模式在 block_dir).
+    /// 段文件在 `{block_root}/shard_{N}.wal.{seq}` (直达目录模式在 block_dir).
     pub wal_mode: crate::wal::WalMode,
 }
 
@@ -178,8 +175,6 @@ pub struct StorageEngine {
     pub(crate) segment_backends: std::collections::HashMap<String, SegmentBackend>,
     /// ⭐ Phase 2: monotonic transaction id generator for WAL v2 TxnCommit.
     pub(crate) next_txn_id: u64,
-    /// Default storage format for tables created via `create_table`/`ensure_table`.
-    pub(crate) default_table_format: TableFormat,
     /// Default immutable page size for new dbs/tables.
     pub(crate) default_page_size: u16,
     /// ⭐ Phase 2: tombstone count per (db, table) for background purge trigger.
@@ -265,16 +260,16 @@ impl StorageEngine {
             ));
         }
 
-        // ⭐ T12.12 路径解析: 优先 block_dir (compat), 否则 block_root + db_name + shard_id
+        // ⭐ T12.12 路径解析: 优先显式 block_dir, 否则 block_root + db_name + shard_id
         // ⭐ T12.17: db_name 从 opts.db_name 取 (None → DEFAULT_DB_NAME)
-        let compat_block_dir: Option<PathBuf> = opts.block_dir.clone();
+        let direct_block_dir: Option<PathBuf> = opts.block_dir.clone();
         let opts_db_name: String = opts
             .db_name
             .clone()
             .unwrap_or_else(|| DEFAULT_DB_NAME.to_string());
-        let (block_root, db_name, shard_id, block_dir_for_io) = if let Some(bd) = compat_block_dir {
-            // Compat 模式: block_dir 直接是 .block 所在, 走旧 Pager 逻辑
-            // opts.db_name 在 compat 模式下被忽略 (路径不拼接)
+        let (block_root, db_name, shard_id, block_dir_for_io) = if let Some(bd) = direct_block_dir {
+            // 直达目录模式: block_dir 直接是 .block 所在
+            // opts.db_name 在直达目录模式下被忽略 (路径不拼接)
             (
                 bd.clone(),
                 DEFAULT_DB_NAME.to_string(),
@@ -310,7 +305,7 @@ impl StorageEngine {
             }
         }
 
-        // 2. recover (compat / shard 模式自动选择)
+        // 2. recover (直达目录 / shard 目录模式)
         // ⭐ meta log (实验): NEXUSDB_META_LOG=1 开启 (分支实验开关; 关闭时
         // 若目录已有日志尾巴, open 会先合并进 mate 再删段, 数据不丢).
         let meta_log = meta_log_enabled();
@@ -332,7 +327,7 @@ impl StorageEngine {
         if !mate_had_meta {
             init_meta_page(&block_dir_for_io, &mut recovered.meta)?;
         }
-        // 只确保 legacy 16 KiB 流跳过 MetaPage 的 page 0；不能重建整个
+        // 只确保默认 16 KiB 流跳过 MetaPage 的 page 0；不能重建整个
         // allocator，否则会丢掉 recover 已恢复的 4/8/32 KiB stream。
         recovered.pid_alloc.ensure_meta_page_reserved();
         // 不论 meta 中是否已有 vpid 0, vpid_alloc 都至少从 1 开始
@@ -414,7 +409,6 @@ impl StorageEngine {
                 .map(|d| d.as_nanos() as u64)
                 .unwrap_or(1)
                 .max(1),
-            default_table_format: TableFormat::Legacy,
             default_page_size: TABLE_DEFAULT_PAGE_SIZE,
             segment_tombstone_counts: std::collections::HashMap::new(),
             last_segment_maint: std::time::Instant::now(),
@@ -434,7 +428,7 @@ impl StorageEngine {
             )))
         })?;
         // ⭐ WAL (F60): 重放现存段 (填补上次 crash 的刷盘窗口), 完成后删段并
-        // 启用新 WalWriter. 段目录: compat 模式用 block_dir, 否则 block_root 根.
+        // 启用新 WalWriter. 段目录: 直达目录模式用 block_dir, 否则 block_root 根.
         if opts.wal_mode != crate::wal::WalMode::Off {
             let wal_dir = if let Some(bd) = &opts.block_dir {
                 bd.clone()
@@ -514,24 +508,7 @@ impl StorageEngine {
                 skipped += 1;
                 continue;
             }
-            let is_seg = matches!(
-                self.table_entry(&rec.db, &rec.table).await,
-                Ok(Some(e)) if e.format == TABLE_FORMAT_SEGMENT_V2
-            );
-            let r = if is_seg && rec.data_id != 0 {
-                self.replay_segment_wal_record(&rec).await.map(|_| ())
-            } else {
-                match &rec.value {
-                    Some(v) => self
-                        .put_physical_replay(&rec.db, &rec.table, &rec.pkey, v)
-                        .await
-                        .map(|_| ()),
-                    None => self
-                        .delete_physical(&rec.db, &rec.table, &rec.pkey)
-                        .await
-                        .map(|_| ()),
-                }
-            };
+            let r = self.replay_segment_wal_record(&rec).await.map(|_| ());
             match r {
                 Ok(()) => applied += 1,
                 // db/table 已删等陈旧记录 — 预期内, 计次不刷屏
@@ -545,8 +522,13 @@ impl StorageEngine {
                     errors += 1;
                     if errors <= 10 {
                         eprintln!(
-                            "[storage] WAL replay ERROR: db={} table={} : {e}",
-                            rec.db, rec.table
+                            "[storage] WAL replay ERROR: db={} table={} data_id={} txn_id={} seq={} pkey_len={} : {e}",
+                            rec.db,
+                            rec.table,
+                            rec.data_id,
+                            rec.txn_id,
+                            rec.seq,
+                            rec.pkey.len()
                         );
                     }
                 }
@@ -580,8 +562,8 @@ impl StorageEngine {
 
     /// 显式 flush: nowchunks → .block (pwrite + fsync) → chunk_list → meta flush.
     pub async fn flush(&mut self) -> io::Result<()> {
-        self.pager.flush().await?;
         self.sync_segment_backends()?;
+        self.pager.flush().await?;
         // ⭐ M3-1b: 统计随 flush 持久化 (重启后保留近似统计)
         self.save_stats();
         Ok(())
@@ -593,6 +575,7 @@ impl StorageEngine {
         // flush 写 nowchunks 最新视图并清除同 key 的 stale pending (防回滚);
         // drive_write_queue 再写剩余 pending (nowchunks 中无新版本的 chunk).
         // 两步内部都保证 "chunk data 全部写完才刷 meta".
+        self.sync_segment_backends()?;
         self.pager.flush().await?;
         self.pager.drive_write_queue().await?;
         // ⭐ M3-1b: 统计落盘 (close 直调 pager.flush 绕过 engine.flush, 需显式 save)
@@ -764,9 +747,12 @@ impl StorageEngine {
         self.registry.db_page_size(name)
     }
 
-    /// 删除一个 db. 新格式 segment 数据目录会同步清理；旧格式页仍为孤儿页.
+    /// 删除一个 db，并同步清理 segment 数据目录。
     pub async fn drop_db(&mut self, name: &str) -> Result<(), RegistryError> {
+        self.checkpoint_wal_before_handle_reuse().await?;
         self.registry.drop_db(&mut self.pager, name).await?;
+        // Persist db metadata deletion before removing segment/handle state.
+        self.flush().await.map_err(RegistryError::Io)?;
         self.drop_segment_db_cleanup(name);
         Ok(())
     }
@@ -791,15 +777,6 @@ impl StorageEngine {
         self.registry.db_count()
     }
 
-    /// Select the default format for tables created via `create_table` / `ensure_table`.
-    pub fn set_default_table_format(&mut self, format: TableFormat) {
-        self.default_table_format = format;
-    }
-
-    pub fn default_table_format(&self) -> TableFormat {
-        self.default_table_format
-    }
-
     /// Set the default page size for tables created without an explicit page size.
     pub fn set_default_page_size(&mut self, page_size: u16) {
         self.default_page_size = page_size;
@@ -820,32 +797,16 @@ impl StorageEngine {
     }
 
     /// 在指定 db 中创建一张新表. 返回新表的 root_vpid.
-    /// Routes to segment format when `default_table_format == SegmentV2`.
+    /// Creates a `segment_v2` table.
     pub async fn create_table(&mut self, db: &str, table: &str) -> Result<u64, RegistryError> {
         let page_size = self
             .registry
             .db_page_size(db)
             .ok_or_else(|| RegistryError::DbNotFound(db.to_string()))?;
-        self.create_table_with_options(db, table, self.default_table_format, page_size)
-            .await
+        self.create_table_with_options(db, table, page_size).await
     }
 
-    /// 显式指定表存储格式（不受实例默认格式影响）。
-    pub async fn create_table_with_format(
-        &mut self,
-        db: &str,
-        table: &str,
-        format: TableFormat,
-    ) -> Result<u64, RegistryError> {
-        let page_size = self
-            .registry
-            .db_page_size(db)
-            .ok_or_else(|| RegistryError::DbNotFound(db.to_string()))?;
-        self.create_table_with_options(db, table, format, page_size)
-            .await
-    }
-
-    /// 显式指定表存储格式与页大小。
+    /// 显式指定页大小；表格式固定为 `segment_v2`。
     ///
     /// 支持 4/8/16/32 KiB；显式页大小必须与所属 DB 的不可变页大小一致，
     /// 不静默回退。
@@ -853,7 +814,6 @@ impl StorageEngine {
         &mut self,
         db: &str,
         table: &str,
-        format: TableFormat,
         page_size: u16,
     ) -> Result<u64, RegistryError> {
         if !SUPPORTED_PAGE_SIZES.contains(&page_size) {
@@ -875,31 +835,27 @@ impl StorageEngine {
                 "table page_size {page_size} does not match db {db} page_size {db_page_size}"
             )));
         }
-        match format {
-            TableFormat::Legacy => {
-                let db_handle = self.registry.open_db(db)?;
-                db_handle.create_table(&mut self.pager, table).await
-            }
-            TableFormat::SegmentV2 => {
-                let db_handle = self.registry.open_db(db)?;
-                db_handle
-                    .create_table_segment(&mut self.pager, table, page_size)
-                    .await
-            }
-        }
+        let db_handle = self.registry.open_db(db)?;
+        db_handle
+            .create_table_segment(&mut self.pager, table, page_size)
+            .await
     }
 
     /// 删除指定 db 中的一张表.
     pub async fn drop_table(&mut self, db: &str, table: &str) -> Result<bool, RegistryError> {
-        let entry = {
-            let db_handle = self.registry.open_db(db)?;
-            db_handle.open_table_entry(&mut self.pager, table).await?
-        };
-        if entry.is_some_and(|e| e.format == TABLE_FORMAT_SEGMENT_V2) {
-            let _ = self.drop_segment_table_cleanup(db, table).await?;
-        }
+        self.checkpoint_wal_before_handle_reuse().await?;
+        let root = self
+            .table_entry(db, table)
+            .await?
+            .map(|entry| entry.root_vpid);
         let db_handle = self.registry.open_db(db)?;
-        db_handle.drop_table(&mut self.pager, table).await
+        let dropped = db_handle.drop_table(&mut self.pager, table).await?;
+        // Directory deletion must be durable before handles can be recycled.
+        self.flush().await.map_err(RegistryError::Io)?;
+        if dropped && let Some(root) = root {
+            self.free_segment_table_handles(db, root).await?;
+        }
+        Ok(dropped)
     }
 
     /// 查表: 返回 Some(vpid) 表示存在, None 表示不存在.
@@ -954,24 +910,14 @@ impl StorageEngine {
         }
     }
 
-    /// 惰性建表，但要求显式格式/页大小；已存在且属性不一致时显式报错。
-    /// 用于 SQL `CREATE TABLE ... STORAGE_FORMAT=segment_v2 PAGE_SIZE=...` 等场景。
+    /// 惰性建表，但要求显式页大小；已存在且页大小不一致时显式报错。
     pub async fn ensure_table_with_options(
         &mut self,
         db: &str,
         table: &str,
-        format: TableFormat,
         page_size: u16,
     ) -> Result<(), RegistryError> {
         if let Some(entry) = self.table_entry(db, table).await? {
-            let existing = TableFormat::from_code(entry.format).unwrap_or_default();
-            if existing != format {
-                return Err(RegistryError::TableOp(format!(
-                    "table {db}.{table} already exists with format {} (requested {})",
-                    existing.as_str(),
-                    format.as_str()
-                )));
-            }
             if entry.page_size != page_size {
                 return Err(RegistryError::TableOp(format!(
                     "table {db}.{table} already exists with page_size {} (requested {page_size})",
@@ -980,8 +926,7 @@ impl StorageEngine {
             }
             return Ok(());
         }
-        self.create_table_with_options(db, table, format, page_size)
-            .await?;
+        self.create_table_with_options(db, table, page_size).await?;
         Ok(())
     }
 
@@ -1172,13 +1117,13 @@ mod tests {
     }
 
     #[test]
-    fn open_with_block_dir_compat_still_works() {
+    fn open_with_block_dir_still_works() {
         run_async(async {
-            // Compat 模式: 显式设 block_dir, 路径就是 block_dir 直接
+            // 直达目录模式: 显式设 block_dir, 路径就是 block_dir 直接
             let tmp = tempfile::tempdir().unwrap();
 
             let opts = OpenOptions {
-                block_root: tmp.path().to_path_buf(), // 这个值在 compat 模式不重要
+                block_root: tmp.path().to_path_buf(), // 直达目录模式下不重要
                 block_dir: Some(tmp.path().to_path_buf()),
                 db_name: None,
                 shard_id: 0,
@@ -1188,23 +1133,23 @@ mod tests {
                 io_config: IoBackendConfig::default(),
                 wal_mode: crate::wal::WalMode::Off,
             };
-            let mut engine = StorageEngine::open(opts).await.expect("open compat ok");
+            let mut engine = StorageEngine::open(opts).await.expect("open direct dir ok");
 
-            // Compat 模式: 旧 layout, page.mate 直接在 block_dir
+            // 直达目录模式: page.mate 直接在 block_dir
             assert!(tmp.path().join("page.mate").exists());
             assert!(tmp.path().join("000001.block").exists());
 
-            // 不应在 compat 模式下创建子目录
+            // 不应在直达目录模式下创建子目录
             let shard_subdir = tmp.path().join("default").join("shard_0");
             assert!(
                 !shard_subdir.exists(),
-                "compat 模式不应创建 default/shard_0 子目录"
+                "直达目录模式不应创建 default/shard_0 子目录"
             );
 
             let _ = engine
                 .put([0u8; PAGE_SIZE])
                 .await
-                .expect("put ok in compat");
+                .expect("put ok in direct dir");
         });
     }
 

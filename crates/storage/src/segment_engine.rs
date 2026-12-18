@@ -10,7 +10,7 @@ use crate::engine::StorageEngine;
 use crate::registry::RegistryError;
 use crate::segment_store::GcStats;
 use crate::segment_table::SegmentBackend;
-use crate::table_directory::{TABLE_FORMAT_SEGMENT_V2, TableEntry};
+use crate::table_directory::TableEntry;
 use crate::wal::WalRecord;
 
 fn db_dir_name(db: &str) -> String {
@@ -72,17 +72,6 @@ impl StorageEngine {
         db_handle.open_table_entry(&mut self.pager, table).await
     }
 
-    pub(crate) async fn is_segment_table(
-        &mut self,
-        db: &str,
-        table: &str,
-    ) -> Result<bool, RegistryError> {
-        Ok(self
-            .table_entry(db, table)
-            .await?
-            .is_some_and(|e| e.format == TABLE_FORMAT_SEGMENT_V2))
-    }
-
     pub fn sync_segment_backends(&mut self) -> io::Result<()> {
         for b in self.segment_backends.values_mut() {
             b.sync()?;
@@ -113,7 +102,7 @@ impl StorageEngine {
     /// Read-only observability snapshot for segment stores (one row per db).
     ///
     /// Only inspects stores already opened or present on disk; never materializes
-    /// an empty store for legacy-only databases.
+    /// an empty store for a db without segment data.
     pub fn segment_stats_all(
         &mut self,
         db_filter: Option<&str>,
@@ -241,41 +230,64 @@ impl StorageEngine {
         Ok(backend.gc()?)
     }
 
+    /// Seal and flush the current WAL before any handle can be freed and
+    /// reused. Otherwise an older WAL record can later alias a new key that
+    /// recycled the same data_id.
+    pub(crate) async fn checkpoint_wal_before_handle_reuse(&mut self) -> Result<(), RegistryError> {
+        self.wal_barrier().await.map_err(RegistryError::Io)?;
+        self.wal_seal();
+        self.flush().await.map_err(RegistryError::Io)?;
+        self.wal_drop_sealed_if_meta_flushed();
+        if self.wal.as_ref().is_some_and(|w| w.sealed_bytes() != 0) {
+            return Err(RegistryError::TableOp(
+                "cannot recycle segment handles while WAL checkpoint is pending".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn purge_segment_tombstones(
         &mut self,
         db: &str,
         table: &str,
     ) -> Result<usize, RegistryError> {
+        self.checkpoint_wal_before_handle_reuse().await?;
         let Some(entry) = self.table_entry(db, table).await? else {
             return Err(RegistryError::TableNotFound(
                 db.to_string(),
                 table.to_string(),
             ));
         };
-        if entry.format != TABLE_FORMAT_SEGMENT_V2 {
-            return Ok(0);
-        }
         self.ensure_segment_backend(db)?;
-        let Self {
-            pager,
-            segment_backends,
-            ..
-        } = self;
-        let backend = segment_backends.get_mut(db).unwrap();
-        Ok(crate::segment_table::purge_tombstones(pager, entry.root_vpid, backend).await?)
+        let handles_to_free = {
+            let Self {
+                pager,
+                segment_backends,
+                ..
+            } = self;
+            let backend = segment_backends.get_mut(db).unwrap();
+            crate::segment_table::purge_tombstones(pager, entry.root_vpid, backend).await?
+        };
+        // Persist index deletions before any handle becomes reusable.
+        self.flush().await.map_err(RegistryError::Io)?;
+        let backend = self.segment_backends.get_mut(db).unwrap();
+        let mut purged = 0usize;
+        for data_id in handles_to_free {
+            if backend.handles.free(data_id)? {
+                purged += 1;
+            }
+        }
+        self.sync_segment_backends()?;
+        Ok(purged)
     }
 
-    pub(crate) async fn drop_segment_table_cleanup(
+    /// Free handles only after the caller has durably removed the table's
+    /// directory entry and index root.
+    pub(crate) async fn free_segment_table_handles(
         &mut self,
         db: &str,
-        table: &str,
+        root: Vpid,
     ) -> Result<usize, RegistryError> {
-        let Some(entry) = self.table_entry(db, table).await? else {
-            return Ok(0);
-        };
-        if entry.format != TABLE_FORMAT_SEGMENT_V2 {
-            return Ok(0);
-        }
         self.ensure_segment_backend(db)?;
         let Self {
             pager,
@@ -283,10 +295,9 @@ impl StorageEngine {
             ..
         } = self;
         let backend = segment_backends.get_mut(db).unwrap();
-        Ok(
-            crate::segment_table::drop_segment_table_cleanup(pager, entry.root_vpid, backend)
-                .await?,
-        )
+        let freed = crate::segment_table::drop_segment_table_cleanup(pager, root, backend).await?;
+        self.sync_segment_backends()?;
+        Ok(freed)
     }
 
     pub(crate) fn drop_segment_db_cleanup(&mut self, db: &str) {
@@ -297,12 +308,11 @@ impl StorageEngine {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// Route a physical-key prefix scan through the segment store when the
-    /// table uses the new format; otherwise use the legacy registry scan.
+    /// Route a physical-key prefix scan through the segment store.
     pub async fn table_scan_prefix_engine<F>(
         &mut self,
         db: &str,
-        table: &str,
+        _table: &str,
         root: Vpid,
         prefix: &[u8],
         f: &mut F,
@@ -310,29 +320,23 @@ impl StorageEngine {
     where
         F: FnMut(&[u8], &[u8]) -> ControlFlow<()>,
     {
-        if self.is_segment_table(db, table).await? {
-            self.ensure_segment_backend(db)?;
-            let Self {
-                pager,
-                segment_backends,
-                ..
-            } = self;
-            let backend = segment_backends.get_mut(db).unwrap();
-            crate::segment_table::seg_table_scan(
-                pager, root, backend, prefix, prefix, true, 256, f,
-            )
+        self.ensure_segment_backend(db)?;
+        let Self {
+            pager,
+            segment_backends,
+            ..
+        } = self;
+        let backend = segment_backends.get_mut(db).unwrap();
+        crate::segment_table::seg_table_scan(pager, root, backend, prefix, prefix, true, 256, f)
             .await?;
-            Ok(())
-        } else {
-            crate::registry::table_scan_prefix(&mut self.pager, root, prefix, f).await
-        }
+        Ok(())
     }
 
-    /// Route a physical-key range scan through the segment store when needed.
+    /// Route a physical-key range scan through the segment store.
     pub async fn table_scan_range_engine<F>(
         &mut self,
         db: &str,
-        table: &str,
+        _table: &str,
         root: Vpid,
         start: &[u8],
         prefix: &[u8],
@@ -341,23 +345,19 @@ impl StorageEngine {
     where
         F: FnMut(&[u8], &[u8]) -> ControlFlow<()>,
     {
-        if self.is_segment_table(db, table).await? {
-            self.ensure_segment_backend(db)?;
-            let Self {
-                pager,
-                segment_backends,
-                ..
-            } = self;
-            let backend = segment_backends.get_mut(db).unwrap();
-            crate::segment_table::seg_table_scan(pager, root, backend, start, prefix, true, 256, f)
-                .await?;
-            Ok(())
-        } else {
-            crate::registry::table_scan_range(&mut self.pager, root, start, prefix, f).await
-        }
+        self.ensure_segment_backend(db)?;
+        let Self {
+            pager,
+            segment_backends,
+            ..
+        } = self;
+        let backend = segment_backends.get_mut(db).unwrap();
+        crate::segment_table::seg_table_scan(pager, root, backend, start, prefix, true, 256, f)
+            .await?;
+        Ok(())
     }
 
-    /// WAL v2 replay for a segment-format table record.
+    /// WAL v2 replay for a segment table record.
     pub(crate) async fn replay_segment_wal_record(
         &mut self,
         rec: &WalRecord,
@@ -368,8 +368,10 @@ impl StorageEngine {
                 rec.table.clone(),
             ));
         };
-        if entry.format != TABLE_FORMAT_SEGMENT_V2 {
-            return Ok(());
+        if rec.data_id == 0 {
+            return Err(RegistryError::TableOp(
+                "segment WAL put/delete record is missing data_id".to_string(),
+            ));
         }
         self.ensure_segment_backend(&rec.db)?;
         let Self {
@@ -382,53 +384,30 @@ impl StorageEngine {
         let mut new_root = None;
         match &rec.value {
             Some(v) => {
-                if rec.data_id != 0 {
-                    new_root = crate::segment_table::seg_table_put_replay(
-                        pager,
-                        entry.root_vpid,
-                        backend,
-                        &rec.pkey,
-                        v,
-                        rec.data_id,
-                        rec.txn_id,
-                        rec.seq,
-                        false,
-                    )
-                    .await?;
-                } else {
-                    let r = crate::segment_table::seg_table_put(
-                        pager,
-                        entry.root_vpid,
-                        backend,
-                        &rec.pkey,
-                        v,
-                        false,
-                    )
-                    .await?;
-                    new_root = r.new_root;
-                }
+                new_root = crate::segment_table::seg_table_put_replay(
+                    pager,
+                    entry.root_vpid,
+                    backend,
+                    &rec.pkey,
+                    v,
+                    rec.data_id,
+                    rec.txn_id,
+                    rec.seq,
+                    false,
+                )
+                .await?;
             }
             None => {
-                if rec.data_id != 0 {
-                    let _ = crate::segment_table::seg_table_delete_replay(
-                        pager,
-                        entry.root_vpid,
-                        backend,
-                        &rec.pkey,
-                        rec.data_id,
-                        rec.txn_id,
-                        rec.seq,
-                    )
-                    .await?;
-                } else {
-                    let _ = crate::segment_table::seg_table_delete(
-                        pager,
-                        entry.root_vpid,
-                        backend,
-                        &rec.pkey,
-                    )
-                    .await?;
-                }
+                let _ = crate::segment_table::seg_table_delete_replay(
+                    pager,
+                    entry.root_vpid,
+                    backend,
+                    &rec.pkey,
+                    rec.data_id,
+                    rec.txn_id,
+                    rec.seq,
+                )
+                .await?;
             }
         }
         if let Some(nr) = new_root {

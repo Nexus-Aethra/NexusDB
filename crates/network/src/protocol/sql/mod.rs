@@ -100,54 +100,42 @@ mod tests {
     }
 
     #[test]
-    fn create_table_storage_options() {
-        let s =
-            parse(b"CREATE TABLE t (id INT PRIMARY KEY) STORAGE_FORMAT=segment_v2 PAGE_SIZE=16384")
-                .unwrap();
-        let SqlStmt::CreateTable {
-            format, page_size, ..
-        } = s
-        else {
+    fn create_table_page_size_option() {
+        let s = parse(b"CREATE TABLE t (id INT PRIMARY KEY) PAGE_SIZE=16384").unwrap();
+        let SqlStmt::CreateTable { page_size, .. } = s else {
             panic!()
         };
-        assert_eq!(format, Some(storage::TableFormat::SegmentV2));
         assert_eq!(page_size, Some(16384));
 
-        // MySQL-style ENGINE=InnoDB / charset options are tolerated and do not
-        // override the instance default format.
-        let s = parse(b"CREATE TABLE t (id INT PRIMARY KEY) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4")
-            .unwrap();
-        let SqlStmt::CreateTable {
-            format, page_size, ..
-        } = s
-        else {
+        // MySQL-style charset options remain tolerated, but no storage format
+        // can be selected: every table uses segment_v2.
+        let s = parse(b"CREATE TABLE t (id INT PRIMARY KEY) DEFAULT CHARSET=utf8mb4").unwrap();
+        let SqlStmt::CreateTable { page_size, .. } = s else {
             panic!()
         };
-        assert_eq!(format, None);
         assert_eq!(page_size, None);
 
-        // ENGINE accepts an explicit storage format too.
-        let s = parse(b"CREATE TABLE t (id INT PRIMARY KEY) ENGINE=segment_v2").unwrap();
-        let SqlStmt::CreateTable { format, .. } = s else {
-            panic!()
-        };
-        assert_eq!(format, Some(storage::TableFormat::SegmentV2));
-
         // SHOW CREATE TABLE output round-trips through the parser.
-        let s = parse(
-            b"CREATE TABLE `t` (id INT PRIMARY KEY) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 STORAGE_FORMAT=segment_v2 PAGE_SIZE=16384",
-        )
-        .unwrap();
-        let SqlStmt::CreateTable {
-            format, page_size, ..
-        } = s
-        else {
+        let s =
+            parse(b"CREATE TABLE `t` (id INT PRIMARY KEY) DEFAULT CHARSET=utf8mb4 PAGE_SIZE=16384")
+                .unwrap();
+        let SqlStmt::CreateTable { page_size, .. } = s else {
             panic!()
         };
-        assert_eq!(format, Some(storage::TableFormat::SegmentV2));
         assert_eq!(page_size, Some(16384));
 
-        assert!(parse(b"CREATE TABLE t (id INT PRIMARY KEY) STORAGE_FORMAT=bogus").is_err());
+        for sql in [
+            "CREATE TABLE t (id INT PRIMARY KEY) STORAGE_FORMAT=segment_v2",
+            "CREATE TABLE t (id INT PRIMARY KEY) FORMAT=segment_v2",
+            "CREATE TABLE t (id INT PRIMARY KEY) TABLE_FORMAT=segment_v2",
+            "CREATE TABLE t (id INT PRIMARY KEY) ENGINE=segment_v2",
+            "CREATE TABLE t (id INT PRIMARY KEY) ENGINE=InnoDB",
+        ] {
+            assert!(
+                parse(sql.as_bytes()).is_err(),
+                "unexpectedly accepted: {sql}"
+            );
+        }
         assert!(parse(b"CREATE TABLE t (id INT PRIMARY KEY) PAGE_SIZE=abc").is_err());
     }
 

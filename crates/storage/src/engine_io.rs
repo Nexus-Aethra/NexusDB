@@ -5,7 +5,6 @@ use crate::file_at::FileAt;
 use crate::meta_cache::MetaCache;
 use crate::meta_page::{META_PID, META_VPID, MetaPage};
 use crate::registry::{DbRegistry, RegistryError};
-use crate::table_directory::TABLE_FORMAT_SEGMENT_V2;
 use crate::types::DbId;
 use std::io;
 
@@ -63,18 +62,7 @@ impl StorageEngine {
         pkey: &[u8],
         value: &[u8],
     ) -> Result<bool, RegistryError> {
-        self.put_physical_impl(db, table, pkey, value, false).await
-    }
-
-    /// WAL 重放专用物理写: 分裂传播允许重复 separator 更新 child。
-    pub(crate) async fn put_physical_replay(
-        &mut self,
-        db: &str,
-        table: &str,
-        pkey: &[u8],
-        value: &[u8],
-    ) -> Result<bool, RegistryError> {
-        self.put_physical_impl(db, table, pkey, value, true).await
+        self.put_physical_impl(db, table, pkey, value).await
     }
 
     async fn put_physical_impl(
@@ -83,7 +71,6 @@ impl StorageEngine {
         table: &str,
         pkey: &[u8],
         value: &[u8],
-        idempotent_split: bool,
     ) -> Result<bool, RegistryError> {
         let trace_enabled = self.put_trace_enabled;
         let open_start = trace_enabled.then(std::time::Instant::now);
@@ -99,90 +86,39 @@ impl StorageEngine {
             .map(|start| start.elapsed().as_nanos() as u64)
             .unwrap_or(0);
 
-        if entry.format == TABLE_FORMAT_SEGMENT_V2 {
-            let btree_start = trace_enabled.then(std::time::Instant::now);
-            self.ensure_segment_backend(db)?;
-            let Self {
-                pager,
-                segment_backends,
-                wal,
-                registry,
-                ..
-            } = self;
-            let backend = segment_backends.get_mut(db).unwrap();
-            let res =
-                crate::segment_table::seg_table_put(pager, table_vpid, backend, pkey, value, false)
-                    .await?;
-            let btree_ns = btree_start
-                .map(|start| start.elapsed().as_nanos() as u64)
-                .unwrap_or(0);
-            let wal_start = trace_enabled.then(std::time::Instant::now);
-            if let Some(w) = wal.as_mut() {
-                w.append_put_v2(db, table, pkey, value, res.data_id, 0, res.seq)?;
-            }
-            let wal_ns = wal_start
-                .map(|start| start.elapsed().as_nanos() as u64)
-                .unwrap_or(0);
-            let root_split = res.new_root.is_some();
-            let root_update_start = trace_enabled.then(std::time::Instant::now);
-            if let Some(new_root) = res.new_root {
-                let db_handle = registry.open_db(db)?;
-                db_handle
-                    .table_dir_mut()
-                    .update_table(pager, table, new_root)
-                    .await
-                    .map_err(RegistryError::from)?;
-                let db_handle = registry.open_db(db)?;
-                db_handle.update_table_root(table, new_root);
-            }
-            if trace_enabled {
-                self.last_put_trace = Some(crate::engine::PutPathTrace {
-                    open_table_ns,
-                    btree_ns,
-                    wal_ns,
-                    root_update_ns: root_update_start
-                        .expect("trace start exists")
-                        .elapsed()
-                        .as_nanos() as u64,
-                    root_split,
-                    total_ns: 0,
-                    pager: Default::default(),
-                });
-            }
-            return Ok(res.existed);
-        }
-
-        self.pager.begin_path_trace();
         let btree_start = trace_enabled.then(std::time::Instant::now);
-        let (new_root, existed) = if idempotent_split {
-            crate::registry::table_put_replay(&mut self.pager, table_vpid, pkey, value).await?
-        } else {
-            crate::registry::table_put(&mut self.pager, table_vpid, pkey, value).await?
-        };
+        self.ensure_segment_backend(db)?;
+        let Self {
+            pager,
+            segment_backends,
+            wal,
+            registry,
+            ..
+        } = self;
+        let backend = segment_backends.get_mut(db).unwrap();
+        let res =
+            crate::segment_table::seg_table_put(pager, table_vpid, backend, pkey, value, false)
+                .await?;
         let btree_ns = btree_start
             .map(|start| start.elapsed().as_nanos() as u64)
             .unwrap_or(0);
-
-        // ⭐ WAL (F60): 成功路径记录结果态 (重放幂等)
         let wal_start = trace_enabled.then(std::time::Instant::now);
-        if let Some(w) = self.wal.as_mut() {
-            w.append_put(db, table, pkey, value)?;
+        if let Some(w) = wal.as_mut() {
+            w.append_put_v2(db, table, pkey, value, res.data_id, 0, res.seq)?;
         }
         let wal_ns = wal_start
             .map(|start| start.elapsed().as_nanos() as u64)
             .unwrap_or(0);
-
-        // ⭐ T15: root split 时同步 TableDirectory BTree + 缓存
-        let root_split = new_root.is_some();
+        let root_split = res.new_root.is_some();
         let root_update_start = trace_enabled.then(std::time::Instant::now);
-        if let Some(new_root) = new_root {
-            let db_handle = self.registry.open_db(db)?;
+        if let Some(new_root) = res.new_root {
+            let db_handle = registry.open_db(db)?;
             db_handle
                 .table_dir_mut()
-                .update_table(&mut self.pager, table, new_root)
+                .update_table(pager, table, new_root)
                 .await
                 .map_err(RegistryError::from)?;
-            let db_handle = self.registry.open_db(db)?;
+            let db_handle = registry.open_db(db)?;
             db_handle.update_table_root(table, new_root);
         }
         if trace_enabled {
@@ -196,13 +132,13 @@ impl StorageEngine {
                     .as_nanos() as u64,
                 root_split,
                 total_ns: 0,
-                pager: self.pager.take_path_trace().unwrap_or_default(),
+                pager: Default::default(),
             });
         }
-        Ok(existed)
+        Ok(res.existed)
     }
 
-    /// 按物理 key 读 (溢出链自动展开).
+    /// 按物理 key 读 (segment value 自动解析).
     pub(crate) async fn get_physical(
         &mut self,
         db: &str,
@@ -216,23 +152,17 @@ impl StorageEngine {
                 .await?
                 .ok_or_else(|| RegistryError::TableNotFound(db.to_string(), table.to_string()))?
         };
-        if entry.format == TABLE_FORMAT_SEGMENT_V2 {
-            self.ensure_segment_backend(db)?;
-            let Self {
-                pager,
-                segment_backends,
-                ..
-            } = self;
-            let backend = segment_backends.get_mut(db).unwrap();
-            return Ok(
-                crate::segment_table::seg_table_get(pager, entry.root_vpid, backend, pkey).await?,
-            );
-        }
-        crate::registry::table_get(&mut self.pager, entry.root_vpid, pkey).await
+        self.ensure_segment_backend(db)?;
+        let Self {
+            pager,
+            segment_backends,
+            ..
+        } = self;
+        let backend = segment_backends.get_mut(db).unwrap();
+        Ok(crate::segment_table::seg_table_get(pager, entry.root_vpid, backend, pkey).await?)
     }
 
-    /// ⭐ O2: 物理 key 批量读 (LeafGuide 区间复用, 结果按输入序, 溢出展开).
-    /// 复合 op 多 field/member 探在从逐条 travel 摊薄为区间复用.
+    /// ⭐ O2: 物理 key 批量读 (结果按输入序)。
     pub(crate) async fn get_physical_many(
         &mut self,
         db: &str,
@@ -246,27 +176,23 @@ impl StorageEngine {
                 .await?
                 .ok_or_else(|| RegistryError::TableNotFound(db.to_string(), table.to_string()))?
         };
-        if entry.format == TABLE_FORMAT_SEGMENT_V2 {
-            self.ensure_segment_backend(db)?;
-            let Self {
-                pager,
-                segment_backends,
-                ..
-            } = self;
-            let backend = segment_backends.get_mut(db).unwrap();
-            let mut out = Vec::with_capacity(pkeys.len());
-            for k in pkeys {
-                out.push(
-                    crate::segment_table::seg_table_get(pager, entry.root_vpid, backend, k).await?,
-                );
-            }
-            return Ok(out);
+        self.ensure_segment_backend(db)?;
+        let Self {
+            pager,
+            segment_backends,
+            ..
+        } = self;
+        let backend = segment_backends.get_mut(db).unwrap();
+        let mut out = Vec::with_capacity(pkeys.len());
+        for k in pkeys {
+            out.push(
+                crate::segment_table::seg_table_get(pager, entry.root_vpid, backend, k).await?,
+            );
         }
-        crate::registry::table_get_many(&mut self.pager, entry.root_vpid, pkeys).await
+        Ok(out)
     }
 
-    /// ⭐ O2: 物理 key 批量写 (排序 + 同 leaf 一次 batch 提交;
-    /// root split 同步 TableDirectory, 与 put_physical 同逻辑).
+    /// ⭐ O2: 物理 key 批量写 (逐条 segment put + 一次 root 回写).
     pub(crate) async fn put_physical_many(
         &mut self,
         db: &str,
@@ -283,68 +209,47 @@ impl StorageEngine {
                 .await?
                 .ok_or_else(|| RegistryError::TableNotFound(db.to_string(), table.to_string()))?
         };
-        if entry.format == TABLE_FORMAT_SEGMENT_V2 {
-            self.ensure_segment_backend(db)?;
-            let Self {
-                pager,
-                segment_backends,
-                wal,
-                registry,
-                ..
-            } = self;
-            let backend = segment_backends.get_mut(db).unwrap();
-            let mut cur_root = entry.root_vpid;
-            let mut root_changed = false;
-            let mut wal_records: Vec<(u64, u64)> = Vec::with_capacity(pairs.len());
-            for (pkey, value) in pairs {
-                let res = crate::segment_table::seg_table_put(
-                    pager, cur_root, backend, pkey, value, false,
-                )
-                .await?;
-                wal_records.push((res.data_id, res.seq));
-                if let Some(nr) = res.new_root {
-                    cur_root = nr;
-                    root_changed = true;
-                }
-            }
-            if let Some(w) = wal.as_mut() {
-                for ((pkey, value), (data_id, seq)) in pairs.iter().zip(wal_records) {
-                    w.append_put_v2(db, table, pkey, value, data_id, 0, seq)?;
-                }
-            }
-            if root_changed {
-                let db_handle = registry.open_db(db)?;
-                db_handle
-                    .table_dir_mut()
-                    .update_table(pager, table, cur_root)
-                    .await
-                    .map_err(RegistryError::from)?;
-                let db_handle = registry.open_db(db)?;
-                db_handle.update_table_root(table, cur_root);
-            }
-            return Ok(());
-        }
-        let new_root =
-            crate::registry::table_put_many(&mut self.pager, entry.root_vpid, pairs).await?;
-        if let Some(w) = self.wal.as_mut() {
-            for (pkey, value) in pairs {
-                w.append_put(db, table, pkey, value)?;
+        self.ensure_segment_backend(db)?;
+        let Self {
+            pager,
+            segment_backends,
+            wal,
+            registry,
+            ..
+        } = self;
+        let backend = segment_backends.get_mut(db).unwrap();
+        let mut cur_root = entry.root_vpid;
+        let mut root_changed = false;
+        let mut wal_records: Vec<(u64, u64)> = Vec::with_capacity(pairs.len());
+        for (pkey, value) in pairs {
+            let res =
+                crate::segment_table::seg_table_put(pager, cur_root, backend, pkey, value, false)
+                    .await?;
+            wal_records.push((res.data_id, res.seq));
+            if let Some(nr) = res.new_root {
+                cur_root = nr;
+                root_changed = true;
             }
         }
-        if let Some(new_root) = new_root {
-            let db_handle = self.registry.open_db(db)?;
+        if let Some(w) = wal.as_mut() {
+            for ((pkey, value), (data_id, seq)) in pairs.iter().zip(wal_records) {
+                w.append_put_v2(db, table, pkey, value, data_id, 0, seq)?;
+            }
+        }
+        if root_changed {
+            let db_handle = registry.open_db(db)?;
             db_handle
                 .table_dir_mut()
-                .update_table(&mut self.pager, table, new_root)
+                .update_table(pager, table, cur_root)
                 .await
                 .map_err(RegistryError::from)?;
-            let db_handle = self.registry.open_db(db)?;
-            db_handle.update_table_root(table, new_root);
+            let db_handle = registry.open_db(db)?;
+            db_handle.update_table_root(table, cur_root);
         }
         Ok(())
     }
 
-    /// 按物理 key 删 (溢出链自动释放). 返回是否存在.
+    /// 按物理 key 删 (segment tombstone)。返回是否存在.
     pub(crate) async fn delete_physical(
         &mut self,
         db: &str,
@@ -358,33 +263,25 @@ impl StorageEngine {
                 .await?
                 .ok_or_else(|| RegistryError::TableNotFound(db.to_string(), table.to_string()))?
         };
-        let existed;
-        if entry.format == TABLE_FORMAT_SEGMENT_V2 {
-            self.ensure_segment_backend(db)?;
-            let Self {
-                pager,
-                segment_backends,
-                wal,
-                ..
-            } = self;
-            let backend = segment_backends.get_mut(db).unwrap();
-            let res = crate::segment_table::seg_table_delete(pager, entry.root_vpid, backend, pkey)
-                .await?;
-            existed = res.is_some();
-            if let (Some((data_id, seq)), Some(w)) = (res, wal.as_mut()) {
-                w.append_del_v2(db, table, pkey, data_id, 0, seq)?;
-            }
-            if existed {
-                *self
-                    .segment_tombstone_counts
-                    .entry((db.to_string(), table.to_string()))
-                    .or_insert(0) += 1;
-            }
-        } else {
-            existed = crate::registry::table_delete(&mut self.pager, entry.root_vpid, pkey).await?;
-            if existed && let Some(w) = self.wal.as_mut() {
-                w.append_del(db, table, pkey)?;
-            }
+        self.ensure_segment_backend(db)?;
+        let Self {
+            pager,
+            segment_backends,
+            wal,
+            ..
+        } = self;
+        let backend = segment_backends.get_mut(db).unwrap();
+        let res =
+            crate::segment_table::seg_table_delete(pager, entry.root_vpid, backend, pkey).await?;
+        let existed = res.is_some();
+        if let (Some((data_id, seq)), Some(w)) = (res, wal.as_mut()) {
+            w.append_del_v2(db, table, pkey, data_id, 0, seq)?;
+        }
+        if existed {
+            *self
+                .segment_tombstone_counts
+                .entry((db.to_string(), table.to_string()))
+                .or_insert(0) += 1;
         }
         if existed
             && let Some(c) = self
@@ -407,8 +304,7 @@ impl StorageEngine {
         self.get_physical(db, table, &ek).await
     }
 
-    /// ⭐ 存在性判定: 仅检查 key 是否存在, 不物化 value (零 alloc).
-    /// 用于 SETNX / MSETNX / EXISTS 等只需 Some/None 的场景.
+    /// ⭐ 存在性判定: 仅检查 segment handle 是否存在, 不物化 value。
     pub async fn table_exists(
         &mut self,
         db: &str,
@@ -423,26 +319,17 @@ impl StorageEngine {
                 .await?
                 .ok_or_else(|| RegistryError::TableNotFound(db.to_string(), table.to_string()))?
         };
-        if entry.format == TABLE_FORMAT_SEGMENT_V2 {
-            self.ensure_segment_backend(db)?;
-            let Self {
-                pager,
-                segment_backends,
-                ..
-            } = self;
-            let backend = segment_backends.get_mut(db).unwrap();
-            return Ok(crate::segment_table::seg_table_exists(
-                pager,
-                entry.root_vpid,
-                backend,
-                &ek,
-            )
-            .await?);
-        }
-        crate::registry::table_exists(&mut self.pager, entry.root_vpid, &ek).await
+        self.ensure_segment_backend(db)?;
+        let Self {
+            pager,
+            segment_backends,
+            ..
+        } = self;
+        let backend = segment_backends.get_mut(db).unwrap();
+        Ok(crate::segment_table::seg_table_exists(pager, entry.root_vpid, backend, &ek).await?)
     }
 
-    /// ⭐ 批量读 (MGET): LeafGuide 区间复用, 结果按输入顺序.
+    /// ⭐ 批量读 (MGET): segment value 解析, 结果按输入顺序.
     pub async fn table_get_many(
         &mut self,
         db: &str,
@@ -460,28 +347,23 @@ impl StorageEngine {
             .iter()
             .map(|k| crate::keyspace::encode_string(k))
             .collect();
-        if entry.format == TABLE_FORMAT_SEGMENT_V2 {
-            self.ensure_segment_backend(db)?;
-            let Self {
-                pager,
-                segment_backends,
-                ..
-            } = self;
-            let backend = segment_backends.get_mut(db).unwrap();
-            let mut out = Vec::with_capacity(encoded.len());
-            for k in &encoded {
-                out.push(
-                    crate::segment_table::seg_table_get(pager, entry.root_vpid, backend, k).await?,
-                );
-            }
-            return Ok(out);
+        self.ensure_segment_backend(db)?;
+        let Self {
+            pager,
+            segment_backends,
+            ..
+        } = self;
+        let backend = segment_backends.get_mut(db).unwrap();
+        let mut out = Vec::with_capacity(encoded.len());
+        for k in &encoded {
+            out.push(
+                crate::segment_table::seg_table_get(pager, entry.root_vpid, backend, k).await?,
+            );
         }
-        let refs: Vec<&[u8]> = encoded.iter().map(|v| v.as_slice()).collect();
-        crate::registry::table_get_many(&mut self.pager, entry.root_vpid, &refs).await
+        Ok(out)
     }
 
-    /// ⭐ 批量写 (MSET): LeafGuide 区间复用, 同 leaf 一次 batch 提交.
-    /// root split 时同步 TableDirectory (与 table_put 同逻辑).
+    /// ⭐ 批量写 (MSET): segment put + WAL v2, root split 同步 TableDirectory。
     pub async fn table_put_many(
         &mut self,
         db: &str,
@@ -503,71 +385,46 @@ impl StorageEngine {
             .iter()
             .map(|(k, v)| (crate::keyspace::encode_string(k), v.as_slice()))
             .collect();
-        if entry.format == TABLE_FORMAT_SEGMENT_V2 {
-            self.ensure_segment_backend(db)?;
-            let Self {
-                pager,
-                segment_backends,
-                wal,
-                registry,
-                row_counts,
-                ..
-            } = self;
-            let backend = segment_backends.get_mut(db).unwrap();
-            let mut cur_root = entry.root_vpid;
-            let mut root_changed = false;
-            let mut wal_records: Vec<(u64, u64)> = Vec::with_capacity(encoded.len());
-            for (pkey, value) in &encoded {
-                let res = crate::segment_table::seg_table_put(
-                    pager, cur_root, backend, pkey, value, false,
-                )
-                .await?;
-                wal_records.push((res.data_id, res.seq));
-                if let Some(nr) = res.new_root {
-                    cur_root = nr;
-                    root_changed = true;
-                }
-            }
-            if let Some(w) = wal.as_mut() {
-                for ((pkey, value), (data_id, seq)) in encoded.iter().zip(wal_records) {
-                    w.append_put_v2(db, table, pkey, value, data_id, 0, seq)?;
-                }
-            }
-            *row_counts
-                .entry((db.to_string(), table.to_string()))
-                .or_insert(0) += pairs.len() as u64;
-            if root_changed {
-                let db_handle = registry.open_db(db)?;
-                db_handle
-                    .table_dir_mut()
-                    .update_table(pager, table, cur_root)
-                    .await
-                    .map_err(RegistryError::from)?;
-                let db_handle = registry.open_db(db)?;
-                db_handle.update_table_root(table, cur_root);
-            }
-            return Ok(());
-        }
-        let new_root =
-            crate::registry::table_put_many(&mut self.pager, entry.root_vpid, &encoded).await?;
-        if let Some(w) = self.wal.as_mut() {
-            for (pkey, value) in &encoded {
-                w.append_put(db, table, pkey, value)?;
+        self.ensure_segment_backend(db)?;
+        let Self {
+            pager,
+            segment_backends,
+            wal,
+            registry,
+            row_counts,
+            ..
+        } = self;
+        let backend = segment_backends.get_mut(db).unwrap();
+        let mut cur_root = entry.root_vpid;
+        let mut root_changed = false;
+        let mut wal_records: Vec<(u64, u64)> = Vec::with_capacity(encoded.len());
+        for (pkey, value) in &encoded {
+            let res =
+                crate::segment_table::seg_table_put(pager, cur_root, backend, pkey, value, false)
+                    .await?;
+            wal_records.push((res.data_id, res.seq));
+            if let Some(nr) = res.new_root {
+                cur_root = nr;
+                root_changed = true;
             }
         }
-        *self
-            .row_counts
+        if let Some(w) = wal.as_mut() {
+            for ((pkey, value), (data_id, seq)) in encoded.iter().zip(wal_records) {
+                w.append_put_v2(db, table, pkey, value, data_id, 0, seq)?;
+            }
+        }
+        *row_counts
             .entry((db.to_string(), table.to_string()))
             .or_insert(0) += pairs.len() as u64;
-        if let Some(new_root) = new_root {
-            let db_handle = self.registry.open_db(db)?;
+        if root_changed {
+            let db_handle = registry.open_db(db)?;
             db_handle
                 .table_dir_mut()
-                .update_table(&mut self.pager, table, new_root)
+                .update_table(pager, table, cur_root)
                 .await
                 .map_err(RegistryError::from)?;
-            let db_handle = self.registry.open_db(db)?;
-            db_handle.update_table_root(table, new_root);
+            let db_handle = registry.open_db(db)?;
+            db_handle.update_table_root(table, cur_root);
         }
         Ok(())
     }

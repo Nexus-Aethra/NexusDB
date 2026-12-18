@@ -68,7 +68,7 @@ pub enum MetaError {
     AlreadyExists(String),
     #[error("non-utf8 db name")]
     NonUtf8Name,
-    #[error("db value should be 8 or 16 bytes, got {0}")]
+    #[error("db value should be 16 bytes, got {0}")]
     BadValueSize(usize),
     #[error("unsupported db page size: {0}")]
     UnsupportedPageSize(u16),
@@ -82,13 +82,11 @@ impl From<page::PageError> for MetaError {
     }
 }
 
-/// Legacy MetaPage db value: root vpid only.
-pub const DB_ENTRY_LEGACY_LEN: usize = 8;
-/// New MetaPage db value: root vpid(8) + page_size(2) + reserved(6).
+/// MetaPage db value: root vpid(8) + page_size(2) + reserved(6).
 pub const DB_ENTRY_V2_LEN: usize = 16;
 
 /// Persisted per-db catalog entry. Page size is selected when the db is
-/// created and is immutable afterwards; legacy 8-byte entries mean 16 KiB.
+/// created and is immutable afterwards.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DbEntry {
     pub root_vpid: u64,
@@ -96,13 +94,6 @@ pub struct DbEntry {
 }
 
 impl DbEntry {
-    pub fn legacy(root_vpid: u64) -> Self {
-        Self {
-            root_vpid,
-            page_size: PAGE_SIZE as u16,
-        }
-    }
-
     pub fn new(root_vpid: u64, page_size: u16) -> Result<Self, MetaError> {
         if !is_supported_page_size(page_size as usize) {
             return Err(MetaError::UnsupportedPageSize(page_size));
@@ -121,22 +112,12 @@ impl DbEntry {
     }
 
     pub fn decode(value: &[u8]) -> Result<Self, MetaError> {
-        match value.len() {
-            DB_ENTRY_LEGACY_LEN => Ok(Self::legacy(u64::from_le_bytes(
-                value[..8].try_into().expect("8B"),
-            ))),
-            DB_ENTRY_V2_LEN => {
-                let root_vpid = u64::from_le_bytes(value[0..8].try_into().expect("8B"));
-                let raw_size = u16::from_le_bytes(value[8..10].try_into().expect("2B"));
-                let page_size = if raw_size == 0 {
-                    PAGE_SIZE as u16
-                } else {
-                    raw_size
-                };
-                Self::new(root_vpid, page_size)
-            }
-            n => Err(MetaError::BadValueSize(n)),
+        if value.len() != DB_ENTRY_V2_LEN {
+            return Err(MetaError::BadValueSize(value.len()));
         }
+        let root_vpid = u64::from_le_bytes(value[0..8].try_into().expect("8B"));
+        let page_size = u16::from_le_bytes(value[8..10].try_into().expect("2B"));
+        Self::new(root_vpid, page_size)
     }
 }
 
@@ -516,7 +497,10 @@ mod tests {
         assert_eq!(idx.segments[0].item_count, 2);
         // 用 leaf_get 验证能拿回 16B db entry (root + page_size).
         let v = leaf_get(&page[..], b"default").unwrap();
-        assert_eq!(v, DbEntry::legacy(1).encode().to_vec());
+        assert_eq!(
+            v,
+            DbEntry::new(1, PAGE_SIZE as u16).unwrap().encode().to_vec()
+        );
     }
 
     #[test]
@@ -536,20 +520,23 @@ mod tests {
     }
 
     #[test]
-    fn meta_page_load_accepts_legacy_8b_db_value() {
+    fn db_entry_rejects_zero_page_size() {
+        let value = [0u8; DB_ENTRY_V2_LEN];
+        assert!(matches!(
+            DbEntry::decode(&value),
+            Err(MetaError::UnsupportedPageSize(0))
+        ));
+    }
+
+    #[test]
+    fn meta_page_load_rejects_legacy_8b_db_value() {
         let mut page = leaf_new_with_vpid(META_VPID);
         let resolver = DbNameResolver::new();
         page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + RESOLVER_HEADER_SIZE]
             .copy_from_slice(&resolver.serialize());
         leaf_insert(&mut page, b"legacy", &77u64.to_le_bytes()).unwrap();
-        let loaded = MetaPage::load(&page).unwrap();
-        assert_eq!(
-            loaded.get_db_entry("legacy"),
-            Some(DbEntry {
-                root_vpid: 77,
-                page_size: PAGE_SIZE as u16
-            })
-        );
+        let loaded = MetaPage::load(&page);
+        assert!(matches!(loaded, Err(MetaError::BadValueSize(8))));
     }
 
     #[test]
@@ -564,7 +551,7 @@ mod tests {
     fn meta_page_load_rejects_wrong_vpid() {
         // 写一个 valid magic + vpid=99 的 leaf page
         let mut page = leaf_new_with_vpid(99);
-        leaf_insert(&mut page, b"foo", &[0u8; 8]).unwrap();
+        leaf_insert(&mut page, b"foo", &[0u8; DB_ENTRY_V2_LEN]).unwrap();
         let result = MetaPage::load(&page);
         assert!(matches!(result, Err(MetaError::InvalidVpid { .. })));
     }

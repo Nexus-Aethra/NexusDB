@@ -18,8 +18,11 @@ use crate::page_io::PAGE_SIZE;
 const RESOLVER_HEADER_SIZE: usize = 1024;
 const META_ITEM_AREA_START: usize = PAGE_HEADER_SIZE + RESOLVER_HEADER_SIZE;
 
-/// One db entry decoded from the engine MetaPage. Legacy 8-byte values
-/// default to 16 KiB; new 16-byte values carry the db's immutable page size.
+const TABLE_ENTRY_SEGMENT_V2_LEN: usize = 16;
+const TABLE_FORMAT_SEGMENT_V2: u8 = 1;
+
+/// One db entry decoded from the engine MetaPage. The 16-byte value carries
+/// the db's immutable page size.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DbEntry {
     pub name: String,
@@ -40,28 +43,17 @@ pub fn decode_meta_page(page: &[u8]) -> Result<Vec<(String, u64)>, MetaError> {
         .collect())
 }
 
-/// TableDirectory entry decoded by the scanner (legacy 8 B or SegmentV2 16 B).
+/// TableDirectory entry decoded by the scanner. Only the 16-byte
+/// segment_v2 form is accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableDirEntry {
     pub name: String,
     pub root_vpid: u64,
-    /// 0 = legacy inline page format, 1 = segment_v2.
-    pub format: u8,
     pub page_size: u16,
 }
 
-impl TableDirEntry {
-    pub fn format_name(&self) -> &'static str {
-        match self.format {
-            0 => "legacy",
-            1 => "segment_v2",
-            _ => "unknown",
-        }
-    }
-}
-
 /// Open a single leaf page as a table directory and list every (table_name,
-/// root_vpid) it contains (legacy and segment_v2 entries).
+/// root_vpid) it contains. Entries must use the segment_v2 form.
 pub fn list_table_dir_leaf(page: &[u8]) -> Result<Vec<(String, u64)>, TableDirError> {
     list_table_dir_entries(page).map(|v| v.into_iter().map(|e| (e.name, e.root_vpid)).collect())
 }
@@ -72,7 +64,7 @@ pub fn list_table_dir_entries(page: &[u8]) -> Result<Vec<TableDirEntry>, TableDi
 }
 
 /// Walk a meta-like leaf (sentinel at item 0, then `(utf8 name, value)` pairs).
-/// TableDirectory values may be legacy 8B root_vpid or 16B TableEntry.
+/// TableDirectory values must be 16-byte segment_v2 entries.
 fn walk_meta_entries(page: &[u8], item_start: usize) -> Result<Vec<TableDirEntry>, String> {
     let key_count = page::page_key_count(page) as usize;
     let mut out = Vec::new();
@@ -90,14 +82,12 @@ fn walk_meta_entries(page: &[u8], item_start: usize) -> Result<Vec<TableDirEntry
                 return Err("expected empty sentinel at item 0".into());
             }
         } else {
-            let (root_vpid, format, page_size) =
-                decode_table_value(item.value, i, page.len() as u16)?;
+            let (root_vpid, page_size) = decode_table_value(item.value, i)?;
             let name = String::from_utf8(full_key.clone())
                 .map_err(|_| format!("non-utf8 name at item {i}: {full_key:?}"))?;
             out.push(TableDirEntry {
                 name,
                 root_vpid,
-                format,
                 page_size,
             });
         }
@@ -106,26 +96,27 @@ fn walk_meta_entries(page: &[u8], item_start: usize) -> Result<Vec<TableDirEntry
     Ok(out)
 }
 
-fn decode_table_value(
-    value: &[u8],
-    item_idx: usize,
-    default_page_size: u16,
-) -> Result<(u64, u8, u16), String> {
-    match value.len() {
-        8 => Ok((
-            u64::from_le_bytes(value.try_into().expect("8B")),
-            0,
-            default_page_size,
-        )),
-        16 => Ok((
-            u64::from_le_bytes(value[0..8].try_into().expect("8B")),
-            value[8],
-            u16::from_le_bytes(value[9..11].try_into().expect("2B")),
-        )),
-        n => Err(format!(
-            "value at item {item_idx} should be 8 or 16 bytes, got {n}"
-        )),
+fn decode_table_value(value: &[u8], item_idx: usize) -> Result<(u64, u16), String> {
+    if value.len() != TABLE_ENTRY_SEGMENT_V2_LEN {
+        return Err(format!(
+            "table value at item {item_idx} should be 16 bytes, got {}",
+            value.len()
+        ));
     }
+    let root_vpid = u64::from_le_bytes(value[0..8].try_into().expect("8B"));
+    let format = value[8];
+    if format != TABLE_FORMAT_SEGMENT_V2 {
+        return Err(format!(
+            "unsupported table format {format} at item {item_idx}"
+        ));
+    }
+    let page_size = u16::from_le_bytes(value[9..11].try_into().expect("2B"));
+    if !page::SUPPORTED_PAGE_SIZES.contains(&(page_size as usize)) {
+        return Err(format!(
+            "unsupported table page size {page_size} at item {item_idx}"
+        ));
+    }
+    Ok((root_vpid, page_size))
 }
 
 /// Walk a MetaPage leaf (sentinel at item 0, then db entries).
@@ -146,30 +137,17 @@ fn walk_db_entries(page: &[u8], item_start: usize) -> Result<Vec<DbEntry>, Strin
                 return Err("expected empty sentinel at item 0".into());
             }
         } else {
-            let (root_vpid, page_size) = match item.value.len() {
-                8 => (
-                    u64::from_le_bytes(item.value[..8].try_into().expect("8B")),
-                    page::PAGE_SIZE as u16,
-                ),
-                16 => {
-                    let root = u64::from_le_bytes(item.value[0..8].try_into().expect("8B"));
-                    let raw = u16::from_le_bytes(item.value[8..10].try_into().expect("2B"));
-                    let size = if raw == 0 {
-                        page::PAGE_SIZE as u16
-                    } else {
-                        raw
-                    };
-                    if !page::SUPPORTED_PAGE_SIZES.contains(&(size as usize)) {
-                        return Err(format!("unsupported db page size {size} at item {i}"));
-                    }
-                    (root, size)
-                }
-                n => {
-                    return Err(format!(
-                        "db value at item {i} should be 8 or 16 bytes, got {n}"
-                    ))
-                }
-            };
+            if item.value.len() != 16 {
+                return Err(format!(
+                    "db value at item {i} should be 16 bytes, got {}",
+                    item.value.len()
+                ));
+            }
+            let root_vpid = u64::from_le_bytes(item.value[0..8].try_into().expect("8B"));
+            let page_size = u16::from_le_bytes(item.value[8..10].try_into().expect("2B"));
+            if !page::SUPPORTED_PAGE_SIZES.contains(&(page_size as usize)) {
+                return Err(format!("unsupported db page size {page_size} at item {i}"));
+            }
             let name = String::from_utf8(full_key.clone())
                 .map_err(|_| format!("non-utf8 name at item {i}"))?;
             out.push(DbEntry {
@@ -213,6 +191,21 @@ impl std::error::Error for TableDirError {}
 mod tests {
     use super::*;
 
+    fn table_entry(root_vpid: u64, page_size: u16) -> [u8; 16] {
+        let mut value = [0u8; 16];
+        value[0..8].copy_from_slice(&root_vpid.to_le_bytes());
+        value[8] = TABLE_FORMAT_SEGMENT_V2;
+        value[9..11].copy_from_slice(&page_size.to_le_bytes());
+        value
+    }
+
+    fn db_entry(root_vpid: u64, page_size: u16) -> [u8; 16] {
+        let mut value = [0u8; 16];
+        value[0..8].copy_from_slice(&root_vpid.to_le_bytes());
+        value[8..10].copy_from_slice(&page_size.to_le_bytes());
+        value
+    }
+
     /// Build a synthetic leaf page with one sentinel + N (key, value) items.
     fn synth_leaf_with(items: &[(&[u8], &[u8])]) -> [u8; PAGE_SIZE] {
         let mut page = page::leaf_new();
@@ -224,10 +217,13 @@ mod tests {
 
     #[test]
     fn list_table_dir_roundtrips_three_tables() {
+        let alpha = table_entry(7, 16 * 1024);
+        let bravo = table_entry(42, 16 * 1024);
+        let charlie = table_entry(u64::MAX, 16 * 1024);
         let page = synth_leaf_with(&[
-            (b"alpha", &7u64.to_le_bytes()),
-            (b"bravo", &42u64.to_le_bytes()),
-            (b"charlie", &[0xFFu8; 8]),
+            (b"alpha", &alpha),
+            (b"bravo", &bravo),
+            (b"charlie", &charlie),
         ]);
         let got = list_table_dir_leaf(&page).unwrap();
         assert_eq!(
@@ -237,6 +233,23 @@ mod tests {
                 ("bravo".to_string(), 42),
                 ("charlie".to_string(), 0xFFFFFFFFFFFFFFFF),
             ]
+        );
+    }
+
+    #[test]
+    fn table_dir_rejects_non_segment_v2_values() {
+        let short = 7u64.to_le_bytes();
+        let page = synth_leaf_with(&[(b"alpha", &short)]);
+        let err = list_table_dir_leaf(&page).unwrap_err();
+        assert!(err.to_string().contains("should be 16 bytes"), "{err}");
+
+        let mut unknown = table_entry(7, 16 * 1024);
+        unknown[8] = 0;
+        let page = synth_leaf_with(&[(b"alpha", &unknown)]);
+        let err = list_table_dir_leaf(&page).unwrap_err();
+        assert!(
+            err.to_string().contains("unsupported table format 0"),
+            "{err}"
         );
     }
 
@@ -303,12 +316,19 @@ mod tests {
     /// exceeds prev_key" — 现代引擎目录上 dbs/export/lookup 全部不可用.
     #[test]
     fn decode_meta_page_skips_resolver_segment() {
-        let page = synth_meta_page(&[
-            (b"app", &9u64.to_le_bytes()),
-            (b"study", &12u64.to_le_bytes()),
-        ]);
+        let app = db_entry(9, 16 * 1024);
+        let study = db_entry(12, 16 * 1024);
+        let page = synth_meta_page(&[(b"app", &app), (b"study", &study)]);
         let got = decode_meta_page(&page).unwrap();
         assert_eq!(got, vec![("app".to_string(), 9), ("study".to_string(), 12)]);
+    }
+
+    #[test]
+    fn decode_meta_page_rejects_short_db_value() {
+        let short = 9u64.to_le_bytes();
+        let page = synth_meta_page(&[(b"app", &short)]);
+        let err = decode_meta_page(&page).unwrap_err();
+        assert!(err.to_string().contains("should be 16 bytes"), "{err}");
     }
 
     /// resolver 段在、item 区为空 → 空 vec (非错误).

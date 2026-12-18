@@ -134,9 +134,6 @@ fn main() -> ExitCode {
                 .unwrap_or(crate::commands::export::ExportFormat::Kv);
             commands::segment_tools::export_table_run(globals, &table, db, fmt, &mut out)
         }
-        Command::Migrate { db, table, out_dir } => {
-            commands::segment_tools::migrate_run(globals, &db, &table, &out_dir, &mut out)
-        }
     };
 
     match cmd_result {
