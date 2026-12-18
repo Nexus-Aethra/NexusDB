@@ -910,6 +910,9 @@ pub(crate) fn resp_sql_hset_with_schema(
             return;
         }
     };
+    // HSET patch/upsert may change indexed columns or create a new row;
+    // invalidate process-level route bloom to avoid stale-value pruning.
+    super::invalidate_route_blooms(conn, &db, &table);
     let op = BatchOp::RowPatchUpsert {
         db,
         table: std::sync::Arc::from(table.as_str()),

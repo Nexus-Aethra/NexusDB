@@ -400,6 +400,9 @@ pub(crate) fn sql_run_dml(
                 }
                 _ => unreachable!(),
             };
+            if matches!(action, SqlDmlAction::Update(_)) {
+                invalidate_route_blooms(conn, db, &table);
+            }
             match sql_plan_select(&schema, &conds) {
                 Err(e) => conn.resp_complete(seq, sql_err_bytes(conn.proto, &e)),
                 Ok(SqlPlan::PkGet { pk }) => {

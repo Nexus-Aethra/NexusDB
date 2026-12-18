@@ -21,6 +21,7 @@ fn start() -> (NetworkServer, Arc<ShardManager>) {
         chunk_cache_size: 4,
         reply_bus_count: None,
         wal_mode: Default::default(),
+        table_format: Default::default(),
     };
     let mgr = Arc::new(ShardManager::open(opts).unwrap());
     mgr.create_db("app").unwrap();

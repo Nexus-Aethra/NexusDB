@@ -34,6 +34,7 @@ fn make_mgr(num_shards: usize) -> (tempfile::TempDir, ShardManager) {
         chunk_cache_size: 4,
         reply_bus_count: None,
         wal_mode: Default::default(),
+        table_format: Default::default(),
     };
     let mgr = ShardManager::open(opts).expect("open");
     (tmp, mgr)

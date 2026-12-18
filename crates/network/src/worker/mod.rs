@@ -931,6 +931,22 @@ pub(crate) fn feed_route_bloom(
     }
 }
 
+/// ⭐ 路由 bloom 失效 (UPDATE/upsert 可能引入未喂入 bloom 的新索引值).
+///
+/// 只增 bloom 对 INSERT 安全 (每次新值都 feed)，但 UPDATE 换值是
+/// "删旧索引行 + 写新索引行"，worker 侧未喂新值 → 等值查询会零任务短路
+/// 丢结果 (假阴性)。失效该表的进程级路由条目后回退广播，shard 本地
+/// bloom/索引仍保证正确性；trade-off 是更新过的表不再享受 worker 路由剪枝。
+pub(crate) fn invalidate_route_blooms(conn: &ConnState, db: &str, table: &str) {
+    let sh = &conn.sql_shared;
+    let ckey = (db.to_string(), table.to_string());
+    if !rlock(&sh.created_here).contains(&ckey) {
+        return;
+    }
+    let mut routes = wlock(&sh.routes);
+    routes.retain(|(d, t, _), _| !(d == db && t == table));
+}
+
 /// ⭐ 事务 RYOW (F63 正确性): 重放事务内同一 pk 的全部缓冲 op,
 /// 得出该 pk 的未提交最终态. 返回:
 /// - `Resolved(Some(values))`: 纯内存可定 (首 op 是 RowPut 或 Delete)

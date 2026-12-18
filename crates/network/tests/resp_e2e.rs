@@ -27,6 +27,7 @@ fn start_server(auth_password: Option<&str>) -> (NetworkServer, Arc<ShardManager
         chunk_cache_size: 4,
         reply_bus_count: None,
         wal_mode: Default::default(),
+        table_format: Default::default(),
     };
     let mgr = Arc::new(ShardManager::open(opts).expect("open mgr"));
     mgr.create_db("app").expect("create db");
@@ -139,6 +140,71 @@ fn reply_len(buf: &[u8]) -> Option<usize> {
 
 fn find_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(2).position(|w| w == b"\r\n")
+}
+
+fn start_segment_server() -> (NetworkServer, Arc<ShardManager>, tempfile::TempDir) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let opts = ShardManagerOptions {
+        num_shards: 3,
+        block_root: tmp.path().to_path_buf(),
+        create_if_missing: true,
+        io_backend: IoBackend::StdFs,
+        io_config: IoBackendConfig::default(),
+        chunk_cache_size: 4,
+        reply_bus_count: None,
+        wal_mode: Default::default(),
+        table_format: storage::TableFormat::SegmentV2,
+    };
+    let mgr = Arc::new(ShardManager::open(opts).expect("open mgr"));
+    mgr.create_db("app").expect("create db");
+    mgr.create_table("app", "kv").expect("create table");
+    let cfg = NetworkServerConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        shard_manager: mgr.clone(),
+        worker_count: 2,
+        default_db: "app".to_string(),
+        default_table: "kv".to_string(),
+        inbox_capacity: 64,
+        protocol: ProtocolKind::Resp,
+        limits: KvLimits::default(),
+        auth_password: None,
+        worker_id_base: 0,
+        sql_shared: network::new_sql_shared(),
+        tls_config: None,
+        shared_workers: None,
+    };
+    let server = NetworkServer::start(cfg).expect("start server");
+    (server, mgr, tmp)
+}
+
+fn has_segment_store(root: &std::path::Path) -> bool {
+    fn walk(dir: &std::path::Path) -> bool {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        for ent in rd.flatten() {
+            let path = ent.path();
+            if !path.is_dir() {
+                continue;
+            }
+            if ent.file_name() == "segments"
+                && let Ok(sub) = std::fs::read_dir(&path)
+            {
+                 for s in sub.flatten() {
+                     if s.file_name().to_string_lossy().starts_with("db_")
+                         && s.path().join("handles").join("handle.base").exists()
+                     {
+                         return true;
+                     }
+                 }
+            }
+            if walk(&path) {
+                return true;
+            }
+        }
+        false
+    }
+    walk(root)
 }
 
 // ===== tests =====
@@ -2033,6 +2099,74 @@ fn resp_auth_failures_are_rate_limited() {
     );
 
     drop(s3);
+    server.shutdown().unwrap();
+    drop(mgr);
+}
+
+#[test]
+fn resp_segment_table_format_e2e() {
+    let (server, mgr, tmp) = start_segment_server();
+    let mut s = connect(&server);
+
+    // String KV + batch + delete.
+    s.write_all(&cmd(&[b"SET", b"k1", b"v1"])).unwrap();
+    assert_eq!(read_replies(&mut s, 1)[0], b"+OK\r\n");
+    s.write_all(&cmd(&[b"SET", b"k1", b"v1-updated"])).unwrap();
+    assert_eq!(read_replies(&mut s, 1)[0], b"+OK\r\n");
+    s.write_all(&cmd(&[b"GET", b"k1"])).unwrap();
+    assert_eq!(read_replies(&mut s, 1)[0], b"$10\r\nv1-updated\r\n");
+    s.write_all(&cmd(&[b"MSET", b"m1", b"a", b"m2", b"b"])).unwrap();
+    assert_eq!(read_replies(&mut s, 1)[0], b"+OK\r\n");
+    s.write_all(&cmd(&[b"MGET", b"m1", b"missing", b"m2"])).unwrap();
+    assert_eq!(
+        read_replies(&mut s, 1)[0],
+        b"*3\r\n$1\r\na\r\n$-1\r\n$1\r\nb\r\n"
+    );
+    s.write_all(&cmd(&[b"DEL", b"m1"])).unwrap();
+    assert_eq!(read_replies(&mut s, 1)[0], b":1\r\n");
+
+    // Hash.
+    s.write_all(&cmd(&[b"HSET", b"h1", b"f1", b"v1", b"f2", b"v2"]))
+        .unwrap();
+    assert_eq!(read_replies(&mut s, 1)[0], b":2\r\n");
+    s.write_all(&cmd(&[b"HGETALL", b"h1"])).unwrap();
+    assert_eq!(
+        read_replies(&mut s, 1)[0],
+        b"*4\r\n$2\r\nf1\r\n$2\r\nv1\r\n$2\r\nf2\r\n$2\r\nv2\r\n"
+    );
+    s.write_all(&cmd(&[b"HDEL", b"h1", b"f1"])).unwrap();
+    assert_eq!(read_replies(&mut s, 1)[0], b":1\r\n");
+    s.write_all(&cmd(&[b"HLEN", b"h1"])).unwrap();
+    assert_eq!(read_replies(&mut s, 1)[0], b":1\r\n");
+
+    // List + Set + ZSet.
+    s.write_all(&cmd(&[b"RPUSH", b"l1", b"a", b"b", b"c"]))
+        .unwrap();
+    assert_eq!(read_replies(&mut s, 1)[0], b":3\r\n");
+    s.write_all(&cmd(&[b"LRANGE", b"l1", b"0", b"-1"])).unwrap();
+    assert_eq!(
+        read_replies(&mut s, 1)[0],
+        b"*3\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n"
+    );
+    s.write_all(&cmd(&[b"SADD", b"s1", b"x", b"y"])).unwrap();
+    assert_eq!(read_replies(&mut s, 1)[0], b":2\r\n");
+    s.write_all(&cmd(&[b"SCARD", b"s1"])).unwrap();
+    assert_eq!(read_replies(&mut s, 1)[0], b":2\r\n");
+    s.write_all(&cmd(&[b"ZADD", b"z1", b"1", b"m1", b"2", b"m2"]))
+        .unwrap();
+    assert_eq!(read_replies(&mut s, 1)[0], b":2\r\n");
+    s.write_all(&cmd(&[b"ZRANGE", b"z1", b"0", b"-1"])).unwrap();
+    assert_eq!(
+        read_replies(&mut s, 1)[0],
+        b"*2\r\n$2\r\nm1\r\n$2\r\nm2\r\n"
+    );
+
+    assert!(
+        has_segment_store(tmp.path()),
+        "RESP server configured with segment_v2 must create segment store"
+    );
+
+    drop(s);
     server.shutdown().unwrap();
     drop(mgr);
 }

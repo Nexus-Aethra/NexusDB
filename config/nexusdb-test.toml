@@ -19,6 +19,7 @@ num_shards = 2                         # Windows 上小一点
 io_backend = "stdfs"                   # ★ 关键: Windows 用 stdfs
 chunk_cache_size = 8
 wal_mode = "periodic"
+table_format = "legacy"        # 表存储格式: legacy (旧页格式, 默认) | segment_v2 (Segment+LCB-Tree, 16KiB 索引页)
 create_if_missing = true
 default_db = "default"
 default_table = "default"

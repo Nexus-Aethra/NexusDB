@@ -38,7 +38,7 @@ use crate::pager_io::PagerIo;
 use crate::recover::{recover_for_shard_with_log, recover_with_log, shard_dir_path};
 use crate::registry::{DbHandle, DbRegistry, RegistryError};
 use crate::segment_table::SegmentBackend;
-use crate::table_directory::TABLE_FORMAT_SEGMENT_V2;
+use crate::table_directory::{TABLE_FORMAT_SEGMENT_V2, TableFormat};
 use crate::table_directory::TableDirectory;
 use crate::types::{
     DEFAULT_DB_ID, DEFAULT_DB_NAME, DEFAULT_SHARD_ID, DbId, IoBackend, IoBackendConfig, PAGE_SIZE,
@@ -176,6 +176,8 @@ pub struct StorageEngine {
     pub(crate) segment_backends: std::collections::HashMap<String, SegmentBackend>,
     /// ⭐ Phase 2: monotonic transaction id generator for WAL v2 TxnCommit.
     pub(crate) next_txn_id: u64,
+    /// Default storage format for tables created via `create_table`/`ensure_table`.
+    pub(crate) default_table_format: TableFormat,
     /// ⭐ Phase 2: tombstone count per (db, table) for background purge trigger.
     pub(crate) segment_tombstone_counts: std::collections::HashMap<(String, String), usize>,
     /// ⭐ Phase 2: last background segment maintenance tick.
@@ -414,6 +416,7 @@ impl StorageEngine {
                 .map(|d| d.as_nanos() as u64)
                 .unwrap_or(1)
                 .max(1),
+            default_table_format: TableFormat::Legacy,
             segment_tombstone_counts: std::collections::HashMap::new(),
             last_segment_maint: std::time::Instant::now(),
             row_counts: std::collections::HashMap::new(),
@@ -758,10 +761,30 @@ impl StorageEngine {
         self.registry.db_count()
     }
 
+    /// Select the default format for tables created via `create_table` / `ensure_table`.
+    pub fn set_default_table_format(&mut self, format: TableFormat) {
+        self.default_table_format = format;
+    }
+
+    pub fn default_table_format(&self) -> TableFormat {
+        self.default_table_format
+    }
+
     /// 在指定 db 中创建一张新表. 返回新表的 root_vpid.
+    /// Routes to segment format when `default_table_format == SegmentV2`.
     pub async fn create_table(&mut self, db: &str, table: &str) -> Result<u64, RegistryError> {
-        let db_handle = self.registry.open_db(db)?;
-        db_handle.create_table(&mut self.pager, table).await
+        match self.default_table_format {
+            TableFormat::Legacy => {
+                let db_handle = self.registry.open_db(db)?;
+                db_handle.create_table(&mut self.pager, table).await
+            }
+            TableFormat::SegmentV2 => {
+                let db_handle = self.registry.open_db(db)?;
+                db_handle
+                    .create_table_segment(&mut self.pager, table, PAGE_SIZE as u16)
+                    .await
+            }
+        }
     }
 
     /// 删除指定 db 中的一张表.

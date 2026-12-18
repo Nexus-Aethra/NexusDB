@@ -25,6 +25,7 @@ fn make_mgr() -> (
         chunk_cache_size: 16,
         reply_bus_count: None,
         wal_mode: Default::default(),
+        table_format: Default::default(),
     };
     let mgr = ShardManager::open(opts).expect("open");
     mgr.create_db("bench").unwrap();
@@ -452,6 +453,7 @@ fn minimal_two_clients_two_shards() {
         chunk_cache_size: 16,
         reply_bus_count: None,
         wal_mode: Default::default(),
+        table_format: Default::default(),
     };
     let mgr = Arc::new(ShardManager::open(opts).expect("open"));
     mgr.create_db("bench").unwrap();

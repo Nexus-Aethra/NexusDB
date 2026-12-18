@@ -546,9 +546,11 @@ pub(crate) fn drain_async_flush(
 }
 
 /// shard 线程主函数. ⭐ 同时处理 ShardRequest (admin) 和 ShardTask (KV ops).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn shard_thread_main(
     shard_id: usize,
     storage_opts: OpenOptions,
+    table_format: storage::TableFormat,
     _router: Arc<dyn Router>,
     inbox: crate::inbox::SharedInbox,
     task_inbox: crate::task_inbox::SharedTaskInbox,
@@ -578,7 +580,8 @@ pub(crate) fn shard_thread_main(
     let init_fut = Box::pin(async move {
         let result = StorageEngine::open(storage_opts).await;
         match result {
-            Ok(e) => {
+            Ok(mut e) => {
+                e.set_default_table_format(table_format);
                 *engine_init.borrow_mut() = Some(e);
                 *init_result_clone.borrow_mut() = Some(Ok(()));
             }

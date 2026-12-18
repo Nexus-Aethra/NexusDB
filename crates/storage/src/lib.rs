@@ -83,7 +83,7 @@ pub use overflow::{
     needs_overflow,
 };
 pub use registry::RegistryError;
-pub use table_directory::{TableDirError, TableDirectory};
+pub use table_directory::{TableDirError, TableDirectory, TableFormat};
 pub use types::{
     BLOCK_SIZE, CHUNK_SIZE, CHUNKS_PER_BLOCK, DbId, INDEX_COUNT, INDEX_SIZE, IoBackend,
     IoBackendConfig, MATE_CACHE_SIZE, META_PID, META_VPID, PAGE_SIZE, PAGES_PER_CHUNK, PID_ALIVE,
