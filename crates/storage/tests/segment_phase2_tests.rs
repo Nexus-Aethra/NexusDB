@@ -217,10 +217,7 @@ fn segment_collections_hash_set_list_zset() {
             (b"name".to_vec(), tagged(b"alice")),
             (b"age".to_vec(), tagged(b"30")),
         ];
-        assert_eq!(
-            e.hash_set("db1", "t1", b"user:1", &pairs).await.unwrap(),
-            2
-        );
+        assert_eq!(e.hash_set("db1", "t1", b"user:1", &pairs).await.unwrap(), 2);
         assert_eq!(e.hash_len("db1", "t1", b"user:1").await.unwrap(), 2);
         let all = e.hash_get_all("db1", "t1", b"user:1").await.unwrap();
         assert_eq!(all.len(), 2);
@@ -282,7 +279,10 @@ fn segment_collections_hash_set_list_zset() {
             .unwrap(),
             2
         );
-        let zr = e.zset_range("db1", "t1", b"z1", 0, -1, false).await.unwrap();
+        let zr = e
+            .zset_range("db1", "t1", b"z1", 0, -1, false)
+            .await
+            .unwrap();
         assert_eq!(zr.len(), 2);
         assert_eq!(zr[0].0, tagged(b"m2"));
 
@@ -296,7 +296,10 @@ fn segment_collections_hash_set_list_zset() {
         assert_eq!(all.len(), 1);
         let range = e2.list_range("db1", "t1", b"l1", 0, -1).await.unwrap();
         assert_eq!(range.len(), 3);
-        let zr = e2.zset_range("db1", "t1", b"z1", 0, -1, false).await.unwrap();
+        let zr = e2
+            .zset_range("db1", "t1", b"z1", 0, -1, false)
+            .await
+            .unwrap();
         assert_eq!(zr.len(), 2);
     });
 }
@@ -365,11 +368,15 @@ fn segment_transaction_staged_commit_and_crash_recovery() {
             let n = e.apply_segment_txn(&ops).await.unwrap().unwrap();
             assert_eq!(n, ops.len() as u64);
 
-            assert_eq!(e.table_get("db1", "kv", b"k1").await.unwrap().as_deref(), Some(b"v1".as_ref()));
+            assert_eq!(
+                e.table_get("db1", "kv", b"k1").await.unwrap().as_deref(),
+                Some(b"v1".as_ref())
+            );
             assert_eq!(e.table_get("db1", "kv", b"k0").await.unwrap(), None);
             assert_eq!(e.row_get("db1", "t1", &pk(2)).await.unwrap(), None);
             let updated = e.row_get("db1", "t1", &pk(1)).await.unwrap().unwrap();
-            let cols = storage::row::decode_row(schema_of(&mut e).await.as_ref(), &updated).unwrap();
+            let cols =
+                storage::row::decode_row(schema_of(&mut e).await.as_ref(), &updated).unwrap();
             assert_eq!(cols[1], ColValue::Bytes(b"updated".to_vec()));
             // Secondary index sees staged index updates.
             let eq = ColValue::Bytes(b"alice".to_vec());
@@ -421,9 +428,7 @@ fn segment_transaction_error_rolls_back_and_uncommitted_wal_ignored() {
                 .unwrap();
             e.create_db("db1").await.unwrap();
             e.create_segment_table("db1", "t1", 16384).await.unwrap();
-            e.set_schema("db1", "t1", &demo_schema(true))
-                .await
-                .unwrap();
+            e.set_schema("db1", "t1", &demo_schema(true)).await.unwrap();
             e.flush().await.unwrap();
             // Two rows with the same unique name in one staged txn -> error,
             // and nothing may be published.
@@ -504,7 +509,10 @@ fn segment_background_maintenance_and_drop_db_cleanup() {
         for i in 70..100u32 {
             let k = format!("k{i:03}");
             assert_eq!(
-                e.table_get("db1", "t1", k.as_bytes()).await.unwrap().as_deref(),
+                e.table_get("db1", "t1", k.as_bytes())
+                    .await
+                    .unwrap()
+                    .as_deref(),
                 Some(b"v".as_ref())
             );
         }
@@ -521,7 +529,10 @@ fn segment_background_maintenance_and_drop_db_cleanup() {
             .join("db_646232"); // hex("db2")
         assert!(db2_dir.exists(), "segment dir should exist before drop_db");
         e.drop_db("db2").await.unwrap();
-        assert!(!db2_dir.exists(), "segment dir should be removed on drop_db");
+        assert!(
+            !db2_dir.exists(),
+            "segment dir should be removed on drop_db"
+        );
     });
 }
 
@@ -544,9 +555,14 @@ fn segment_staged_txn_row_mutations_and_unique_reuse() {
             v[3] = ColValue::Bytes(s.as_bytes().to_vec());
             v
         };
-        e.row_put("db1", "t1", &pk(1), &with_note(vals(1, "one", Some(1.0)), "note"))
-            .await
-            .unwrap();
+        e.row_put(
+            "db1",
+            "t1",
+            &pk(1),
+            &with_note(vals(1, "one", Some(1.0)), "note"),
+        )
+        .await
+        .unwrap();
         e.row_put("db1", "t1", &pk(2), &vals(2, "two", Some(2.0)))
             .await
             .unwrap();
@@ -570,7 +586,10 @@ fn segment_staged_txn_row_mutations_and_unique_reuse() {
             },
         ];
         let err = e.apply_segment_txn(&bad_ops).await.unwrap_err();
-        assert!(err.to_string().contains("bad nullable unset column"), "{err}");
+        assert!(
+            err.to_string().contains("bad nullable unset column"),
+            "{err}"
+        );
         assert_eq!(e.row_get("db1", "t1", &pk(9)).await.unwrap(), None);
 
         let ops = vec![

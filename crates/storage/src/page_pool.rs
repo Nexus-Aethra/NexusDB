@@ -7,17 +7,17 @@
 //!   return); no separate thread-local free list is kept.
 //! - T18b RegisteredBufPool (1 MiB io_uring buffers) is separate and kept below.
 
-use std::ops::{Deref, DerefMut};
 #[cfg(target_os = "linux")]
 use std::io;
+use std::ops::{Deref, DerefMut};
 
 pub use crate::memory_manager::{
     MemoryConfig, MemoryError, MemoryPressure, MemorySnapshot, PoolKind, PoolStats,
 };
 use crate::memory_manager::{MemoryManager, PoolBlock};
-use crate::types::{PAGE_SIZE, is_supported_page_size};
 #[cfg(target_os = "linux")]
 use crate::types::CHUNK_SIZE;
+use crate::types::{PAGE_SIZE, is_supported_page_size};
 
 thread_local! {
     static PAGE_MANAGER: MemoryManager =
@@ -355,7 +355,10 @@ mod tests {
         let before_index = pool_stats(PoolKind::Index).used_bytes;
         let buf = alloc_data();
         assert_eq!(buf.pool(), PoolKind::Data);
-        assert_eq!(pool_stats(PoolKind::Data).used_bytes, before_data + PAGE_SIZE);
+        assert_eq!(
+            pool_stats(PoolKind::Data).used_bytes,
+            before_data + PAGE_SIZE
+        );
         assert_eq!(pool_stats(PoolKind::Index).used_bytes, before_index);
         drop(buf);
         assert_eq!(pool_stats(PoolKind::Data).used_bytes, before_data);
@@ -369,7 +372,10 @@ mod tests {
         for _ in 0..4 {
             bufs.push(alloc());
         }
-        assert_eq!(pool_stats(PoolKind::Index).used_bytes, before + 4 * PAGE_SIZE);
+        assert_eq!(
+            pool_stats(PoolKind::Index).used_bytes,
+            before + 4 * PAGE_SIZE
+        );
         bufs[0].as_bytes_mut()[0] = 0xAA;
         assert_eq!(bufs[0][0], 0xAA);
         drop(bufs);
@@ -387,7 +393,10 @@ mod tests {
             assert_eq!(buf.page_size(), page_size);
             bufs.push(buf);
         }
-        assert_eq!(pool_stats(PoolKind::Index).used_bytes, before + 4096 + 8192 + 16384 + 32768);
+        assert_eq!(
+            pool_stats(PoolKind::Index).used_bytes,
+            before + 4096 + 8192 + 16384 + 32768
+        );
         drop(bufs);
         assert_eq!(pool_stats(PoolKind::Index).used_bytes, before);
     }

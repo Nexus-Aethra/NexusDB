@@ -592,24 +592,19 @@ pub async fn btree_insert_from_leaf(
             }
 
             // 4b. 创建 right vpid (含触发的 key)
-            let right_vpid = pager.create(crate::page_pool::PageBuf::from_vec(right_bytes)).await?;
+            let right_vpid = pager
+                .create(crate::page_pool::PageBuf::from_vec(right_bytes))
+                .await?;
 
             // 4c. add left 写回 (right 已通过 create 持久化, 不能再 add 同一 vpid)
             batch.add(leaf_vpid, leaf_bytes);
 
             // 4d. propagate split up: 处理 parent insert (split_key, right_vpid)
             //     old_root_vpid 用来 root split 时作为新 root 的 first_child
-            let new_root =
-                propagate_split_up(
-                    pager,
-                    path,
-                    root_vpid,
-                    &split_key,
-                    right_vpid,
-                    page_size,
-                    &mut batch,
-                )
-                .await?;
+            let new_root = propagate_split_up(
+                pager, path, root_vpid, &split_key, right_vpid, page_size, &mut batch,
+            )
+            .await?;
             batch.submit(pager).await?;
             // ⭐ DIAG: split 后回查验证 — 确认 split_key 从根可达
             if crate::chunk_writer::diag_enabled() {
@@ -710,7 +705,9 @@ async fn propagate_split_up(
                     )?;
                 }
 
-                let new_parent_right_vpid = pager.create(crate::page_pool::PageBuf::from_vec(parent_right)).await?;
+                let new_parent_right_vpid = pager
+                    .create(crate::page_pool::PageBuf::from_vec(parent_right))
+                    .await?;
 
                 // 写回 parent (left, 已 add 触发的 current_split_key)
                 batch.add(parent_vpid, parent_bytes);
@@ -732,15 +729,14 @@ async fn propagate_split_up(
     // - 如果 path 原本就空: root = leaf 情况, old_root_vpid = 原始 leaf (= root)
     //
     // 两种情况都走 create_new_root(old_root_vpid, current_split_key, current_right_vpid)
-    let new_root =
-        create_new_root(
-            pager,
-            old_root_vpid,
-            current_split_key,
-            current_right_vpid,
-            page_size,
-        )
-        .await?;
+    let new_root = create_new_root(
+        pager,
+        old_root_vpid,
+        current_split_key,
+        current_right_vpid,
+        page_size,
+    )
+    .await?;
     Ok(Some(new_root))
 }
 
@@ -771,7 +767,9 @@ async fn create_new_root(
     // 插入 (sep_key, right_child_vpid)
     internal_insert(&mut new_root_bytes, &sep_key, right_child_vpid)?;
     // 分配新 vpid 并持久化
-    let new_root_vpid = pager.create(crate::page_pool::PageBuf::from_vec(new_root_bytes)).await?;
+    let new_root_vpid = pager
+        .create(crate::page_pool::PageBuf::from_vec(new_root_bytes))
+        .await?;
     Ok(new_root_vpid)
 }
 
@@ -979,12 +977,12 @@ pub async fn btree_collect_leaves(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use page::leaf_new;
     use crate::alloc::{PidAllocator, VpidAllocator};
     use crate::chunk_lru::ChunkList;
     use crate::chunk_writer::{ChunkWriter, NowChunks};
     use crate::meta_cache::MetaCache;
     use crate::pager::Pager;
+    use page::leaf_new;
 
     /// 构造一个测试 Pager (单 page BTree 场景, root = leaf).
     fn test_pager(tmp: &tempfile::TempDir) -> (Pager, Vpid) {

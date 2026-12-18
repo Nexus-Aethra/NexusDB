@@ -1,10 +1,10 @@
 //! Runtime page-layout coverage for every supported page size.
 
 use page::{
-    CHECKPOINT_HEADER_SIZE, ItemKind, PAGE_FOOTER_SIZE, PAGE_SIZE, PageError, PageIndex,
-    PageType, SUPPORTED_PAGE_SIZES, internal_child, internal_insert, internal_new_sized,
-    internal_split, leaf_get, leaf_insert, leaf_new_sized, leaf_split, page_declared_page_size,
-    page_init_header, page_key_count, page_set_vpid, page_type, read_checkpoint_header,
+    CHECKPOINT_HEADER_SIZE, ItemKind, PAGE_FOOTER_SIZE, PAGE_SIZE, PageError, PageIndex, PageType,
+    SUPPORTED_PAGE_SIZES, internal_child, internal_insert, internal_new_sized, internal_split,
+    leaf_get, leaf_insert, leaf_new_sized, leaf_split, page_declared_page_size, page_init_header,
+    page_key_count, page_set_vpid, page_type, read_checkpoint_header,
 };
 
 type LeafItems = Vec<(Vec<u8>, Vec<u8>)>;
@@ -31,7 +31,10 @@ fn leaf_fixture(page_size: usize) -> (Vec<u8>, LeafItems) {
 #[test]
 fn leaf_layout_and_split_cover_all_page_sizes() {
     for &page_size in &SUPPORTED_PAGE_SIZES {
-        assert_eq!(page_declared_page_size(&leaf_new_sized(page_size)), Some(page_size));
+        assert_eq!(
+            page_declared_page_size(&leaf_new_sized(page_size)),
+            Some(page_size)
+        );
         let (mut left, inserted) = leaf_fixture(page_size);
         let mut right = leaf_new_sized(page_size);
         let split_key = leaf_split(&mut left[..], &mut right[..]).expect("leaf split");
@@ -52,7 +55,10 @@ fn leaf_layout_and_split_cover_all_page_sizes() {
                 Some(value.as_slice()),
                 "size={page_size}"
             );
-            assert!(leaf_get(other, &key).is_none(), "key in both halves: size={page_size}");
+            assert!(
+                leaf_get(other, &key).is_none(),
+                "key in both halves: size={page_size}"
+            );
         }
     }
 }

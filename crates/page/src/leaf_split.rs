@@ -7,8 +7,8 @@
 use crate::checkpoint::{Checkpoint, CheckpointHeader, write_checkpoint, write_checkpoint_header};
 use crate::error::PageError;
 use crate::header::{
-    PAGE_HEADER_SIZE, PageType, page_free_off, page_init_header, page_key_count,
-    page_set_free_off, page_set_key_count, page_type,
+    PAGE_HEADER_SIZE, PageType, page_free_off, page_init_header, page_key_count, page_set_free_off,
+    page_set_key_count, page_type,
 };
 use crate::index::PageIndex;
 use crate::item::{ItemKind, decode_item, encode_leaf_item};
@@ -133,8 +133,8 @@ fn try_bulk_leaf_split(left: &mut [u8], right: &mut [u8]) -> Option<Vec<u8>> {
     let byte_mid = (PAGE_HEADER_SIZE + free) / 2;
     let mut best_seg = 1usize;
     let mut best_dist = usize::MAX;
-    for i in 1..idx.segments.len() {
-        let seg_off = idx.segments[i].first_item_off as usize;
+    for (i, seg) in idx.segments.iter().enumerate().skip(1) {
+        let seg_off = seg.first_item_off as usize;
         let dist = seg_off.abs_diff(byte_mid);
         if dist < best_dist {
             best_dist = dist;
@@ -325,10 +325,7 @@ fn try_bulk_leaf_split(left: &mut [u8], right: &mut [u8]) -> Option<Vec<u8>> {
 /// 3. 初始化 right (header + 哨兵) + bulk memcpy 整段
 /// 4. 重建双方 cp array
 /// 5. 截断 left, 返回 split_key
-pub fn leaf_split(
-    left: &mut [u8],
-    right: &mut [u8],
-) -> Result<Vec<u8>, PageError> {
+pub fn leaf_split(left: &mut [u8], right: &mut [u8]) -> Result<Vec<u8>, PageError> {
     if page_type(left) != PageType::Leaf {
         return Err(PageError::InvalidPageType {
             expected: PageType::Leaf,
@@ -351,10 +348,7 @@ pub fn leaf_split(
 
 /// 最小化 split: 用于 real_keys=2~3 的极端情况 (不足以建立段边界).
 /// 按 item 数量中点分割, 逐项重编码后半到 right.
-fn leaf_split_minimal(
-    left: &mut [u8],
-    right: &mut [u8],
-) -> Result<Vec<u8>, PageError> {
+fn leaf_split_minimal(left: &mut [u8], right: &mut [u8]) -> Result<Vec<u8>, PageError> {
     let real_keys = page_key_count(left) as usize;
     let mid = real_keys / 2; // left 保留 mid 个真实 keys
 

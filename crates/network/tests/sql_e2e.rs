@@ -149,13 +149,13 @@ fn has_segment_store(root: &std::path::Path) -> bool {
             if ent.file_name() == "segments"
                 && let Ok(sub) = std::fs::read_dir(&path)
             {
-                 for s in sub.flatten() {
-                     if s.file_name().to_string_lossy().starts_with("db_")
-                         && s.path().join("handles").join("handle.base").exists()
-                     {
-                         return true;
-                     }
-                 }
+                for s in sub.flatten() {
+                    if s.file_name().to_string_lossy().starts_with("db_")
+                        && s.path().join("handles").join("handle.base").exists()
+                    {
+                        return true;
+                    }
+                }
             }
             if walk(&path) {
                 return true;
@@ -3025,14 +3025,16 @@ fn mysql_segment_table_format_per_table_selection() {
     );
 
     // Unsupported page sizes and format mismatches fail loudly.
-    let bad_ps = c.query(
-        "CREATE TABLE bad_ps (id INT PRIMARY KEY) STORAGE_FORMAT=segment_v2 PAGE_SIZE=8192",
-    );
+    let bad_ps = c
+        .query("CREATE TABLE bad_ps (id INT PRIMARY KEY) STORAGE_FORMAT=segment_v2 PAGE_SIZE=8192");
     assert!(matches!(bad_ps, QueryResult::Err { .. }), "{bad_ps:?}");
     let mismatch = c.query("CREATE TABLE seg_t (id INT PRIMARY KEY) STORAGE_FORMAT=legacy");
     assert!(matches!(mismatch, QueryResult::Err { .. }), "{mismatch:?}");
 
-    assert!(has_segment_store(tmp.path()), "segment store should exist for seg_t");
+    assert!(
+        has_segment_store(tmp.path()),
+        "segment store should exist for seg_t"
+    );
     drop(c);
     server.shutdown().unwrap();
     drop(mgr);
@@ -3112,7 +3114,10 @@ fn mysql_segment_txn_unique_delete_reinsert() {
 
     assert_eq!(c.ids("SELECT id FROM u WHERE email = 'b@x'"), vec!["2"]);
     let auto_dup = c.query("INSERT INTO u VALUES (6, 'b@x')");
-    assert!(matches!(auto_dup, QueryResult::Err { .. }), "autocommit dup: {auto_dup:?}");
+    assert!(
+        matches!(auto_dup, QueryResult::Err { .. }),
+        "autocommit dup: {auto_dup:?}"
+    );
     // Conflict with a committed unique value still rejects the commit.
     c.query("BEGIN");
     c.query("INSERT INTO u VALUES (5, 'b@x')");

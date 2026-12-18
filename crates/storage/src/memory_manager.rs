@@ -65,14 +65,18 @@ pub enum MemoryError {
     InvalidConfig(String),
     #[error("invalid allocation request: {requested} bytes (max block {max_block} bytes)")]
     InvalidRequest { requested: usize, max_block: usize },
-    #[error("pool {pool:?} quota exceeded: requested {requested}, used {used} / limit {limit} bytes")]
+    #[error(
+        "pool {pool:?} quota exceeded: requested {requested}, used {used} / limit {limit} bytes"
+    )]
     PoolQuotaExceeded {
         pool: PoolKind,
         requested: usize,
         used: usize,
         limit: usize,
     },
-    #[error("out of memory for pool {pool:?}: requested {requested} bytes, {allocated_chunks}/{max_chunks} chunks allocated")]
+    #[error(
+        "out of memory for pool {pool:?}: requested {requested} bytes, {allocated_chunks}/{max_chunks} chunks allocated"
+    )]
     OutOfMemory {
         pool: PoolKind,
         requested: usize,
@@ -196,7 +200,12 @@ impl MemoryConfig {
 
 impl Default for MemoryConfig {
     fn default() -> Self {
-        Self::new(1024 * 1024, 64 * 1024 * 1024, 8 * 1024 * 1024, 16 * 1024 * 1024)
+        Self::new(
+            1024 * 1024,
+            64 * 1024 * 1024,
+            8 * 1024 * 1024,
+            16 * 1024 * 1024,
+        )
     }
 }
 
@@ -336,10 +345,7 @@ impl Buddy {
         while order < self.max_order {
             let buddy = offset ^ (1usize << order);
             if self.free_sets[order as usize].remove(&buddy) {
-                if let Some(pos) = self.free[order as usize]
-                    .iter()
-                    .position(|&x| x == buddy)
-                {
+                if let Some(pos) = self.free[order as usize].iter().position(|&x| x == buddy) {
                     self.free[order as usize].swap_remove(pos);
                 }
                 offset = offset.min(buddy);
@@ -932,7 +938,13 @@ mod tests {
         assert_eq!(mgr.stats(PoolKind::Data).elastic_chunks, 1);
         let err = mgr.alloc(PoolKind::Data, 64 * 1024).unwrap_err();
         assert!(
-            matches!(err, MemoryError::OutOfMemory { pool: PoolKind::Data, .. }),
+            matches!(
+                err,
+                MemoryError::OutOfMemory {
+                    pool: PoolKind::Data,
+                    ..
+                }
+            ),
             "{err}"
         );
         let i1 = mgr.alloc(PoolKind::Index, 32 * 1024).unwrap();
@@ -955,14 +967,19 @@ mod tests {
 
     #[test]
     fn pool_quota_and_root_growth_trim() {
-        let cfg = MemoryConfig::new(64 * 1024, 256 * 1024, 0, 0)
-            .with_data_max(128 * 1024);
+        let cfg = MemoryConfig::new(64 * 1024, 256 * 1024, 0, 0).with_data_max(128 * 1024);
         let mgr = MemoryManager::new(cfg).unwrap();
         let d1 = mgr.alloc(PoolKind::Data, 64 * 1024).unwrap();
         let d2 = mgr.alloc(PoolKind::Data, 64 * 1024).unwrap();
         let err = mgr.alloc(PoolKind::Data, 32 * 1024).unwrap_err();
         assert!(
-            matches!(err, MemoryError::PoolQuotaExceeded { pool: PoolKind::Data, .. }),
+            matches!(
+                err,
+                MemoryError::PoolQuotaExceeded {
+                    pool: PoolKind::Data,
+                    ..
+                }
+            ),
             "{err}"
         );
         assert_eq!(mgr.stats(PoolKind::Data).alloc_failed, 1);
@@ -982,7 +999,13 @@ mod tests {
         let ok = mgr_i.alloc(PoolKind::Index, 32 * 1024).unwrap();
         let err = mgr_i.alloc(PoolKind::Index, 32 * 1024).unwrap_err();
         assert!(
-            matches!(err, MemoryError::PoolQuotaExceeded { pool: PoolKind::Index, .. }),
+            matches!(
+                err,
+                MemoryError::PoolQuotaExceeded {
+                    pool: PoolKind::Index,
+                    ..
+                }
+            ),
             "{err}"
         );
         drop(ok);
@@ -1044,7 +1067,10 @@ mod tests {
         }
         // Dropping the last block returns memory and drops the inner manager.
         drop(blocks);
-        assert!(weak.upgrade().is_none(), "manager must drop after last block");
+        assert!(
+            weak.upgrade().is_none(),
+            "manager must drop after last block"
+        );
     }
 
     #[test]

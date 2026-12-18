@@ -1,11 +1,19 @@
 //! Regression: SetSchemaOp must resolve page size from the owning db.
 
 use shard_manager::{BatchOp, BatchResult, ShardManager, ShardManagerOptions};
-use storage::{IoBackend, IoBackendConfig, TableFormat, schema::{ColType, Column, TableSchema}};
+use storage::{
+    IoBackend, IoBackendConfig, TableFormat,
+    schema::{ColType, Column, TableSchema},
+};
 
 fn schema_bytes() -> Vec<u8> {
     TableSchema::new(
-        vec![Column { name: "id".into(), ty: ColType::I64, nullable: false, default: None }],
+        vec![Column {
+            name: "id".into(),
+            ty: ColType::I64,
+            nullable: false,
+            default: None,
+        }],
         0,
         &[],
         &[],

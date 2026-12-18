@@ -38,10 +38,10 @@ use crate::pager_io::PagerIo;
 use crate::recover::{recover_for_shard_with_log, recover_with_log, shard_dir_path};
 use crate::registry::{DbHandle, DbRegistry, RegistryError};
 use crate::segment_table::SegmentBackend;
+use crate::table_directory::TableDirectory;
 use crate::table_directory::{
     SUPPORTED_PAGE_SIZES, TABLE_DEFAULT_PAGE_SIZE, TABLE_FORMAT_SEGMENT_V2, TableFormat,
 };
-use crate::table_directory::TableDirectory;
 use crate::types::{
     DEFAULT_DB_ID, DEFAULT_DB_NAME, DEFAULT_SHARD_ID, DbId, IoBackend, IoBackendConfig, PAGE_SIZE,
 };
@@ -557,7 +557,9 @@ impl StorageEngine {
 
     /// 写一个 page. 分配新 vpid, 走 nowchunks.
     pub async fn put(&mut self, data: [u8; PAGE_SIZE]) -> io::Result<u64> {
-        self.pager.create(crate::page_pool::PageBuf::from_array(data)).await
+        self.pager
+            .create(crate::page_pool::PageBuf::from_array(data))
+            .await
     }
 
     /// 读 page 数据. 三源查找.

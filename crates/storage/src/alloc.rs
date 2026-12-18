@@ -194,7 +194,9 @@ impl PidAllocator {
 
     /// Create an allocator without any active stream.
     pub fn empty() -> Self {
-        Self { states: HashMap::new() }
+        Self {
+            states: HashMap::new(),
+        }
     }
 
     /// Allocate from the legacy default-db 16 KiB stream.
@@ -215,7 +217,10 @@ impl PidAllocator {
     /// Legacy db-aware allocation (16 KiB). The old API lazily created a
     /// db=0-style state for any db id; preserve that compatibility here.
     pub fn alloc_db(&mut self, db: DbId) -> Option<PidLocation> {
-        let key = PidStateKey { db, page_size: PAGE_SIZE as u16 };
+        let key = PidStateKey {
+            db,
+            page_size: PAGE_SIZE as u16,
+        };
         if !self.states.contains_key(&key) {
             self.rotate_to_for_db_page_size(db, PAGE_SIZE, 0, 0);
         }
@@ -249,12 +254,7 @@ impl PidAllocator {
     }
 
     /// Rotate the default-db runtime stream.
-    pub fn rotate_to_for_page_size(
-        &mut self,
-        page_size: usize,
-        file_id: u32,
-        chunk_idx: u8,
-    ) {
+    pub fn rotate_to_for_page_size(&mut self, page_size: usize, file_id: u32, chunk_idx: u8) {
         self.rotate_to_for_db_page_size(DEFAULT_DB_ID, page_size, file_id, chunk_idx);
     }
 
@@ -270,13 +270,12 @@ impl PidAllocator {
     }
 
     /// Allocate from one `(db, page_size)` stream.
-    pub fn alloc_for_db_page_size(
-        &mut self,
-        db: DbId,
-        page_size: usize,
-    ) -> Option<PidLocation> {
+    pub fn alloc_for_db_page_size(&mut self, db: DbId, page_size: usize) -> Option<PidLocation> {
         let capacity = pages_per_chunk_for(page_size) as u16;
-        let key = PidStateKey { db, page_size: page_size as u16 };
+        let key = PidStateKey {
+            db,
+            page_size: page_size as u16,
+        };
         // Non-legacy streams must be explicitly positioned by recover/rotate.
         // Returning None here prevents the first 4/8/32 KiB allocation from
         // ever landing in chunk 0, which is reserved for the MetaPage.
@@ -295,12 +294,11 @@ impl PidAllocator {
     }
 
     /// Current state for one `(db, page_size)` stream.
-    pub fn current_for_db_page_size(
-        &self,
-        db: DbId,
-        page_size: usize,
-    ) -> (u32, u8, u16) {
-        let key = PidStateKey { db, page_size: page_size as u16 };
+    pub fn current_for_db_page_size(&self, db: DbId, page_size: usize) -> (u32, u8, u16) {
+        let key = PidStateKey {
+            db,
+            page_size: page_size as u16,
+        };
         self.states
             .get(&key)
             .map(|s| (s.file_id, s.chunk_idx, s.next_page_in_chunk))
@@ -315,10 +313,17 @@ impl PidAllocator {
         file_id: u32,
         chunk_idx: u8,
     ) {
-        let key = PidStateKey { db, page_size: page_size as u16 };
+        let key = PidStateKey {
+            db,
+            page_size: page_size as u16,
+        };
         self.states.insert(
             key,
-            PidState { file_id, chunk_idx, next_page_in_chunk: 0 },
+            PidState {
+                file_id,
+                chunk_idx,
+                next_page_in_chunk: 0,
+            },
         );
     }
 
@@ -331,10 +336,17 @@ impl PidAllocator {
         chunk_idx: u8,
         next_page: u16,
     ) {
-        let key = PidStateKey { db, page_size: page_size as u16 };
+        let key = PidStateKey {
+            db,
+            page_size: page_size as u16,
+        };
         self.states.insert(
             key,
-            PidState { file_id, chunk_idx, next_page_in_chunk: next_page },
+            PidState {
+                file_id,
+                chunk_idx,
+                next_page_in_chunk: next_page,
+            },
         );
     }
 
@@ -365,7 +377,10 @@ impl PidAllocator {
     /// Ensure the legacy 16 KiB stream can never allocate over the fixed
     /// MetaPage slot without discarding any recovered runtime-size streams.
     pub fn ensure_meta_page_reserved(&mut self) {
-        let key = PidStateKey { db: DEFAULT_DB_ID, page_size: PAGE_SIZE as u16 };
+        let key = PidStateKey {
+            db: DEFAULT_DB_ID,
+            page_size: PAGE_SIZE as u16,
+        };
         match self.states.get_mut(&key) {
             Some(state) if state.file_id == 0 && state.chunk_idx == 0 => {
                 state.next_page_in_chunk = state.next_page_in_chunk.max(1);
@@ -374,7 +389,11 @@ impl PidAllocator {
             None => {
                 self.states.insert(
                     key,
-                    PidState { file_id: 0, chunk_idx: 0, next_page_in_chunk: 1 },
+                    PidState {
+                        file_id: 0,
+                        chunk_idx: 0,
+                        next_page_in_chunk: 1,
+                    },
                 );
             }
         }

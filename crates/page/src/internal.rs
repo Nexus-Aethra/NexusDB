@@ -6,9 +6,9 @@ use crate::checkpoint::{
 };
 use crate::error::PageError;
 use crate::header::{
-    PAGE_FOOTER_SIZE, PAGE_HEADER_SIZE, PAGE_SIZE, PageType, is_supported_page_size, page_check_magic, page_free_off,
-    page_init_header, page_key_count, page_set_free_off, page_set_key_count, page_set_vpid,
-    page_type, page_vpid,
+    PAGE_FOOTER_SIZE, PAGE_HEADER_SIZE, PAGE_SIZE, PageType, is_supported_page_size,
+    page_check_magic, page_free_off, page_init_header, page_key_count, page_set_free_off,
+    page_set_key_count, page_set_vpid, page_type, page_vpid,
 };
 use crate::index::PageIndex;
 use crate::item::{ItemKind, decode_item, encode_internal_item};
@@ -24,7 +24,10 @@ pub fn internal_new() -> [u8; PAGE_SIZE] {
 
 /// Runtime-sized internal page constructor (4/8/16/32 KiB layouts).
 pub fn internal_new_sized(page_size: usize) -> Vec<u8> {
-    assert!(is_supported_page_size(page_size), "unsupported page size: {page_size}");
+    assert!(
+        is_supported_page_size(page_size),
+        "unsupported page size: {page_size}"
+    );
     let mut page = vec![0u8; page_size];
     page_init_header(&mut page, PageType::Internal);
     write_checkpoint_header(&mut page, CheckpointHeader::default());
@@ -495,10 +498,7 @@ pub fn internal_delete(page: &mut [u8], key: &[u8]) -> Result<bool, PageError> {
 ///
 /// 流程与 `leaf_split` 一致, 但保留 first_child_left / first_child_right.
 /// mid 真实 key 的 child_vpid 移到 right (作为 right 的 first_child).
-pub fn internal_split(
-    left: &mut [u8],
-    right: &mut [u8],
-) -> Result<Vec<u8>, PageError> {
+pub fn internal_split(left: &mut [u8], right: &mut [u8]) -> Result<Vec<u8>, PageError> {
     use crate::dprintln;
     if page_type(left) != PageType::Internal {
         return Err(PageError::InvalidPageType {

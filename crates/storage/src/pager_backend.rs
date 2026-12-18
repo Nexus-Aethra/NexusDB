@@ -551,26 +551,29 @@ impl Pager {
                 .pick_src_in_block(f, &|k| excluded.contains(&k))
             {
                 let need = self.liveness.live_pages(src) as usize;
-                let page_size = self.liveness.chunk_page_size(src).unwrap_or(PAGE_SIZE as u16) as usize;
+                let page_size = self
+                    .liveness
+                    .chunk_page_size(src)
+                    .unwrap_or(PAGE_SIZE as u16) as usize;
                 // dst: 优先全局同页大小死槽宿主 (排除目标 block 自身); 无宿主兑底
                 // 开 bump 新 chunk (fresh: 磁盘无内容, 所有槽可用)
-                let (dst, dst_fresh) = match self
-                    .liveness
-                    .pick_dst_for_page_size(page_size, need, &|k| excluded.contains(&k) || k.file_id == f)
-                {
-                    Some(d) => (d, false),
-                    None => {
-                        let t = self.pid_bump_next;
-                        self.pid_bump_next = next_bump_chunk(t.0, t.1);
-                        (
-                            PageKey {
-                                file_id: t.0,
-                                chunk_idx: t.1,
-                            },
-                            true,
-                        )
-                    }
-                };
+                let (dst, dst_fresh) =
+                    match self.liveness.pick_dst_for_page_size(page_size, need, &|k| {
+                        excluded.contains(&k) || k.file_id == f
+                    }) {
+                        Some(d) => (d, false),
+                        None => {
+                            let t = self.pid_bump_next;
+                            self.pid_bump_next = next_bump_chunk(t.0, t.1);
+                            (
+                                PageKey {
+                                    file_id: t.0,
+                                    chunk_idx: t.1,
+                                },
+                                true,
+                            )
+                        }
+                    };
                 let layout = self.scan_compact_layout(src, dst);
                 self.compact_inflight = true;
                 return Some(CompactReadJob {
@@ -589,7 +592,10 @@ impl Pager {
         let (dst, src) = self
             .liveness
             .pick_compact_victims(COMPACT_LIVE_THRESHOLD, &|k| excluded.contains(&k))?;
-        let page_size = self.liveness.chunk_page_size(src).unwrap_or(PAGE_SIZE as u16) as usize;
+        let page_size = self
+            .liveness
+            .chunk_page_size(src)
+            .unwrap_or(PAGE_SIZE as u16) as usize;
         let layout = self.scan_compact_layout(src, dst);
         self.compact_inflight = true;
         Some(CompactReadJob {
@@ -786,14 +792,14 @@ impl Pager {
                 .into_iter()
                 .map(|(file_id, _)| file_id)
                 .collect();
-            self.drain_block_target = self
-                .liveness
-                .pick_block_drain_candidate(BLOCK_DRAIN_ACTIVE_THRESHOLD, &|file| {
-                    file == cur_file
-                        || file == bump_file
-                        || file == 0
-                        || active_files.contains(&file)
-                });
+            self.drain_block_target =
+                self.liveness
+                    .pick_block_drain_candidate(BLOCK_DRAIN_ACTIVE_THRESHOLD, &|file| {
+                        file == cur_file
+                            || file == bump_file
+                            || file == 0
+                            || active_files.contains(&file)
+                    });
         }
     }
 

@@ -35,8 +35,7 @@ fn setup_with_format(format: TableFormat, num_shards: usize) -> Fixture {
     for i in 0..16u32 {
         let key = format!("key{i:03}");
         let val = format!("value-{i:03}").into_bytes();
-        mgr.put("app", "kv", key.as_bytes(), &val, 0)
-            .expect("put");
+        mgr.put("app", "kv", key.as_bytes(), &val, 0).expect("put");
         keys.push((key, val));
     }
     // Large value: legacy -> overflow chain; segment_v2 -> extent manifest.
@@ -156,7 +155,14 @@ fn segment_toolchain_inspects_segment_v2_store() {
         &fx.root,
         true,
         &[
-            "--json", "export-table", "--table", "kv", "--db", "app", "--format", "json",
+            "--json",
+            "export-table",
+            "--table",
+            "kv",
+            "--db",
+            "app",
+            "--format",
+            "json",
         ],
     );
     assert_eq!(code, 0, "export-table should succeed: stdout={stdout}");
@@ -178,10 +184,20 @@ fn migrate_legacy_table_to_segment_v2_copy() {
         &fx.root,
         true,
         &[
-            "--json", "export-table", "--table", "kv", "--db", "app", "--format", "json",
+            "--json",
+            "export-table",
+            "--table",
+            "kv",
+            "--db",
+            "app",
+            "--format",
+            "json",
         ],
     );
-    assert_eq!(code, 0, "legacy export-table should succeed: stdout={baseline_stdout}");
+    assert_eq!(
+        code, 0,
+        "legacy export-table should succeed: stdout={baseline_stdout}"
+    );
     let baseline = export_table_map(&baseline_stdout);
     assert_eq!(baseline.len(), fx.keys.len());
 
@@ -251,7 +267,14 @@ fn migrate_legacy_table_to_segment_v2_copy() {
         &out_dir,
         true,
         &[
-            "--json", "export-table", "--table", "kv", "--db", "app", "--format", "json",
+            "--json",
+            "export-table",
+            "--table",
+            "kv",
+            "--db",
+            "app",
+            "--format",
+            "json",
         ],
     );
     assert_eq!(code, 0);
@@ -277,7 +300,11 @@ fn migrate_legacy_table_to_segment_v2_copy() {
         let got = mgr
             .get("app", "kv", k.as_bytes(), 0)
             .unwrap_or_else(|e| panic!("get {k}: {e:?}"));
-        assert_eq!(got.as_deref(), Some(v.as_slice()), "engine read mismatch for {k}");
+        assert_eq!(
+            got.as_deref(),
+            Some(v.as_slice()),
+            "engine read mismatch for {k}"
+        );
     }
     mgr.close().expect("close migrated");
 }

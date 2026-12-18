@@ -449,7 +449,14 @@ fn sql_dispatch_stmt_inner(
             // Segment store 观测表 (需全 shard 广播聚合, 不是单 shard catalog).
             if is_segment_stats_spec(&spec) {
                 start_segment_stats_query(
-                    conn, conn_id, seq, worker_id, db, shard_inboxes, num_shards, spec,
+                    conn,
+                    conn_id,
+                    seq,
+                    worker_id,
+                    db,
+                    shard_inboxes,
+                    num_shards,
+                    spec,
                 );
             } else if spec.needs_catalog() {
                 // 纯 db 列表的虚拟表 (schemata / pg_namespace) → 零任务直接合成;
@@ -494,7 +501,14 @@ fn sql_dispatch_stmt_inner(
                 };
                 if is_segment_stats_spec(&spec) {
                     start_segment_stats_query(
-                        conn, conn_id, seq, worker_id, db, shard_inboxes, num_shards, spec,
+                        conn,
+                        conn_id,
+                        seq,
+                        worker_id,
+                        db,
+                        shard_inboxes,
+                        num_shards,
+                        spec,
                     );
                 } else if spec.needs_catalog() {
                     conn.sql_sysq.insert(seq, spec);

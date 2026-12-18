@@ -74,7 +74,13 @@ async fn read_and_analyze(pager: &mut Pager, rj: CompactReadJob) -> Option<Compa
             file_id: pid.file_id(),
             chunk_idx: pid.chunk_idx(),
         };
-        items.push((*slot, rj.io.read_page(&rj.dir, key, *slot, rj.page_size).await.unwrap()));
+        items.push((
+            *slot,
+            rj.io
+                .read_page(&rj.dir, key, *slot, rj.page_size)
+                .await
+                .unwrap(),
+        ));
     }
     pager.analyze_compact_read(CompactReadDone {
         dst: rj.dst,
@@ -202,9 +208,15 @@ fn compact_supports_runtime_page_sizes() {
             let (dst, src) = (rj.dst, rj.src);
             let wj = read_and_analyze(&mut pager, rj).await.expect("write job");
             assert!(wj.items.iter().all(|(_, bytes)| bytes.len() == page_size));
-            let items: Vec<(u16, &[u8])> =
-                wj.items.iter().map(|(slot, bytes)| (*slot, bytes.as_slice())).collect();
-            wj.io.write_pages_batch(&wj.dir, wj.dst, &items).await.unwrap();
+            let items: Vec<(u16, &[u8])> = wj
+                .items
+                .iter()
+                .map(|(slot, bytes)| (*slot, bytes.as_slice()))
+                .collect();
+            wj.io
+                .write_pages_batch(&wj.dir, wj.dst, &items)
+                .await
+                .unwrap();
             drop(items);
             let moved: Vec<u64> = wj.moves.iter().map(|(vpid, _, _)| *vpid).collect();
             pager.complete_compact(wj.dst, wj.src, wj.moves, Ok(()));
@@ -227,7 +239,12 @@ fn restart_free_list_excludes_nonlegacy_active_chunk() {
         let capacity = 1024 * 1024 / 4096;
         let mut vpids = Vec::new();
         for i in 0..capacity + 4 {
-            vpids.push(pager.create(make_page_sized((i % 251) as u8 + 1, 4096)).await.unwrap());
+            vpids.push(
+                pager
+                    .create(make_page_sized((i % 251) as u8 + 1, 4096))
+                    .await
+                    .unwrap(),
+            );
         }
         pager.flush().await.unwrap();
         for vpid in vpids {
@@ -235,9 +252,15 @@ fn restart_free_list_excludes_nonlegacy_active_chunk() {
         }
         pager.flush().await.unwrap();
         pager.rebuild_liveness_with_restart_free(true);
-        let active = storage::PageKey { file_id: 0, chunk_idx: 1 };
+        let active = storage::PageKey {
+            file_id: 0,
+            chunk_idx: 1,
+        };
         assert_eq!(pager.liveness().live_pages(active), 0);
-        assert!(!pager.liveness().is_free(active), "active 4 KiB chunk must not be recycled");
+        assert!(
+            !pager.liveness().is_free(active),
+            "active 4 KiB chunk must not be recycled"
+        );
 
         // Another page size may reuse a different free chunk, but the active
         // 4 KiB stream must still be able to write without a size conflict.

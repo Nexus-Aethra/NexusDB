@@ -826,13 +826,13 @@ mod tests {
                 if ent.file_name() == "segments"
                     && let Ok(sub) = std::fs::read_dir(&path)
                 {
-                     for s in sub.flatten() {
-                         if s.file_name().to_string_lossy().starts_with("db_")
-                             && s.path().join("handles").join("handle.base").exists()
-                         {
-                             return true;
-                         }
-                     }
+                    for s in sub.flatten() {
+                        if s.file_name().to_string_lossy().starts_with("db_")
+                            && s.path().join("handles").join("handle.base").exists()
+                        {
+                            return true;
+                        }
+                    }
                 }
                 if walk(&path) {
                     return true;
@@ -858,10 +858,7 @@ mod tests {
         assert_eq!(table.get(b"k1").unwrap(), Some(b"v1".to_vec()));
         assert!(table.del(b"k2").unwrap());
         assert_eq!(table.get(b"k2").unwrap(), None);
-        assert_eq!(
-            table.list().unwrap(),
-            vec![b"k1".to_vec(), b"k3".to_vec()]
-        );
+        assert_eq!(table.list().unwrap(), vec![b"k1".to_vec(), b"k3".to_vec()]);
         // Verify the top-level path really created a segment-format table.
         assert!(
             has_segment_store(temp.path()),
@@ -877,10 +874,7 @@ mod tests {
         let table = app.table("cache");
         assert_eq!(table.get(b"k1").unwrap(), Some(b"v1".to_vec()));
         assert_eq!(table.get(b"k2").unwrap(), None);
-        assert_eq!(
-            table.list().unwrap(),
-            vec![b"k1".to_vec(), b"k3".to_vec()]
-        );
+        assert_eq!(table.list().unwrap(), vec![b"k1".to_vec(), b"k3".to_vec()]);
         drop(table);
         drop(app);
         reopened.close().unwrap();
@@ -1482,18 +1476,11 @@ mod tests {
 
         let reopened = NexusDb::open(options).unwrap();
         let app = reopened.database("app").unwrap();
-        assert_eq!(
-            app.table("seg").get(b"k1").unwrap(),
-            Some(b"v1".to_vec())
-        );
-        assert_eq!(
-            app.table("plain").get(b"k2").unwrap(),
-            Some(b"v2".to_vec())
-        );
+        assert_eq!(app.table("seg").get(b"k1").unwrap(), Some(b"v1".to_vec()));
+        assert_eq!(app.table("plain").get(b"k2").unwrap(), Some(b"v2".to_vec()));
         drop(app);
         reopened.close().unwrap();
     }
-
 
     #[test]
     fn embedded_runtime_page_size_roundtrip() {
@@ -1511,7 +1498,10 @@ mod tests {
 
         let reopened = NexusDb::open(options).unwrap();
         let app = reopened.database("app").unwrap();
-        assert_eq!(app.table("kv").get(b"key").unwrap(), Some(b"value".to_vec()));
+        assert_eq!(
+            app.table("kv").get(b"key").unwrap(),
+            Some(b"value".to_vec())
+        );
         drop(app);
         reopened.close().unwrap();
     }
@@ -1523,7 +1513,10 @@ mod tests {
         options.page_size = 12 * 1024;
         let db = NexusDb::open(options).unwrap();
         let res = db.create_database("app");
-        assert!(res.is_err(), "unsupported page size must fail at create_database");
+        assert!(
+            res.is_err(),
+            "unsupported page size must fail at create_database"
+        );
         let err = res.err().unwrap();
         assert!(
             err.to_string().contains("unsupported page size"),
@@ -1531,5 +1524,4 @@ mod tests {
         );
         db.close().unwrap();
     }
-
 }

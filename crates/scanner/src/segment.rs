@@ -820,9 +820,13 @@ mod tests {
         let snap = load_handles(&store.handles_dir).unwrap();
         assert_eq!(snap.entries.len(), 2);
         assert_eq!(snap.bad_pages, 0);
-        let v1 = read_handle_value(&store, &snap.entries[&1]).unwrap().unwrap();
+        let v1 = read_handle_value(&store, &snap.entries[&1])
+            .unwrap()
+            .unwrap();
         assert_eq!(v1, b"hello world");
-        let v2 = read_handle_value(&store, &snap.entries[&2]).unwrap().unwrap();
+        let v2 = read_handle_value(&store, &snap.entries[&2])
+            .unwrap()
+            .unwrap();
         assert_eq!(v2, big);
     }
 }

@@ -67,7 +67,7 @@ pub use checkpoint::{
 pub use error::PageError;
 pub use header::{
     CHECKPOINT_AREA_END, ITEM_AREA_SIZE, PAGE_FOOTER_SIZE, PAGE_HEADER_SIZE, PAGE_MAGIC, PAGE_SIZE,
-    PAGE_SIZE_FIELD_OFF, SUPPORTED_PAGE_SIZES, PageHeader, PageType, is_supported_page_size,
+    PAGE_SIZE_FIELD_OFF, PageHeader, PageType, SUPPORTED_PAGE_SIZES, is_supported_page_size,
     page_check_magic, page_checksum, page_declared_page_size, page_flags, page_free_off,
     page_free_space, page_init_header, page_key_count, page_page_size, page_set_checksum,
     page_set_flags, page_set_free_off, page_set_key_count, page_set_page_size, page_set_version,
@@ -77,14 +77,12 @@ pub use index::{PageIndex, Segment, pre_split_segment};
 pub use index_merge::{apply_pre_merge, apply_pre_merge_steal, pre_merge_segment};
 pub use internal::{
     internal_child, internal_child_with_bounds, internal_delete, internal_insert, internal_new,
-    internal_new_sized,
-    internal_push_back, internal_split, internal_update,
+    internal_new_sized, internal_push_back, internal_split, internal_update,
 };
 pub use item::{Item, ItemKind, decode_item, encode_internal_item, encode_leaf_item};
 pub use leaf::{
     leaf_delete, leaf_get, leaf_get_with, leaf_insert, leaf_new, leaf_new_sized, leaf_push_back,
-    leaf_scan_from,
-    leaf_update, leaf_update_with,
+    leaf_scan_from, leaf_update, leaf_update_with,
 };
 pub use leaf_split::leaf_split;
 pub use ptr::{InternalItemPtr, ItemPtr, LeafItemPtr};

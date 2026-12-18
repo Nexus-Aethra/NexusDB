@@ -503,7 +503,10 @@ pub enum SqlStmt {
     /// v1: 内层仅支持 SystemQuery (pg_database / information_schema 探测).
     ExistsStub { inner: Box<SqlStmt> },
     /// ⭐ PG 兼容: `CREATE DATABASE name [PAGE_SIZE=n]` — worker 走 shard 2PC 建库.
-    CreateDb { name: String, page_size: Option<u16> },
+    CreateDb {
+        name: String,
+        page_size: Option<u16>,
+    },
     /// ⭐ F72 (子查询): FROM 派生表 `(SELECT ...) alias`. inner 先物化成
     /// 虚拟表 (worker 内存), 外层在其上过滤/投影/排序/截断.
     /// v1: 派生表为唯一数据源 (不参与 JOIN); 外层无 GROUP BY/HAVING/聚合

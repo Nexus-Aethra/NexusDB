@@ -90,7 +90,11 @@ impl ChunkBuf {
 
     /// 把 runtime-sized page 写到 chunk 内 page_idx 位置 (caller 原始字节, 不写 header).
     fn write_page(&mut self, page_idx: u16, data: &[u8]) {
-        assert_eq!(data.len(), self.page_size as usize, "chunk/page size mismatch");
+        assert_eq!(
+            data.len(),
+            self.page_size as usize,
+            "chunk/page size mismatch"
+        );
         debug_assert!((page_idx as usize) < self.capacity());
         let off = page_idx as usize * self.page_size as usize;
         self.data[off..off + data.len()].copy_from_slice(data);
@@ -124,7 +128,11 @@ impl ChunkBuf {
     /// - **Leaf/Meta page**: caller 可选调 `page_set_vpid`, 不设则 Pager 帮忙填
     fn write_page_with_header(&mut self, page_idx: u16, vpid: u64, data: &[u8]) {
         use page::PageType;
-        assert_eq!(data.len(), self.page_size as usize, "chunk/page size mismatch");
+        assert_eq!(
+            data.len(),
+            self.page_size as usize,
+            "chunk/page size mismatch"
+        );
         debug_assert!((page_idx as usize) < self.capacity());
         let off = page_idx as usize * self.page_size as usize;
         // ⭐ DIAG: 检测 MetaPage 数据写入非 page_idx 0 (写入错位)
@@ -239,13 +247,7 @@ impl NowChunks {
     /// - [0x18..0x20] vpid LE
     ///
     /// caller 字节应假设 [0..0x28] 是 header 区域 (被覆盖), 数据写在 [0x28..PAGE_SIZE].
-    pub fn write_page_with_vpid(
-        &mut self,
-        key: PageKey,
-        page_idx: u16,
-        vpid: u64,
-        data: &[u8],
-    ) {
+    pub fn write_page_with_vpid(&mut self, key: PageKey, page_idx: u16, vpid: u64, data: &[u8]) {
         // ⭐ DIAG: 检测非 MetaPage 写入 chunk(0,0) page_idx=0 (覆写 MetaPage)
         if diag_enabled() && key.file_id == 0 && key.chunk_idx == 0 && page_idx == 0 && data[4] != 1
         // page_type != Meta

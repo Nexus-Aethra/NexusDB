@@ -398,13 +398,19 @@ mod types_tests {
             assert_eq!(pid_page_idx_checked(&last), Some((capacity - 1) as u16));
             assert_eq!(
                 pid_to_offset(&last),
-                2 * BLOCK_SIZE as u64 + 3 * CHUNK_SIZE as u64
+                2 * BLOCK_SIZE as u64
+                    + 3 * CHUNK_SIZE as u64
                     + (capacity - 1) as u64 * page_size as u64
             );
             let overflow = offset_to_pid_sized(2, 3, capacity as u16, page_size);
             assert_eq!(pid_page_idx_checked(&overflow), None);
         }
-        let legacy = PidLocation { file_id: 0, chunk_idx: 0, page_idx: 1, flags: PID_ALIVE };
+        let legacy = PidLocation {
+            file_id: 0,
+            chunk_idx: 0,
+            page_idx: 1,
+            flags: PID_ALIVE,
+        };
         assert_eq!(pid_page_size(&legacy), PAGE_SIZE);
         let flagged = pid_with_page_size(legacy, 8192);
         assert_eq!(flagged.flags() & PID_ALIVE, PID_ALIVE);

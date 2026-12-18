@@ -49,7 +49,8 @@ fn scanner_reads_mixed_db_page_sizes() {
     let mgr = ShardManager::open(opts).expect("open manager");
     let mut expected = BTreeMap::new();
     for (db, page_size) in [("small", 4096u16), ("large", 32768u16)] {
-        mgr.create_db_with_page_size(db, page_size).expect("create db");
+        mgr.create_db_with_page_size(db, page_size)
+            .expect("create db");
         mgr.create_table(db, "kv").expect("create table");
         for i in 0..80u32 {
             let key = format!("{db}-key-{i:03}");
@@ -75,7 +76,16 @@ fn scanner_reads_mixed_db_page_sizes() {
     for db in ["small", "large"] {
         let (stdout, stderr, code) = run_scan(
             tmp.path(),
-            &["--json", "export-table", "--table", "kv", "--db", db, "--format", "json"],
+            &[
+                "--json",
+                "export-table",
+                "--table",
+                "kv",
+                "--db",
+                db,
+                "--format",
+                "json",
+            ],
         );
         assert_eq!(code, 0, "export {db} failed: {stderr} stdout={stdout}");
         let mut got = BTreeMap::new();

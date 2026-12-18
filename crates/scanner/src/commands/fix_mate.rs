@@ -349,8 +349,7 @@ fn pid_page_size(pid: &PidLocation) -> usize {
 }
 
 fn pid_offset_in_block(pid: &PidLocation) -> Option<usize> {
-    let off = pid.chunk_idx() as usize * 1024 * 1024
-        + pid.page_idx() as usize * pid_page_size(pid);
+    let off = pid.chunk_idx() as usize * 1024 * 1024 + pid.page_idx() as usize * pid_page_size(pid);
     Some(off)
 }
 
@@ -447,7 +446,10 @@ fn plan_auto<W: Write>(
                 new,
                 reason: format!(
                     "auto: orphan copy at (file {}, chunk {}, page {}, size {})",
-                    new.file_id(), new.chunk_idx(), new.page_idx(), pid_page_size(&new)
+                    new.file_id(),
+                    new.chunk_idx(),
+                    new.page_idx(),
+                    pid_page_size(&new)
                 ),
             });
         } else if is_alive && slot.file_id() == 0 {
@@ -599,13 +601,23 @@ mod tests {
         write_slot(
             &mut data,
             9,
-            PidLocation { file_id: 1, chunk_idx: 0, page_idx: 3, flags: 0x11 },
+            PidLocation {
+                file_id: 1,
+                chunk_idx: 0,
+                page_idx: 3,
+                flags: 0x11,
+            },
         );
         let mut out = Vec::new();
         let edits = plan_auto(&data, &block, 7, &mut out).unwrap();
         let edit = edits.iter().find(|edit| edit.vpid == 9).unwrap();
         assert_eq!(
-            (edit.new.file_id(), edit.new.chunk_idx(), edit.new.page_idx(), edit.new.flags()),
+            (
+                edit.new.file_id(),
+                edit.new.chunk_idx(),
+                edit.new.page_idx(),
+                edit.new.flags()
+            ),
             (7, 1, 3, 0x11)
         );
     }

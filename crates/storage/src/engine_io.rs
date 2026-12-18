@@ -5,8 +5,8 @@ use crate::file_at::FileAt;
 use crate::meta_cache::MetaCache;
 use crate::meta_page::{META_PID, META_VPID, MetaPage};
 use crate::registry::{DbRegistry, RegistryError};
-use crate::types::DbId;
 use crate::table_directory::TABLE_FORMAT_SEGMENT_V2;
+use crate::types::DbId;
 use std::io;
 
 impl StorageEngine {
@@ -88,15 +88,9 @@ impl StorageEngine {
                 ..
             } = self;
             let backend = segment_backends.get_mut(db).unwrap();
-            let res = crate::segment_table::seg_table_put(
-                pager,
-                table_vpid,
-                backend,
-                pkey,
-                value,
-                false,
-            )
-            .await?;
+            let res =
+                crate::segment_table::seg_table_put(pager, table_vpid, backend, pkey, value, false)
+                    .await?;
             let btree_ns = btree_start
                 .map(|start| start.elapsed().as_nanos() as u64)
                 .unwrap_or(0);
@@ -206,8 +200,7 @@ impl StorageEngine {
             } = self;
             let backend = segment_backends.get_mut(db).unwrap();
             return Ok(
-                crate::segment_table::seg_table_get(pager, entry.root_vpid, backend, pkey)
-                    .await?,
+                crate::segment_table::seg_table_get(pager, entry.root_vpid, backend, pkey).await?,
             );
         }
         crate::registry::table_get(&mut self.pager, entry.root_vpid, pkey).await
@@ -239,8 +232,7 @@ impl StorageEngine {
             let mut out = Vec::with_capacity(pkeys.len());
             for k in pkeys {
                 out.push(
-                    crate::segment_table::seg_table_get(pager, entry.root_vpid, backend, k)
-                        .await?,
+                    crate::segment_table::seg_table_get(pager, entry.root_vpid, backend, k).await?,
                 );
             }
             return Ok(out);
@@ -281,12 +273,7 @@ impl StorageEngine {
             let mut wal_records: Vec<(u64, u64)> = Vec::with_capacity(pairs.len());
             for (pkey, value) in pairs {
                 let res = crate::segment_table::seg_table_put(
-                    pager,
-                    cur_root,
-                    backend,
-                    pkey,
-                    value,
-                    false,
+                    pager, cur_root, backend, pkey, value, false,
                 )
                 .await?;
                 wal_records.push((res.data_id, res.seq));
@@ -356,13 +343,8 @@ impl StorageEngine {
                 ..
             } = self;
             let backend = segment_backends.get_mut(db).unwrap();
-            let res = crate::segment_table::seg_table_delete(
-                pager,
-                entry.root_vpid,
-                backend,
-                pkey,
-            )
-            .await?;
+            let res = crate::segment_table::seg_table_delete(pager, entry.root_vpid, backend, pkey)
+                .await?;
             existed = res.is_some();
             if let (Some((data_id, seq)), Some(w)) = (res, wal.as_mut()) {
                 w.append_del_v2(db, table, pkey, data_id, 0, seq)?;
@@ -374,8 +356,7 @@ impl StorageEngine {
                     .or_insert(0) += 1;
             }
         } else {
-            existed =
-                crate::registry::table_delete(&mut self.pager, entry.root_vpid, pkey).await?;
+            existed = crate::registry::table_delete(&mut self.pager, entry.root_vpid, pkey).await?;
             if existed && let Some(w) = self.wal.as_mut() {
                 w.append_del(db, table, pkey)?;
             }
@@ -425,10 +406,13 @@ impl StorageEngine {
                 ..
             } = self;
             let backend = segment_backends.get_mut(db).unwrap();
-            return Ok(
-                crate::segment_table::seg_table_exists(pager, entry.root_vpid, backend, &ek)
-                    .await?,
-            );
+            return Ok(crate::segment_table::seg_table_exists(
+                pager,
+                entry.root_vpid,
+                backend,
+                &ek,
+            )
+            .await?);
         }
         crate::registry::table_exists(&mut self.pager, entry.root_vpid, &ek).await
     }
@@ -462,8 +446,7 @@ impl StorageEngine {
             let mut out = Vec::with_capacity(encoded.len());
             for k in &encoded {
                 out.push(
-                    crate::segment_table::seg_table_get(pager, entry.root_vpid, backend, k)
-                        .await?,
+                    crate::segment_table::seg_table_get(pager, entry.root_vpid, backend, k).await?,
                 );
             }
             return Ok(out);
@@ -511,12 +494,7 @@ impl StorageEngine {
             let mut wal_records: Vec<(u64, u64)> = Vec::with_capacity(encoded.len());
             for (pkey, value) in &encoded {
                 let res = crate::segment_table::seg_table_put(
-                    pager,
-                    cur_root,
-                    backend,
-                    pkey,
-                    value,
-                    false,
+                    pager, cur_root, backend, pkey, value, false,
                 )
                 .await?;
                 wal_records.push((res.data_id, res.seq));

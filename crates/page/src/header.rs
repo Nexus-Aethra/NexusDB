@@ -289,7 +289,11 @@ pub fn page_page_size(page: &[u8]) -> usize {
 
 /// Record the runtime page size in the header.
 pub fn page_set_page_size(page: &mut [u8], page_size: usize) {
-    let raw = if page_size == PAGE_SIZE { 0 } else { page_size as u16 };
+    let raw = if page_size == PAGE_SIZE {
+        0
+    } else {
+        page_size as u16
+    };
     page[PAGE_SIZE_FIELD_OFF..PAGE_SIZE_FIELD_OFF + 2].copy_from_slice(&raw.to_le_bytes());
 }
 

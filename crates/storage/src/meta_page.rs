@@ -97,14 +97,20 @@ pub struct DbEntry {
 
 impl DbEntry {
     pub fn legacy(root_vpid: u64) -> Self {
-        Self { root_vpid, page_size: PAGE_SIZE as u16 }
+        Self {
+            root_vpid,
+            page_size: PAGE_SIZE as u16,
+        }
     }
 
     pub fn new(root_vpid: u64, page_size: u16) -> Result<Self, MetaError> {
         if !is_supported_page_size(page_size as usize) {
             return Err(MetaError::UnsupportedPageSize(page_size));
         }
-        Ok(Self { root_vpid, page_size })
+        Ok(Self {
+            root_vpid,
+            page_size,
+        })
     }
 
     pub fn encode(&self) -> [u8; DB_ENTRY_V2_LEN] {
@@ -116,13 +122,17 @@ impl DbEntry {
 
     pub fn decode(value: &[u8]) -> Result<Self, MetaError> {
         match value.len() {
-            DB_ENTRY_LEGACY_LEN => Ok(Self::legacy(
-                u64::from_le_bytes(value[..8].try_into().expect("8B")),
-            )),
+            DB_ENTRY_LEGACY_LEN => Ok(Self::legacy(u64::from_le_bytes(
+                value[..8].try_into().expect("8B"),
+            ))),
             DB_ENTRY_V2_LEN => {
                 let root_vpid = u64::from_le_bytes(value[0..8].try_into().expect("8B"));
                 let raw_size = u16::from_le_bytes(value[8..10].try_into().expect("2B"));
-                let page_size = if raw_size == 0 { PAGE_SIZE as u16 } else { raw_size };
+                let page_size = if raw_size == 0 {
+                    PAGE_SIZE as u16
+                } else {
+                    raw_size
+                };
                 Self::new(root_vpid, page_size)
             }
             n => Err(MetaError::BadValueSize(n)),
@@ -326,7 +336,10 @@ impl MetaPage {
 
     /// Full entries in deterministic db-name order.
     pub fn list_db_entries(&self) -> Vec<(String, DbEntry)> {
-        self.dbs.iter().map(|(name, entry)| (name.clone(), *entry)).collect()
+        self.dbs
+            .iter()
+            .map(|(name, entry)| (name.clone(), *entry))
+            .collect()
     }
 
     /// db 总数.
@@ -514,7 +527,10 @@ mod tests {
             let loaded = MetaPage::load(meta.flush().as_bytes()).unwrap();
             assert_eq!(
                 loaded.get_db_entry("db"),
-                Some(DbEntry { root_vpid: 42, page_size: *page_size })
+                Some(DbEntry {
+                    root_vpid: 42,
+                    page_size: *page_size
+                })
             );
         }
     }
@@ -529,7 +545,10 @@ mod tests {
         let loaded = MetaPage::load(&page).unwrap();
         assert_eq!(
             loaded.get_db_entry("legacy"),
-            Some(DbEntry { root_vpid: 77, page_size: PAGE_SIZE as u16 })
+            Some(DbEntry {
+                root_vpid: 77,
+                page_size: PAGE_SIZE as u16
+            })
         );
     }
 

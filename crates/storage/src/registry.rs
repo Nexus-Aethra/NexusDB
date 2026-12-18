@@ -129,10 +129,8 @@ impl DbHandle {
             .create_table_segment(pager, name, page_size)
             .await?;
         self.tables.insert(name.to_string(), vpid);
-        self.table_entries.insert(
-            name.to_string(),
-            TableEntry::segment(vpid, page_size),
-        );
+        self.table_entries
+            .insert(name.to_string(), TableEntry::segment(vpid, page_size));
         Ok(vpid)
     }
 
@@ -546,12 +544,13 @@ pub async fn table_put(
 
     // 3. 编码 stored value: 大 value → 溢出链 + 13B 描述符
     let descriptor;
-    let stored: &[u8] = if overflow::needs_overflow_for_page(leaf_bytes.len(), key.len(), value.len()) {
-        descriptor = overflow::write_overflow(pager, value).await?;
-        &descriptor
-    } else {
-        value
-    };
+    let stored: &[u8] =
+        if overflow::needs_overflow_for_page(leaf_bytes.len(), key.len(), value.len()) {
+            descriptor = overflow::write_overflow(pager, value).await?;
+            &descriptor
+        } else {
+            value
+        };
 
     // 4. 提交 leaf item; 失败时回滚新溢出链 (防泄漏: 新链无人引用)
     let commit: Result<Option<Vpid>, crate::btree::BTreeError> = if old_desc.is_some() {
@@ -818,7 +817,8 @@ pub async fn table_put_many(
         // 编码 stored (大 value → 溢出链);阈值随当前 leaf 的运行时页大小变化.
         let page_size = cur.as_ref().expect("cur filled above").1.len();
         let descriptor;
-        let stored: &[u8] = if overflow::needs_overflow_for_page(page_size, key.len(), value.len()) {
+        let stored: &[u8] = if overflow::needs_overflow_for_page(page_size, key.len(), value.len())
+        {
             descriptor = overflow::write_overflow(pager, value).await?;
             &descriptor
         } else {

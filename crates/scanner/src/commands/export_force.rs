@@ -21,9 +21,9 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 
-use page::{decode_item, ItemKind, PageType, PAGE_HEADER_SIZE};
 #[cfg(test)]
 use page::PAGE_SIZE;
+use page::{decode_item, ItemKind, PageType, PAGE_HEADER_SIZE};
 
 use crate::cli::Globals;
 use crate::dir;

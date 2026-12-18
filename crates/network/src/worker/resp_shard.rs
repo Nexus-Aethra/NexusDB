@@ -535,9 +535,11 @@ pub(crate) fn handle_resp_shard_result(
                         storage::row::ColValue::Bytes(
                             s.pending_tombstones.to_string().into_bytes(),
                         ),
-                        storage::row::ColValue::Bytes(
-                            if s.clean { b"true".to_vec() } else { b"false".to_vec() },
-                        ),
+                        storage::row::ColValue::Bytes(if s.clean {
+                            b"true".to_vec()
+                        } else {
+                            b"false".to_vec()
+                        }),
                     ]);
                 }
             }

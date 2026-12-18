@@ -248,7 +248,9 @@ impl TableDirectory {
         let page = leaf_new_sized(page_size as usize);
 
         // 2. 分配 vpid + 写 page (PageWriteBatch 内部)
-        let vpid = pager.create(crate::page_pool::PageBuf::from_vec(page)).await?;
+        let vpid = pager
+            .create(crate::page_pool::PageBuf::from_vec(page))
+            .await?;
 
         // 3. 返回 (不存 Pager 引用)
         Ok(Self {
@@ -368,13 +370,8 @@ impl TableDirectory {
             )))
             .await?;
         let entry = TableEntry::segment(table_root_vpid, page_size);
-        if let Some(new_root) = btree_insert(
-            pager,
-            self.root_vpid,
-            name.as_bytes(),
-            &entry.encode(),
-        )
-        .await?
+        if let Some(new_root) =
+            btree_insert(pager, self.root_vpid, name.as_bytes(), &entry.encode()).await?
         {
             self.root_vpid = new_root;
         }
@@ -432,7 +429,10 @@ impl TableDirectory {
         pager: &mut Pager,
         name: &str,
     ) -> Result<Option<Vpid>, TableDirError> {
-        Ok(self.get_table_entry(pager, name).await?.map(|e| e.root_vpid))
+        Ok(self
+            .get_table_entry(pager, name)
+            .await?
+            .map(|e| e.root_vpid))
     }
 
     /// ⭐ T15: 更新某个已存在 table 的 root_vpid. 用于 table BTree 内部 root split 时
@@ -458,13 +458,7 @@ impl TableDirectory {
         };
         let mut entry = TableEntry::decode(&old_bytes)?;
         entry.root_vpid = new_root_vpid;
-        let updated = btree_update(
-            pager,
-            self.root_vpid,
-            name.as_bytes(),
-            &entry.encode(),
-        )
-        .await?;
+        let updated = btree_update(pager, self.root_vpid, name.as_bytes(), &entry.encode()).await?;
         Ok(updated)
     }
 

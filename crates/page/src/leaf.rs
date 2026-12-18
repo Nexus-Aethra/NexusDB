@@ -20,8 +20,9 @@ use crate::checkpoint::{
 };
 use crate::error::PageError;
 use crate::header::{
-    PAGE_FOOTER_SIZE, PAGE_HEADER_SIZE, PAGE_SIZE, PageType, is_supported_page_size, page_check_magic, page_free_off,
-    page_init_header, page_key_count, page_set_free_off, page_set_key_count, page_type,
+    PAGE_FOOTER_SIZE, PAGE_HEADER_SIZE, PAGE_SIZE, PageType, is_supported_page_size,
+    page_check_magic, page_free_off, page_init_header, page_key_count, page_set_free_off,
+    page_set_key_count, page_type,
 };
 use crate::index::{PageIndex, pre_split_segment};
 use crate::item::{ItemKind, decode_item, encode_leaf_item};
@@ -38,7 +39,10 @@ pub fn leaf_new() -> [u8; PAGE_SIZE] {
 
 /// Runtime-sized leaf page constructor (4/8/16/32 KiB layouts).
 pub fn leaf_new_sized(page_size: usize) -> Vec<u8> {
-    assert!(is_supported_page_size(page_size), "unsupported page size: {page_size}");
+    assert!(
+        is_supported_page_size(page_size),
+        "unsupported page size: {page_size}"
+    );
     let mut page = vec![0u8; page_size];
     page_init_header(&mut page, PageType::Leaf);
     write_checkpoint_header(&mut page, CheckpointHeader::default());
@@ -205,8 +209,7 @@ pub fn leaf_scan_from<F: FnMut(&[u8], &[u8]) -> core::ops::ControlFlow<()>>(
     } else {
         idx.locate_segment(start)
     };
-    for seg_idx in start_seg..idx.segments.len() {
-        let seg = &idx.segments[seg_idx];
+    for (seg_idx, seg) in idx.segments.iter().enumerate().skip(start_seg) {
         let Ok(mut ptr) = LeafItemPtr::new(page, seg.first_item_off as usize) else {
             return ControlFlow::Continue(());
         };

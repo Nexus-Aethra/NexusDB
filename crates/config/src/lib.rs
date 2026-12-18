@@ -401,12 +401,18 @@ num_shards = 2
     fn table_format_default_and_validation() {
         let cfg = NexusConfig::default();
         assert_eq!(cfg.storage.table_format, "legacy");
-        assert_eq!(cfg.storage.table_format().unwrap(), storage::TableFormat::Legacy);
+        assert_eq!(
+            cfg.storage.table_format().unwrap(),
+            storage::TableFormat::Legacy
+        );
 
         let mut seg = cfg.clone();
         seg.storage.table_format = "segment_v2".to_string();
         seg.validate().unwrap();
-        assert_eq!(seg.storage.table_format().unwrap(), storage::TableFormat::SegmentV2);
+        assert_eq!(
+            seg.storage.table_format().unwrap(),
+            storage::TableFormat::SegmentV2
+        );
 
         let mut bad = cfg.clone();
         bad.storage.table_format = "bogus".to_string();

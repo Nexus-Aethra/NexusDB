@@ -154,17 +154,29 @@ fn walk_db_entries(page: &[u8], item_start: usize) -> Result<Vec<DbEntry>, Strin
                 16 => {
                     let root = u64::from_le_bytes(item.value[0..8].try_into().expect("8B"));
                     let raw = u16::from_le_bytes(item.value[8..10].try_into().expect("2B"));
-                    let size = if raw == 0 { page::PAGE_SIZE as u16 } else { raw };
+                    let size = if raw == 0 {
+                        page::PAGE_SIZE as u16
+                    } else {
+                        raw
+                    };
                     if !page::SUPPORTED_PAGE_SIZES.contains(&(size as usize)) {
                         return Err(format!("unsupported db page size {size} at item {i}"));
                     }
                     (root, size)
                 }
-                n => return Err(format!("db value at item {i} should be 8 or 16 bytes, got {n}")),
+                n => {
+                    return Err(format!(
+                        "db value at item {i} should be 8 or 16 bytes, got {n}"
+                    ))
+                }
             };
             let name = String::from_utf8(full_key.clone())
                 .map_err(|_| format!("non-utf8 name at item {i}"))?;
-            out.push(DbEntry { name, root_vpid, page_size });
+            out.push(DbEntry {
+                name,
+                root_vpid,
+                page_size,
+            });
         }
         prev_key = full_key;
     }

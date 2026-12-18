@@ -197,9 +197,7 @@ fn parse_index_page(idx_page: &[u8]) -> io::Result<Vec<u64>> {
     if count > capacity {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!(
-                "overflow index page corrupt: count={count} exceeds capacity {capacity}"
-            ),
+            format!("overflow index page corrupt: count={count} exceeds capacity {capacity}"),
         ));
     }
     let mut vpids = Vec::with_capacity(count);

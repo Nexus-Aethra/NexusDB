@@ -6,7 +6,7 @@ use std::io::Write;
 use crate::cli::Globals;
 use crate::dir;
 use crate::error::Result;
-use crate::meta::{DbEntry, TableDirEntry, decode_meta_entries, list_table_dir_entries};
+use crate::meta::{decode_meta_entries, list_table_dir_entries, DbEntry, TableDirEntry};
 use crate::output::{
     format_vpid, human_header, human_row, human_summary, json_row, ColumnName, HumanRow, JsonObject,
 };

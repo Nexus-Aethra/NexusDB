@@ -89,7 +89,11 @@ pub enum ShardRequest {
         reply: ReplySender,
     },
     /// 在本 shard 创建 db (MVP: 单 shard, 未来 T14 改 2PC 跨 shard).
-    CreateDb { db: String, page_size: u16, reply: ReplySender },
+    CreateDb {
+        db: String,
+        page_size: u16,
+        reply: ReplySender,
+    },
     /// ⭐ D2 (分库): 读本 shard 的 (DbId, name) 全表 — DbDirView 初始化/刷新用.
     ListDbsWithIds { reply: ReplySender },
     /// ⭐ Q5 (SQL 索引): 设置表 schema (序列化字节) — ShardManager 顺序

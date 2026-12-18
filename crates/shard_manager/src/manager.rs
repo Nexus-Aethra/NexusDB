@@ -1397,7 +1397,8 @@ impl ShardManager {
         table: &str,
         format: storage::TableFormat,
     ) -> ShardResult<u64> {
-        self.create_table_async_inner(db, table, Some(format), None).await
+        self.create_table_async_inner(db, table, Some(format), None)
+            .await
     }
 
     /// 异步 2PC create_table (显式格式 + 页大小).

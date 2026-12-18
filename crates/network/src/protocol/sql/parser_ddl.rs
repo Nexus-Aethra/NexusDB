@@ -415,10 +415,7 @@ pub(crate) fn parse_create(p: &mut P) -> Result<SqlStmt, String> {
             if let Some(f) = storage::TableFormat::parse(&v) {
                 table_format = Some(f);
             }
-        } else if p.try_kw("STORAGE_FORMAT")
-            || p.try_kw("TABLE_FORMAT")
-            || p.try_kw("FORMAT")
-        {
+        } else if p.try_kw("STORAGE_FORMAT") || p.try_kw("TABLE_FORMAT") || p.try_kw("FORMAT") {
             if p.peek() == Some(&Tok::Eq) {
                 let _ = p.next()?;
             }

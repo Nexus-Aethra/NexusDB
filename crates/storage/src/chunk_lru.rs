@@ -275,12 +275,7 @@ impl ChunkList {
 
     /// Page-tier lookup.  The chunk and page tiers share one owner but have
     /// independent LRU chains because their eviction units differ by 64x.
-    pub fn peek_page(
-        &mut self,
-        key: PageKey,
-        page_idx: u16,
-        page_size: usize,
-    ) -> Option<&[u8]> {
+    pub fn peek_page(&mut self, key: PageKey, page_idx: u16, page_size: usize) -> Option<&[u8]> {
         self.pages.get(PageCacheKey {
             chunk: key.into(),
             page_idx,
@@ -303,12 +298,7 @@ impl ChunkList {
 
     /// Update a resident page after an in-place nowchunk overwrite.  Returns
     /// false for cold pages so random writes do not allocate cache frames.
-    pub fn refresh_page_if_present(
-        &mut self,
-        key: PageKey,
-        page_idx: u16,
-        bytes: &[u8],
-    ) -> bool {
+    pub fn refresh_page_if_present(&mut self, key: PageKey, page_idx: u16, bytes: &[u8]) -> bool {
         let page = PageCacheKey {
             chunk: key.into(),
             page_idx,

@@ -31,8 +31,7 @@ use crate::alloc::{PidAllocator, VpidAllocator};
 use crate::file_at::FileAt;
 use crate::meta_cache::MetaCache;
 use crate::types::{
-    DEFAULT_DB_NAME, DEFAULT_SHARD_ID, PidLocation, offset_to_pid_sized,
-    pages_per_chunk_for,
+    DEFAULT_DB_NAME, DEFAULT_SHARD_ID, PidLocation, offset_to_pid_sized, pages_per_chunk_for,
 };
 
 /// Page magic "LCBP" = [0x4C, 0x43, 0x42, 0x50].
@@ -450,10 +449,10 @@ fn scan_block_file_summary(
                 .entry((file_id, chunk_idx as u8))
                 .or_default()
                 .insert(page_size);
-            let last = out
-                .last_by_size
-                .entry(page_size)
-                .or_insert((file_id, chunk_idx as u8, page_idx));
+            let last =
+                out.last_by_size
+                    .entry(page_size)
+                    .or_insert((file_id, chunk_idx as u8, page_idx));
             if is_pid_after((file_id, chunk_idx as u8, page_idx), *last) {
                 *last = (file_id, chunk_idx as u8, page_idx);
             }

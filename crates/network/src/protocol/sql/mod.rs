@@ -101,10 +101,9 @@ mod tests {
 
     #[test]
     fn create_table_storage_options() {
-        let s = parse(
-            b"CREATE TABLE t (id INT PRIMARY KEY) STORAGE_FORMAT=segment_v2 PAGE_SIZE=16384",
-        )
-        .unwrap();
+        let s =
+            parse(b"CREATE TABLE t (id INT PRIMARY KEY) STORAGE_FORMAT=segment_v2 PAGE_SIZE=16384")
+                .unwrap();
         let SqlStmt::CreateTable {
             format, page_size, ..
         } = s
@@ -116,14 +115,10 @@ mod tests {
 
         // MySQL-style ENGINE=InnoDB / charset options are tolerated and do not
         // override the instance default format.
-        let s = parse(
-            b"CREATE TABLE t (id INT PRIMARY KEY) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
-        )
-        .unwrap();
+        let s = parse(b"CREATE TABLE t (id INT PRIMARY KEY) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4")
+            .unwrap();
         let SqlStmt::CreateTable {
-            format,
-            page_size,
-            ..
+            format, page_size, ..
         } = s
         else {
             panic!()
@@ -144,9 +139,7 @@ mod tests {
         )
         .unwrap();
         let SqlStmt::CreateTable {
-            format,
-            page_size,
-            ..
+            format, page_size, ..
         } = s
         else {
             panic!()

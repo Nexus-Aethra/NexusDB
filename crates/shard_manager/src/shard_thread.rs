@@ -802,14 +802,17 @@ pub(crate) fn shard_thread_main(
                                     } => match (*format, *page_size) {
                                         (None, None) => block_on_io(e.ensure_table(db, table)),
                                         _ => {
-                                            let fmt = format.unwrap_or_else(|| e.default_table_format());
+                                            let fmt =
+                                                format.unwrap_or_else(|| e.default_table_format());
                                             let ps = match page_size {
                                                 Some(ps) => *ps,
                                                 None => e
                                                     .db_page_size(db)
                                                     .unwrap_or_else(|| e.default_page_size()),
                                             };
-                                            block_on_io(e.ensure_table_with_options(db, table, fmt, ps))
+                                            block_on_io(
+                                                e.ensure_table_with_options(db, table, fmt, ps),
+                                            )
                                         }
                                     },
                                     crate::request::BatchOp::SegmentStats { .. } => Ok(()),
@@ -1529,9 +1532,9 @@ pub(crate) fn shard_thread_main(
                                     limit,
                                     with_rows,
                                 ),
-                                BatchOp::SetSchemaOp { db, table, bytes, .. } => {
-                                    exec_set_schema(e, &db, &table, &bytes)
-                                }
+                                BatchOp::SetSchemaOp {
+                                    db, table, bytes, ..
+                                } => exec_set_schema(e, &db, &table, &bytes),
                                 BatchOp::GetSchemaOp { db, table } => {
                                     exec_get_schema(e, &db, &table)
                                 }
@@ -1756,7 +1759,8 @@ pub(crate) fn shard_thread_main(
                                 } => match (*format, *page_size) {
                                     (None, None) => block_on_io(e.ensure_table(db, table)),
                                     _ => {
-                                        let fmt = format.unwrap_or_else(|| e.default_table_format());
+                                        let fmt =
+                                            format.unwrap_or_else(|| e.default_table_format());
                                         let ps = match page_size {
                                             Some(ps) => *ps,
                                             None => e

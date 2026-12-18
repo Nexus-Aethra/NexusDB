@@ -1,8 +1,6 @@
 //! End-to-end coverage for mixed per-db page sizes in one shard engine.
 
-use storage::{
-    OpenOptions, StorageEngine, TableFormat, pid_page_size,
-};
+use storage::{OpenOptions, StorageEngine, TableFormat, pid_page_size};
 
 const PAGE_SIZES: [u16; 4] = [4096, 8192, 16384, 32768];
 
@@ -48,8 +46,13 @@ fn reopen_with_zero_page_pid_state_preserves_runtime_streams() {
     pollster::block_on(engine.create_db_with_page_size("db", 4096)).unwrap();
     pollster::block_on(engine.create_table("db", "old")).unwrap();
     for i in 0..100u32 {
-        pollster::block_on(engine.table_put("db", "old", &key(i as usize, 0), &value(i as usize, 0)))
-            .unwrap();
+        pollster::block_on(engine.table_put(
+            "db",
+            "old",
+            &key(i as usize, 0),
+            &value(i as usize, 0),
+        ))
+        .unwrap();
     }
     pollster::block_on(engine.flush()).unwrap();
     let old_pids: Vec<_> = engine
@@ -69,16 +72,27 @@ fn reopen_with_zero_page_pid_state_preserves_runtime_streams() {
     std::fs::write(tmp.path().join("pid.state"), zero_state.to_bytes()).unwrap();
 
     let mut engine = open(tmp.path());
-    assert_eq!(engine.pager_mut().pid_alloc().current_for_page_size(16384), (0, 9, 0));
-    assert_ne!(engine.pager_mut().pid_alloc().current_for_page_size(4096), (0, 0, 0));
+    assert_eq!(
+        engine.pager_mut().pid_alloc().current_for_page_size(16384),
+        (0, 9, 0)
+    );
+    assert_ne!(
+        engine.pager_mut().pid_alloc().current_for_page_size(4096),
+        (0, 0, 0)
+    );
     assert_eq!(
         pollster::block_on(engine.table_get("db", "old", &key(7, 0))).unwrap(),
         Some(value(7, 0))
     );
     pollster::block_on(engine.create_table("db", "new")).unwrap();
-    let root = pollster::block_on(engine.open_table("db", "new")).unwrap().unwrap();
+    let root = pollster::block_on(engine.open_table("db", "new"))
+        .unwrap()
+        .unwrap();
     let root_pid = engine.pager_mut().meta().read(root).unwrap();
-    assert!(!old_pids.contains(&root_pid), "new page must not alias a live pid");
+    assert!(
+        !old_pids.contains(&root_pid),
+        "new page must not alias a live pid"
+    );
 }
 
 #[test]
@@ -121,8 +135,13 @@ fn freed_chunk_can_be_reused_for_another_page_size() {
     pollster::block_on(engine.create_db_with_page_size("small", 4096)).unwrap();
     pollster::block_on(engine.create_table("small", "kv")).unwrap();
     for i in 0..1000u32 {
-        pollster::block_on(engine.table_put("small", "kv", &key(i as usize, 0), &large_value(i as usize, 0)))
-            .unwrap();
+        pollster::block_on(engine.table_put(
+            "small",
+            "kv",
+            &key(i as usize, 0),
+            &large_value(i as usize, 0),
+        ))
+        .unwrap();
     }
     pollster::block_on(engine.flush()).unwrap();
     let old_chunks: std::collections::HashSet<_> = engine
@@ -227,13 +246,15 @@ fn mixed_db_page_sizes_round_trip_split_and_reopen() {
     );
 
     // A table cannot silently override its db's immutable page size.
-    assert!(pollster::block_on(engine.create_table_with_options(
-        "db_4096",
-        "mismatch",
-        TableFormat::Legacy,
-        8192,
-    ))
-    .is_err());
+    assert!(
+        pollster::block_on(engine.create_table_with_options(
+            "db_4096",
+            "mismatch",
+            TableFormat::Legacy,
+            8192,
+        ))
+        .is_err()
+    );
 
     pollster::block_on(engine.flush()).unwrap();
     drop(engine);
@@ -254,7 +275,11 @@ fn mixed_db_page_sizes_round_trip_split_and_reopen() {
             let got = pollster::block_on(engine.table_get(&db, "segment", &key(round, db_idx)))
                 .unwrap()
                 .unwrap();
-            assert_eq!(got, value(round, db_idx), "reopen {db} segment round {round}");
+            assert_eq!(
+                got,
+                value(round, db_idx),
+                "reopen {db} segment round {round}"
+            );
         }
     }
 }

@@ -8,17 +8,15 @@ use std::io;
 use std::ops::ControlFlow;
 use std::path::Path;
 
-use page::{ItemKind, PAGE_HEADER_SIZE, decode_item, page_free_off};
 use page::Vpid;
+use page::{ItemKind, PAGE_HEADER_SIZE, decode_item, page_free_off};
 
 use crate::btree::{
     btree_collect_leaves, btree_delete, btree_insert, btree_lookup, btree_scan_from,
 };
-use crate::handle_table::{HandleTable, HANDLE_ALIVE, HANDLE_TOMBSTONE};
+use crate::handle_table::{HANDLE_ALIVE, HANDLE_TOMBSTONE, HandleTable};
 use crate::pager::Pager;
-use crate::segment_store::{
-    GcStats, REC_KIND_TOMBSTONE, SegmentStore,
-};
+use crate::segment_store::{GcStats, REC_KIND_TOMBSTONE, SegmentStore};
 
 #[derive(Debug, thiserror::Error)]
 pub enum SegmentError {
@@ -171,13 +169,7 @@ pub async fn seg_table_put_replay(
         let readable = backend.segments.read_kind_value(e.loc()).is_ok();
         if e.seq >= seq && readable {
             if existing.is_none() {
-                return Ok(btree_insert(
-                    pager,
-                    root,
-                    key,
-                    &target_id.to_le_bytes(),
-                )
-                .await?);
+                return Ok(btree_insert(pager, root, key, &target_id.to_le_bytes()).await?);
             }
             return Ok(None);
         }
@@ -209,7 +201,10 @@ pub async fn seg_table_get(
     if entry.flags() != HANDLE_ALIVE {
         return Ok(None);
     }
-    backend.segments.read_kind_value(entry.loc()).map_err(Into::into)
+    backend
+        .segments
+        .read_kind_value(entry.loc())
+        .map_err(Into::into)
 }
 
 pub async fn seg_table_exists(
@@ -245,14 +240,9 @@ pub async fn seg_table_delete(
         return Ok(None);
     }
     let seq = backend.next_seq();
-    let loc = backend.segments.append_record(
-        REC_KIND_TOMBSTONE,
-        data_id,
-        0,
-        seq,
-        &[],
-        false,
-    )?;
+    let loc = backend
+        .segments
+        .append_record(REC_KIND_TOMBSTONE, data_id, 0, seq, &[], false)?;
     backend.handles.tombstone(data_id, loc, seq)?;
     Ok(Some((data_id, seq)))
 }
@@ -418,10 +408,7 @@ pub async fn drop_segment_table_cleanup(
             let Ok(full) = item.full_key(&prev_key) else {
                 break;
             };
-            if i > 0
-                && !full.is_empty()
-                && item.value.len() == 8
-            {
+            if i > 0 && !full.is_empty() && item.value.len() == 8 {
                 let id = u64::from_le_bytes(item.value.try_into().unwrap());
                 if backend.handles.free(id)? {
                     freed += 1;
