@@ -795,11 +795,8 @@ impl DerefMut for PoolBlock {
 
 impl Drop for PoolBlock {
     fn drop(&mut self) {
-        if let Ok(mut inner) = self.inner.try_borrow_mut() {
-            inner.free(self.pool, self.chunk_idx, self.offset_units, self.order);
-        } else {
-            debug_assert!(false, "PoolBlock dropped while manager is borrowed");
-        }
+        let mut inner = self.inner.borrow_mut();
+        inner.free(self.pool, self.chunk_idx, self.offset_units, self.order);
     }
 }
 
@@ -979,6 +976,17 @@ mod tests {
         let err = mgr.alloc(PoolKind::Index, 64 * 1024).unwrap_err();
         assert!(matches!(err, MemoryError::OutOfMemory { .. }), "{err}");
 
+        // Index pool max_bytes is also enforced independently.
+        let cfg = MemoryConfig::new(64 * 1024, 128 * 1024, 0, 0).with_index_max(32 * 1024);
+        let mgr_i = MemoryManager::new(cfg).unwrap();
+        let ok = mgr_i.alloc(PoolKind::Index, 32 * 1024).unwrap();
+        let err = mgr_i.alloc(PoolKind::Index, 32 * 1024).unwrap_err();
+        assert!(
+            matches!(err, MemoryError::PoolQuotaExceeded { pool: PoolKind::Index, .. }),
+            "{err}"
+        );
+        drop(ok);
+
         drop((d1, d2, i1, i2, i3));
         assert!(mgr.snapshot().free_chunks >= 1);
         let trimmed = mgr.trim();
@@ -1019,18 +1027,64 @@ mod tests {
     #[test]
     fn block_keeps_manager_alive_and_returns_memory_on_drop() {
         let mgr = MemoryManager::new(MemoryConfig::new(64 * 1024, 64 * 1024, 0, 0)).unwrap();
+        let probe = mgr.clone();
         let mut blocks = Vec::new();
         for i in 0..4u8 {
             let mut b = mgr.alloc(PoolKind::Data, 16 * 1024).unwrap();
             b.as_mut_slice().fill(i);
             blocks.push(b);
         }
-        assert_eq!(mgr.stats(PoolKind::Data).used_bytes, 64 * 1024);
-        drop(mgr.clone());
+        assert_eq!(probe.stats(PoolKind::Data).used_bytes, 64 * 1024);
+        drop(mgr);
         for (i, b) in blocks.iter().enumerate() {
             assert!(b.iter().all(|&x| x == i as u8));
         }
+        assert_eq!(probe.stats(PoolKind::Data).used_bytes, 64 * 1024);
         drop(blocks);
+        assert_eq!(probe.stats(PoolKind::Data).used_bytes, 0);
+        assert_eq!(probe.stats(PoolKind::Data).free_count, 4);
+    }
+
+    #[test]
+    fn trim_never_releases_chunks_with_live_blocks() {
+        let cfg = MemoryConfig::new(64 * 1024, 128 * 1024, 0, 0);
+        let mgr = MemoryManager::new(cfg).unwrap();
+        let live = mgr.alloc(PoolKind::Data, 64 * 1024).unwrap();
+        let temporary = mgr.alloc(PoolKind::Data, 64 * 1024).unwrap();
+        drop(temporary);
+        assert_eq!(mgr.snapshot().free_chunks, 1);
+        let trimmed = mgr.trim();
+        assert_eq!(trimmed, 1);
+        assert_eq!(mgr.snapshot().free_chunks, 0);
+        assert_eq!(mgr.snapshot().allocated_chunks, 1);
+        let mut live = live;
+        live.as_mut_slice()[0] = 0x5A;
+        assert_eq!(live[0], 0x5A);
+        drop(live);
         assert_eq!(mgr.stats(PoolKind::Data).used_bytes, 0);
+        assert_eq!(mgr.snapshot().free_chunks, 1);
+        assert_eq!(mgr.trim(), 1);
+        assert_eq!(mgr.snapshot().allocated_chunks, 0);
+    }
+
+    #[test]
+    fn order_zero_chunk_and_zero_elastic_cap() {
+        let cfg = MemoryConfig::new(BASE_UNIT, BASE_UNIT, BASE_UNIT, 0);
+        let mgr = MemoryManager::new(cfg).unwrap();
+        let b = mgr.alloc(PoolKind::Index, 1).unwrap();
+        assert_eq!(b.order(), 0);
+        assert_eq!(b.len(), BASE_UNIT);
+        assert!(mgr.alloc(PoolKind::Index, BASE_UNIT).is_err());
+        drop(b);
+        assert_eq!(mgr.stats(PoolKind::Index).used_bytes, 0);
+
+        let cfg = MemoryConfig::new(64 * 1024, 128 * 1024, 64 * 1024, 64 * 1024);
+        let mgr = MemoryManager::new(cfg).unwrap();
+        let d1 = mgr.alloc(PoolKind::Data, 64 * 1024).unwrap();
+        let err = mgr.alloc(PoolKind::Data, 64 * 1024).unwrap_err();
+        assert!(matches!(err, MemoryError::OutOfMemory { .. }), "{err}");
+        let i1 = mgr.alloc(PoolKind::Index, 64 * 1024).unwrap();
+        assert_eq!(mgr.snapshot().allocated_chunks, 2);
+        drop((d1, i1));
     }
 }

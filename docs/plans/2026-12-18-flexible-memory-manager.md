@@ -37,7 +37,8 @@
 MemoryConfig {
   chunk_size: usize,          // 2 的幂, >= 4 KiB
   max_bytes: usize,           // root 可分配 chunk 总上限, 为 chunk_size 整数倍
-  pools: [PoolConfig; 2]      // Index/Data: min_reserve_bytes, max_bytes: Option<usize>
+  index: PoolConfig,          // min_reserve_bytes, max_bytes: Option<usize>
+  data: PoolConfig
 }
 ```
 
@@ -57,15 +58,16 @@ MemoryConfig {
 
 ```
 PoolStats {
-  kind, reserved_bytes, reserved_chunks, owned_chunks, elastic_chunks,
-  used_bytes, peak_bytes, free_bytes,
+  kind, min_reserve_bytes, reserved_bytes, reserved_chunks,
+  owned_chunks, elastic_chunks, used_bytes, peak_bytes, free_bytes,
   alloc_count, free_count, alloc_failed,
   chunks_acquired, chunks_returned
 }
 MemorySnapshot {
-  config, allocated_chunks, max_chunks, free_chunks,
-  reserved_chunks_total, elastic_cap, used_bytes, peak_bytes,
-  grow_count, trim_count, pressure
+  chunk_size, max_bytes, max_chunks,
+  allocated_chunks, free_chunks, reserved_chunks_total, elastic_cap,
+  used_bytes, peak_bytes, grow_count, trim_count,
+  total_alloc_count, total_free_count, total_alloc_failed, pressure
 }
 ```
 
