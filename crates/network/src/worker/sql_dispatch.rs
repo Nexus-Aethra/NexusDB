@@ -1243,6 +1243,40 @@ pub(crate) fn sql_plan_select(schema: &TableSchema, pred: &Pred<Cond>) -> Result
     // ⭐ S2: 无可用索引 → 全表扫 + 残余过滤 (v1 的报错路径退役)
     Ok(SqlPlan::FullScan)
 }
+fn is_segment_stats_spec(spec: &SysQuerySpec) -> bool {
+    (spec.catalog.eq_ignore_ascii_case("information_schema")
+        || spec.catalog.eq_ignore_ascii_case("__show__"))
+        && spec.table.eq_ignore_ascii_case("segment_stats")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_segment_stats_query(
+    conn: &mut ConnState,
+    conn_id: u64,
+    seq: u64,
+    worker_id: u32,
+    db: &std::sync::Arc<str>,
+    shard_inboxes: &[SharedTaskInbox],
+    num_shards: usize,
+    spec: SysQuerySpec,
+) {
+    conn.sql_seg_stats.insert(
+        seq,
+        SegStatsAgg {
+            spec,
+            remaining: num_shards,
+            rows: Vec::new(),
+            error: None,
+        },
+    );
+    for sid in 0..num_shards {
+        let op = BatchOp::SegmentStats {
+            db: Some(db.clone()),
+        };
+        push_task_grouped(conn_id, seq, worker_id, sid as u32, sid, op, shard_inboxes);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// ⭐ 审计新 P1-9: panic 隔离原语 — panic 必须被捕获为 Err (而非杀死
@@ -1701,40 +1735,5 @@ mod tests {
             matches!(plan, SqlPlan::FullScan),
             "pk 上的 OR 应 FullScan, got {plan:?}"
         );
-    }
-}
-
-
-fn is_segment_stats_spec(spec: &SysQuerySpec) -> bool {
-    (spec.catalog.eq_ignore_ascii_case("information_schema")
-        || spec.catalog.eq_ignore_ascii_case("__show__"))
-        && spec.table.eq_ignore_ascii_case("segment_stats")
-}
-
-#[allow(clippy::too_many_arguments)]
-fn start_segment_stats_query(
-    conn: &mut ConnState,
-    conn_id: u64,
-    seq: u64,
-    worker_id: u32,
-    db: &std::sync::Arc<str>,
-    shard_inboxes: &[SharedTaskInbox],
-    num_shards: usize,
-    spec: SysQuerySpec,
-) {
-    conn.sql_seg_stats.insert(
-        seq,
-        SegStatsAgg {
-            spec,
-            remaining: num_shards,
-            rows: Vec::new(),
-            error: None,
-        },
-    );
-    for sid in 0..num_shards {
-        let op = BatchOp::SegmentStats {
-            db: Some(db.clone()),
-        };
-        push_task_grouped(conn_id, seq, worker_id, sid as u32, sid, op, shard_inboxes);
     }
 }
