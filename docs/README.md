@@ -16,6 +16,7 @@
 
 ## Active plans and audits
 
+- [Segment data store + index B+Tree improvement plan](./plans/2026-12-18-segment-data-lcb-index.md) — Phase 1 in progress: handle table, append-only segments, WAL v2.
 - [Windows portability plan](./plans/2026-08-13-windows-portability.md) — P1 MVP
   (std::net blocking on Windows) shipped; P2 IOCP / RIO deferred.
 - [Windows IOCP runtime design](./plans/2026-08-13-windows-iocp.md) — full
