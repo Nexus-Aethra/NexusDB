@@ -519,7 +519,7 @@ pub(crate) fn exec_txn_apply(
                 table: table.to_string(),
                 pk: pk.clone(),
                 col: *col,
-                delta: delta.clone(),
+                delta: *delta,
             }),
             _ => None,
         })
