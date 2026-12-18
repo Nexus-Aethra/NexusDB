@@ -658,10 +658,11 @@ impl ChunkWriter {
     pub fn enqueue(
         &mut self,
         vpid: u64,
-        data: Box<[u8; PAGE_SIZE]>,
+        data: impl Into<crate::page_pool::PageBuf>,
         target_key: PageKey,
         page_idx_in_chunk: u8,
     ) {
+        let data = data.into();
         // ⭐ T12.10: 适配 (db, file_id) 维度. 兼容: target_key 转 (db=0, file_id=target_key.file_id).
         let target_full_key: (DbId, u32, u8) =
             (DEFAULT_DB_ID, target_key.file_id, target_key.chunk_idx);

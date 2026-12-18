@@ -1,6 +1,6 @@
 # 灵活内存管理器（分池 + Buddy + 保底/扩容/感知）推进计划
 
-> 状态：M1–M3 核心模块已实现并通过单元测试（本计划不涉及磁盘页格式与页大小运行时参数化，后者独立为 Phase 3B）；M4 接入与 M5 集成回归待推进
+> 状态：M1–M4 已实现并通过 storage/workspace 检查（本计划不涉及磁盘页格式与页大小运行时参数化，后者独立为 Phase 3B）；M5 回归收尾中
 
 ## 1. 背景与目标
 
@@ -101,3 +101,12 @@ MemorySnapshot {
   - 严格保底：elastic chunk 总数受 `elastic_cap = max_chunks - reserved_chunks_total` 限制，数据池不能占用索引池预留 chunk；池 `max_bytes` 独立校验。
   - 压力等级按已分配（系统实际申请）chunk 比例计算：Normal/Elevated/Critical；`trim()` 只释放 root 空闲 chunk，不触碰含活块的 chunk。
 - 单元测试（`cargo test -p storage --lib memory_manager`，7 passed）：buddy 分裂/合并/对齐/非重叠/金丝雀写入、Index/Data 保底隔离与 elastic cap、池配额/root 扩容/压力/trim、配置与非法请求校验、块 Drop 归还与 manager 生命周期。
+
+## 6. M4 接入进展
+
+- page_pool 已改为 MemoryManager 后端：
+  - 每线程一个 MemoryManager（默认配置：1 MiB chunk / 64 MiB root 上限 / Index 8 MiB、Data 16 MiB 保底）；
+  - PageBuf 包装 PoolBlock，Deref/DerefMut 到 [u8; PAGE_SIZE]，Drop 自动归还 buddy/pool；旧 Box<[u8; PAGE_SIZE]> 调用方改为 PageBuf，并提供 From<[u8; PAGE_SIZE]> / From<Box<[u8; PAGE_SIZE]>> 兼容转换；
+  - page_pool::alloc()/alloc_zeroed() 走 Index 池；新增 alloc_data()/alloc_zeroed_data() 走 Data 池，overflow 数据页缓冲已改用 Data 池；
+  - 新增 manager_snapshot()/pool_stats()/pressure()/try_alloc_for()；StorageEngine::{memory_snapshot,memory_pressure} 暴露当前 shard 线程的池状态。
+- crates/storage/src/memory_manager.rs 的 M1–M3 单元测试保持 7 passed；page_pool 测试覆盖 Index/Data 池归属、按页计入/归还和请求校验。

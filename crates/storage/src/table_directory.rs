@@ -32,7 +32,7 @@ use std::io;
 use std::marker::PhantomData;
 
 use page::{
-    ItemKind, PAGE_HEADER_SIZE, PAGE_SIZE, PageType, Vpid, decode_item, leaf_new, page_check_magic,
+    ItemKind, PAGE_HEADER_SIZE, PageType, Vpid, decode_item, leaf_new, page_check_magic,
     page_init_header, page_set_vpid, page_type,
 };
 
@@ -244,7 +244,7 @@ impl TableDirectory {
         let page = leaf_new();
 
         // 2. 分配 vpid + 写 page (PageWriteBatch 内部)
-        let vpid = pager.create(Box::new(page)).await?;
+        let vpid = pager.create(crate::page_pool::PageBuf::from_array(page)).await?;
 
         // 3. 返回 (不存 Pager 引用)
         Ok(Self {
@@ -305,7 +305,7 @@ impl TableDirectory {
         }
 
         // 2. 分配新 vpid 作为 table BTree root
-        let table_root_vpid = pager.create(Box::new(leaf_new())).await?;
+        let table_root_vpid = pager.create(crate::page_pool::PageBuf::from_array(leaf_new())).await?;
 
         // 3. 走 btree_insert 插入 (name, root_vpid.to_le_bytes())
         //    可能触发 split + 多层 BTree 创建
@@ -341,7 +341,7 @@ impl TableDirectory {
         if self.get_table_entry(pager, name).await?.is_some() {
             return Err(TableDirError::AlreadyExists(name.to_string()));
         }
-        let table_root_vpid = pager.create(Box::new(leaf_new())).await?;
+        let table_root_vpid = pager.create(crate::page_pool::PageBuf::from_array(leaf_new())).await?;
         let entry = TableEntry::segment(table_root_vpid, page_size);
         if let Some(new_root) = btree_insert(
             pager,
@@ -515,7 +515,7 @@ impl std::fmt::Debug for TableDirectory {
 /// 也能用. 这里暴露 `empty_leaf_with_vpid` 主要是给 create_table 的"空 table BTree"
 /// 一个明确接口 (page_type = Leaf, 含 page header).
 #[allow(dead_code)]
-fn empty_leaf_with_vpid(vpid: Vpid) -> Box<[u8; PAGE_SIZE]> {
+fn empty_leaf_with_vpid(vpid: Vpid) -> crate::page_pool::PageBuf {
     let mut page = crate::page_pool::alloc_zeroed();
     page_init_header(&mut page, PageType::Leaf);
     page_set_vpid(&mut page[..], vpid);

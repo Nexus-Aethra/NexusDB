@@ -1,68 +1,68 @@
-//! Page buffer pool: thread-local Box<[u8; PAGE_SIZE]> pool + T18b RegisteredBufPool.
+//! Page buffer pool backed by the flexible MemoryManager (buddy root pool +
+//! Index/Data logical pools).
 //!
-//! **目的**: 减少 heap alloc/free 次数, 降低分配器开销.
-//!
-//! **设计**:
-//! - thread-local: 每个 shard 线程独立 pool, 无锁
-//! - 固定容量: POOL_CAPACITY = 16
-//! - 用完自动释放 (drop 时归还 pool, pool 满就 drop)
-//!
-//! ## T18b: RegisteredBufPool
-//!
-//! - 注册 chunk 大小 (1MB) buffer 到 io_uring, 消除 1MB alloc/free 和 SQE memcpy.
-//! - 每个 IoUringBackend 持有一个 `RegisteredBufPool`.
-//! - 注册时分配 buffer 并调用 `register_buffers`, 归还时不 unregister.
-//!
-//! **使用**:
-//! ```ignore
-//! let mut buf = page_pool::alloc();
-//! // ... 用 buf ...
-//! // buf drop 时自动归还
-//! ```
+//! - Each page buffer is a 16 KiB block allocated from the thread-local
+//!   MemoryManager: Index pool by default, Data pool via alloc_data().
+//! - Drop returns blocks to the manager (buddy coalescing + elastic chunk
+//!   return); no separate thread-local free list is kept.
+//! - T18b RegisteredBufPool (1 MiB io_uring buffers) is separate and kept below.
 
-use std::cell::RefCell;
+use std::ops::{Deref, DerefMut};
 #[cfg(target_os = "linux")]
 use std::io;
-use std::ops::{Deref, DerefMut};
 
+pub use crate::memory_manager::{
+    MemoryConfig, MemoryError, MemoryPressure, MemorySnapshot, PoolKind, PoolStats,
+};
+use crate::memory_manager::{MemoryManager, PoolBlock};
+use crate::types::PAGE_SIZE;
 #[cfg(target_os = "linux")]
 use crate::types::CHUNK_SIZE;
-use crate::types::PAGE_SIZE;
-
-/// Pool 容量 (16 page = 256KB per thread).
-const POOL_CAPACITY: usize = 16;
 
 thread_local! {
-    static PAGE_POOL: RefCell<Vec<Box<[u8; PAGE_SIZE]>>> =
-        const { RefCell::new(Vec::new()) };
+    static PAGE_MANAGER: MemoryManager =
+        MemoryManager::new(MemoryConfig::default()).expect("default page memory manager config");
 }
 
-/// RAII page buffer: drop 时自动归还 pool.
+/// RAII page buffer allocated from a MemoryManager pool.
 pub struct PageBuf {
-    inner: Option<Box<[u8; PAGE_SIZE]>>,
+    block: PoolBlock,
 }
 
 impl PageBuf {
     pub fn new() -> Self {
-        Self {
-            inner: Some(alloc()),
-        }
+        Self::alloc_from(PoolKind::Index)
     }
 
-    pub fn from_boxed(b: Box<[u8; PAGE_SIZE]>) -> Self {
-        Self { inner: Some(b) }
+    pub fn new_data() -> Self {
+        Self::alloc_from(PoolKind::Data)
     }
 
-    pub fn into_inner(mut self) -> Box<[u8; PAGE_SIZE]> {
-        self.inner.take().expect("inner is always Some")
+    fn alloc_from(pool: PoolKind) -> Self {
+        let block = PAGE_MANAGER.with(|mgr| {
+            mgr.alloc(pool, PAGE_SIZE)
+                .expect("page buffer allocation failed (memory pool exhausted)")
+        });
+        Self { block }
+    }
+
+    /// Build a page buffer with copied initial contents (allocates from Index pool).
+    pub fn from_array(data: [u8; PAGE_SIZE]) -> Self {
+        let mut buf = Self::new();
+        buf.as_bytes_mut().copy_from_slice(&data);
+        buf
+    }
+
+    pub fn pool(&self) -> PoolKind {
+        self.block.pool()
     }
 
     pub fn as_bytes(&self) -> &[u8; PAGE_SIZE] {
-        self.inner.as_ref().expect("inner is always Some")
+        unsafe { &*(self.block.as_slice().as_ptr() as *const [u8; PAGE_SIZE]) }
     }
 
     pub fn as_bytes_mut(&mut self) -> &mut [u8; PAGE_SIZE] {
-        self.inner.as_mut().expect("inner is always Some")
+        unsafe { &mut *(self.block.as_mut_slice().as_mut_ptr() as *mut [u8; PAGE_SIZE]) }
     }
 }
 
@@ -75,70 +75,93 @@ impl Default for PageBuf {
 impl Deref for PageBuf {
     type Target = [u8; PAGE_SIZE];
     fn deref(&self) -> &Self::Target {
-        self.inner.as_ref().expect("inner is always Some")
+        self.as_bytes()
     }
 }
 
 impl DerefMut for PageBuf {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.inner.as_mut().expect("inner is always Some")
+        self.as_bytes_mut()
     }
 }
 
-impl Drop for PageBuf {
-    fn drop(&mut self) {
-        if let Some(b) = self.inner.take() {
-            recycle(b);
-        }
+impl From<[u8; PAGE_SIZE]> for PageBuf {
+    fn from(data: [u8; PAGE_SIZE]) -> Self {
+        Self::from_array(data)
     }
 }
 
-/// 从 pool 拿一个 page buffer. pool 空时分配新的.
-///
-/// ⭐ 免清零: 返回的 buffer 是 **未初始化/旧内容** (buffer 语义, 调用方
-/// 必须全量覆盖后再读 — pager.read 的所有路径都是先 copy_from_slice 整页).
-/// 之前 `Box::new([0u8; PAGE_SIZE])` 每次 miss 白付 16KB memset.
-pub fn alloc() -> Box<[u8; PAGE_SIZE]> {
-    PAGE_POOL.with(|pool| {
-        let mut p = pool.borrow_mut();
-        if let Some(buf) = p.pop() {
-            buf
-        } else {
-            // SAFETY: [u8; N] 任意位模式合法 (u8 无无效值), 语义上等价
-            // "内容未定义的缓冲区". 调用方契约: 写满后才读.
-            unsafe { Box::<[u8; PAGE_SIZE]>::new_uninit().assume_init() }
-        }
-    })
+impl From<Box<[u8; PAGE_SIZE]>> for PageBuf {
+    fn from(data: Box<[u8; PAGE_SIZE]>) -> Self {
+        let mut buf = Self::new();
+        buf.as_bytes_mut().copy_from_slice(&data[..]);
+        buf
+    }
 }
 
-/// 与 `alloc` 相同但保证全零 (少数需要零初始化语义的 caller 用).
-pub fn alloc_zeroed() -> Box<[u8; PAGE_SIZE]> {
+impl std::fmt::Debug for PageBuf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PageBuf")
+            .field("pool", &self.pool())
+            .field("len", &PAGE_SIZE)
+            .finish()
+    }
+}
+
+/// Allocate an Index-pool page buffer (old default API).
+pub fn alloc() -> PageBuf {
+    PageBuf::new()
+}
+
+/// Allocate a Data-pool page buffer.
+pub fn alloc_data() -> PageBuf {
+    PageBuf::new_data()
+}
+
+/// Allocate an Index-pool page buffer and zero it.
+pub fn alloc_zeroed() -> PageBuf {
     let mut b = alloc();
-    b.fill(0);
+    b.as_bytes_mut().fill(0);
     b
 }
 
-/// 归还 buffer 到 pool. pool 满时直接 drop.
-pub fn recycle(buf: Box<[u8; PAGE_SIZE]>) {
-    PAGE_POOL.with(|pool| {
-        let mut p = pool.borrow_mut();
-        if p.len() < POOL_CAPACITY {
-            p.push(buf);
-        }
-        // pool 满了就让它 drop
-    });
+/// Allocate a Data-pool page buffer and zero it.
+pub fn alloc_zeroed_data() -> PageBuf {
+    let mut b = alloc_data();
+    b.as_bytes_mut().fill(0);
+    b
 }
 
-/// 清除当前线程的 pool (测试 helper / 内存紧张时用).
+/// Kept for call-site compatibility: PageBuf Drop already returns the block.
+pub fn recycle(buf: PageBuf) {
+    drop(buf);
+}
+
+/// Release root free-list chunks back to the system allocator.
 pub fn clear() {
-    PAGE_POOL.with(|pool| {
-        pool.borrow_mut().clear();
+    PAGE_MANAGER.with(|mgr| {
+        let _ = mgr.trim();
     });
 }
 
-/// 当前 pool 大小 (测试用).
-pub fn pool_len() -> usize {
-    PAGE_POOL.with(|pool| pool.borrow().len())
+/// Current thread page manager snapshot.
+pub fn manager_snapshot() -> MemorySnapshot {
+    PAGE_MANAGER.with(|mgr| mgr.snapshot())
+}
+
+/// Current thread page manager pool stats.
+pub fn pool_stats(pool: PoolKind) -> PoolStats {
+    PAGE_MANAGER.with(|mgr| mgr.stats(pool))
+}
+
+/// Current thread page manager pressure level.
+pub fn pressure() -> MemoryPressure {
+    PAGE_MANAGER.with(|mgr| mgr.pressure())
+}
+
+/// Try to allocate a page buffer from a specific pool without panicking.
+pub fn try_alloc_for(pool: PoolKind, bytes: usize) -> Result<PoolBlock, MemoryError> {
+    PAGE_MANAGER.with(|mgr| mgr.alloc(pool, bytes))
 }
 
 // =====================================================================
@@ -259,33 +282,44 @@ mod tests {
         let buf = alloc_zeroed();
         assert_eq!(buf.len(), PAGE_SIZE);
         assert!(buf.iter().all(|&b| b == 0));
+        assert_eq!(buf.pool(), PoolKind::Index);
     }
 
     #[test]
-    fn recycle_then_alloc_reuses() {
-        clear();
-        let buf1 = alloc();
-        let ptr = buf1.as_ptr();
-        recycle(buf1);
-        assert_eq!(pool_len(), 1);
-
-        let buf2 = alloc();
-        assert_eq!(pool_len(), 0);
-        assert_eq!(buf2.as_ptr(), ptr, "recycled buffer should be reused");
+    fn alloc_data_uses_data_pool() {
+        let before_data = pool_stats(PoolKind::Data).used_bytes;
+        let before_index = pool_stats(PoolKind::Index).used_bytes;
+        let buf = alloc_data();
+        assert_eq!(buf.pool(), PoolKind::Data);
+        assert_eq!(pool_stats(PoolKind::Data).used_bytes, before_data + PAGE_SIZE);
+        assert_eq!(pool_stats(PoolKind::Index).used_bytes, before_index);
+        drop(buf);
+        assert_eq!(pool_stats(PoolKind::Data).used_bytes, before_data);
     }
 
     #[test]
-    fn pool_capacity_limit() {
+    fn allocations_are_tracked_and_returned_on_drop() {
         clear();
+        let before = pool_stats(PoolKind::Index).used_bytes;
         let mut bufs = Vec::new();
-        for _ in 0..POOL_CAPACITY + 5 {
+        for _ in 0..4 {
             bufs.push(alloc());
         }
-        for buf in bufs {
-            recycle(buf);
-        }
-        assert_eq!(pool_len(), POOL_CAPACITY);
-        clear();
+        assert_eq!(pool_stats(PoolKind::Index).used_bytes, before + 4 * PAGE_SIZE);
+        bufs[0].as_bytes_mut()[0] = 0xAA;
+        assert_eq!(bufs[0][0], 0xAA);
+        drop(bufs);
+        assert_eq!(pool_stats(PoolKind::Index).used_bytes, before);
+    }
+
+    #[test]
+    fn try_alloc_for_validates_request() {
+        let ok = try_alloc_for(PoolKind::Index, PAGE_SIZE).unwrap();
+        assert_eq!(ok.len(), PAGE_SIZE);
+        assert!(matches!(
+            try_alloc_for(PoolKind::Index, 0),
+            Err(MemoryError::InvalidRequest { .. })
+        ));
     }
 
     // =====================================================================

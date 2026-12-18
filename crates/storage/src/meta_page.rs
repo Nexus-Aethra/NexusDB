@@ -98,7 +98,7 @@ pub struct MetaPage {
     /// ⭐ T12.14 db name ↔ DbId 双向映射, 持久化到 page 头部 [40..104]
     pub resolver: DbNameResolver,
     /// 底层 page 字节副本 (用于 flush 序列化)
-    page_buf: Box<[u8; PAGE_SIZE]>,
+    page_buf: crate::page_pool::PageBuf,
 }
 
 impl MetaPage {
@@ -211,8 +211,8 @@ impl MetaPage {
     /// 然后把 `dbs` 全部 insert 进去. db 数量少时性能可接受.
     ///
     /// ⭐ T12.14: 头部 [40..104] 写 resolver 序列化段.
-    pub fn flush(&self) -> Box<[u8; PAGE_SIZE]> {
-        let mut page = Box::new(leaf_new_with_vpid(META_VPID));
+    pub fn flush(&self) -> crate::page_pool::PageBuf {
+        let mut page = crate::page_pool::PageBuf::from_array(leaf_new_with_vpid(META_VPID));
         // 写 resolver 段 [PAGE_HEADER_SIZE..PAGE_HEADER_SIZE+RESOLVER_HEADER_SIZE]
         let resolver_bytes = self.resolver.serialize();
         page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + RESOLVER_HEADER_SIZE]

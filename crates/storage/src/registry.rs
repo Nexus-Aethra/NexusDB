@@ -717,7 +717,7 @@ pub async fn table_put_many(
 ) -> Result<Option<Vpid>, RegistryError> {
     use crate::btree::{LeafGuide, travel_to_leaf_guided};
     use crate::overflow;
-    use page::{PAGE_SIZE, leaf_get_with, leaf_insert, leaf_update, leaf_update_with};
+    use page::{leaf_get_with, leaf_insert, leaf_update, leaf_update_with};
 
     if pairs.is_empty() {
         return Ok(None);
@@ -729,7 +729,7 @@ pub async fn table_put_many(
     let mut root_changed = false;
 
     // 当前累积 leaf: (guide, bytes, dirty)
-    let mut cur: Option<(LeafGuide, Box<[u8; PAGE_SIZE]>, bool)> = None;
+    let mut cur: Option<(LeafGuide, crate::page_pool::PageBuf, bool)> = None;
     // 本 leaf 提交成功后待释放的旧链 / 失败时待回滚的新链
     let mut pending_free_old: Vec<[u8; overflow::DESCRIPTOR_LEN]> = Vec::new();
     let mut uncommitted_new: Vec<[u8; overflow::DESCRIPTOR_LEN]> = Vec::new();
@@ -737,7 +737,7 @@ pub async fn table_put_many(
     // 提交当前累积 leaf. Ok → 释放旧链; Err → 回滚新链.
     async fn flush_cur(
         pager: &mut Pager,
-        cur: &mut Option<(LeafGuide, Box<[u8; PAGE_SIZE]>, bool)>,
+        cur: &mut Option<(LeafGuide, crate::page_pool::PageBuf, bool)>,
         pending_free_old: &mut Vec<[u8; overflow::DESCRIPTOR_LEN]>,
         uncommitted_new: &mut Vec<[u8; overflow::DESCRIPTOR_LEN]>,
     ) -> Result<(), RegistryError> {

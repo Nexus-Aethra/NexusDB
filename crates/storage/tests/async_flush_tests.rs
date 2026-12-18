@@ -41,7 +41,7 @@ async fn fill_until_backlog(pager: &mut Pager, target: usize, max_creates: usize
         if pager.flush_backlog() >= target {
             return;
         }
-        let page = Box::new([0xABu8; PAGE_SIZE]);
+        let page = storage::page_pool::PageBuf::from_array([0xABu8; PAGE_SIZE]);
         pager.create(page).await.unwrap();
     }
     panic!(
@@ -130,7 +130,7 @@ fn stale_snapshot_not_inserted_into_chunk_list() {
         // 1. 写足够多的页触发多个 chunk swap + 周期刷盘
         let mut all_vpids = Vec::new();
         for _ in 0..256 {
-            let page = Box::new([0xABu8; PAGE_SIZE]);
+            let page = storage::page_pool::PageBuf::from_array([0xABu8; PAGE_SIZE]);
             let vpid = pager.create(page).await.unwrap();
             all_vpids.push(vpid);
         }
@@ -151,7 +151,7 @@ fn stale_snapshot_not_inserted_into_chunk_list() {
         // 4. 继续写页: 填充活跃 chunk 直到它满并 swap → 新快照入 pending
         //    这模拟了 "协程写盘期间 shard 继续处理写入" 的场景
         for _ in 0..128 {
-            let page = Box::new([0xCDu8; PAGE_SIZE]);
+            let page = storage::page_pool::PageBuf::from_array([0xCDu8; PAGE_SIZE]);
             let vpid = pager.create(page).await.unwrap();
             all_vpids.push(vpid);
         }
@@ -205,7 +205,7 @@ fn backpressure_degrades_to_sync_write() {
         let cache_before = pager.chunk_cache_len();
         let mut synced = false;
         for _ in 0..300 {
-            let page = Box::new([0xCDu8; PAGE_SIZE]);
+            let page = storage::page_pool::PageBuf::from_array([0xCDu8; PAGE_SIZE]);
             pager.create(page).await.unwrap();
             if pager.chunk_cache_len() > cache_before {
                 synced = true;
