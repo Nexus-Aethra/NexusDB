@@ -234,8 +234,7 @@ impl ChunkLiveness {
         let start = file_id as usize * CHUNKS_PER_BLOCK;
         let end = (start + CHUNKS_PER_BLOCK).min(self.live.len());
         let mut best: Option<(PageKey, u16)> = None;
-        for idx in start..end {
-            let l = self.live[idx];
+        for (idx, &l) in self.live.iter().enumerate().take(end).skip(start) {
             if l == 0 {
                 continue;
             }

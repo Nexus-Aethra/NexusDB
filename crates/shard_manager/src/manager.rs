@@ -1017,7 +1017,7 @@ impl ShardManager {
 
         // 2. Prepare 阶段: 向所有 shard 发送 PrepareCreateDb
         let mut results: Vec<ShardResponse> = Vec::with_capacity(num_shards);
-        for i in 0..num_shards {
+        for shard in self.shards.iter().take(num_shards) {
             let (tx, fut) = PendingReply::new();
             let req = ShardRequest::PrepareCreateDb {
                 db: db.to_string(),
@@ -1025,7 +1025,7 @@ impl ShardManager {
                 txn_id,
                 reply: tx,
             };
-            self.shards[i].inbox.push_spin(req);
+            shard.inbox.push_spin(req);
             results.push(block_on_v2(fut));
         }
 
@@ -1060,14 +1060,14 @@ impl ShardManager {
             // 旧实现 `if block_on_v2(fut).is_ok()` 吞掉失败后仍返回 Ok,
             // 客户端以为建库成功, 实际可能只有部分 shard 提交 (不一致状态).
             let mut commit_failed: Option<(usize, String)> = None;
-            for i in 0..num_shards {
+            for (i, shard) in self.shards.iter().take(num_shards).enumerate() {
                 let (tx, fut) = PendingReply::new();
                 let req = ShardRequest::CommitCreateDb {
                     db: db.to_string(),
                     txn_id,
                     reply: tx,
                 };
-                self.shards[i].inbox.push_spin(req);
+                shard.inbox.push_spin(req);
                 match block_on_v2(fut) {
                     Ok(_) => {
                         self.coordinator.lock().unwrap().on_commit_ack(txn_id, i);
@@ -1160,7 +1160,7 @@ impl ShardManager {
         );
 
         let mut results: Vec<ShardResponse> = Vec::with_capacity(num_shards);
-        for i in 0..num_shards {
+        for shard in self.shards.iter().take(num_shards) {
             let (tx, fut) = PendingReply::new();
             let req = ShardRequest::PrepareCreateTable {
                 db: db.to_string(),
@@ -1170,7 +1170,7 @@ impl ShardManager {
                 txn_id,
                 reply: tx,
             };
-            self.shards[i].inbox.push_spin(req);
+            shard.inbox.push_spin(req);
             results.push(block_on_v2(fut));
         }
 
@@ -1200,7 +1200,7 @@ impl ShardManager {
 
         if all_ok {
             let mut commit_failed: Option<(usize, String)> = None;
-            for i in 0..num_shards {
+            for (i, shard) in self.shards.iter().take(num_shards).enumerate() {
                 let (tx, fut) = PendingReply::new();
                 let req = ShardRequest::CommitCreateTable {
                     db: db.to_string(),
@@ -1208,7 +1208,7 @@ impl ShardManager {
                     txn_id,
                     reply: tx,
                 };
-                self.shards[i].inbox.push_spin(req);
+                shard.inbox.push_spin(req);
                 // ⭐ 审计新 P1-13: commit 失败显式报错 (勿静默 Ok)
                 match block_on_v2(fut) {
                     Ok(_) => {
@@ -1288,7 +1288,7 @@ impl ShardManager {
 
         // Prepare 阶段: 并发发给所有 shard
         let mut prepare_futs: Vec<BoxedShardFuture> = Vec::with_capacity(num_shards);
-        for i in 0..num_shards {
+        for shard in self.shards.iter().take(num_shards) {
             let (tx, fut) = PendingReply::new();
             let req = ShardRequest::PrepareCreateDb {
                 db: db.to_string(),
@@ -1296,7 +1296,7 @@ impl ShardManager {
                 txn_id,
                 reply: tx,
             };
-            self.shards[i].inbox.push_spin(req);
+            shard.inbox.push_spin(req);
             let f: BoxedShardFuture = Box::pin(fut);
             prepare_futs.push(f);
         }
@@ -1338,14 +1338,14 @@ impl ShardManager {
         if all_ok {
             // Commit 阶段: 同样并发
             let mut commit_futs: Vec<BoxedShardFuture> = Vec::with_capacity(num_shards);
-            for i in 0..num_shards {
+            for shard in self.shards.iter().take(num_shards) {
                 let (tx, fut) = PendingReply::new();
                 let req = ShardRequest::CommitCreateDb {
                     db: db.to_string(),
                     txn_id,
                     reply: tx,
                 };
-                self.shards[i].inbox.push_spin(req);
+                shard.inbox.push_spin(req);
                 let f: BoxedShardFuture = Box::pin(fut);
                 commit_futs.push(f);
             }
@@ -1430,7 +1430,7 @@ impl ShardManager {
         );
 
         let mut prepare_futs: Vec<BoxedShardFuture> = Vec::with_capacity(num_shards);
-        for i in 0..num_shards {
+        for shard in self.shards.iter().take(num_shards) {
             let (tx, fut) = PendingReply::new();
             let req = ShardRequest::PrepareCreateTable {
                 db: db.to_string(),
@@ -1440,7 +1440,7 @@ impl ShardManager {
                 txn_id,
                 reply: tx,
             };
-            self.shards[i].inbox.push_spin(req);
+            shard.inbox.push_spin(req);
             let f: BoxedShardFuture = Box::pin(fut);
             prepare_futs.push(f);
         }
@@ -1478,7 +1478,7 @@ impl ShardManager {
 
         if all_ok {
             let mut commit_futs: Vec<BoxedShardFuture> = Vec::with_capacity(num_shards);
-            for i in 0..num_shards {
+            for shard in self.shards.iter().take(num_shards) {
                 let (tx, fut) = PendingReply::new();
                 let req = ShardRequest::CommitCreateTable {
                     db: db.to_string(),
@@ -1486,7 +1486,7 @@ impl ShardManager {
                     txn_id,
                     reply: tx,
                 };
-                self.shards[i].inbox.push_spin(req);
+                shard.inbox.push_spin(req);
                 commit_futs.push(Box::pin(fut));
             }
             let mut commit_failed: Option<(usize, String)> = None;

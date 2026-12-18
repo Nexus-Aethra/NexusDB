@@ -665,8 +665,8 @@ pub(crate) fn sql_join_resolve_on(
         return sql_join_resolve(ctx, qc);
     }
     let mut found: Option<(usize, u16)> = None;
-    for ti in 0..rt {
-        let sc = ctx.tables[ti].schema.as_ref().expect("schema ready");
+    for (ti, table) in ctx.tables.iter().enumerate().take(rt) {
+        let sc = table.schema.as_ref().expect("schema ready");
         if let Some(i) = sc.col_by_name(&qc.col) {
             found = Some((ti, i));
         }
