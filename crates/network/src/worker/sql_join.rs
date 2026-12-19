@@ -957,6 +957,9 @@ pub(crate) fn sql_join_broadcast(
                 continue;
             }
             let ty = schema.columns[cidx as usize].ty;
+            if matches!(ty, ColType::Decimal { .. }) {
+                continue;
+            }
             let op = match cond.op {
                 CmpOp::Eq => shard_manager::PredOp::Eq,
                 CmpOp::Ne => shard_manager::PredOp::Ne,

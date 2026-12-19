@@ -244,10 +244,36 @@ impl StorageEngine {
         values: &[ColValue],
         old_ivals: &Option<Vec<(u32, Option<Vec<u8>>)>>,
     ) -> Result<(), RegistryError> {
+        self.check_unique_with_released(
+            db,
+            table,
+            schema,
+            pk,
+            values,
+            old_ivals,
+            &std::collections::HashSet::new(),
+        )
+        .await
+    }
+
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    async fn check_unique_with_released(
+        &mut self,
+        db: &str,
+        table: &str,
+        schema: &crate::schema::TableSchema,
+        pk: &[u8],
+        values: &[ColValue],
+        old_ivals: &Option<Vec<(u32, Option<Vec<u8>>)>>,
+        released: &std::collections::HashSet<(u32, Vec<u8>)>,
+    ) -> Result<(), RegistryError> {
         for idx in schema.indexes.iter().filter(|i| i.unique) {
             let Some(nv) = index_vals_bytes(schema, idx, values) else {
                 continue;
             };
+            if released.contains(&(idx.iid, nv.clone())) {
+                continue;
+            }
             // 值未变 (同 pk 覆盖) 不必探测
             let unchanged = old_ivals
                 .as_ref()
@@ -298,6 +324,30 @@ impl StorageEngine {
         pk: &[u8],
         values: &[ColValue],
     ) -> Result<(), RegistryError> {
+        self.row_put_check_inner(db, table, pk, values, &std::collections::HashSet::new())
+            .await
+    }
+
+    pub async fn row_put_check_with_released(
+        &mut self,
+        db: &str,
+        table: &str,
+        pk: &[u8],
+        values: &[ColValue],
+        released: &std::collections::HashSet<(u32, Vec<u8>)>,
+    ) -> Result<(), RegistryError> {
+        self.row_put_check_inner(db, table, pk, values, released)
+            .await
+    }
+
+    async fn row_put_check_inner(
+        &mut self,
+        db: &str,
+        table: &str,
+        pk: &[u8],
+        values: &[ColValue],
+        released: &std::collections::HashSet<(u32, Vec<u8>)>,
+    ) -> Result<(), RegistryError> {
         let schema = self
             .get_schema(db, table)
             .await?
@@ -312,7 +362,7 @@ impl StorageEngine {
             Some(_) => return Err(RegistryError::WrongType),
             None => None,
         };
-        self.check_unique(db, table, &schema, pk, values, &old_ivals)
+        self.check_unique_with_released(db, table, &schema, pk, values, &old_ivals, released)
             .await
     }
 

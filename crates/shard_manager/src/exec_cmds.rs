@@ -405,6 +405,37 @@ pub(crate) fn exec_index_scan(
     }
 }
 
+async fn load_precheck_row(
+    e: &mut StorageEngine,
+    schema: &storage::schema::TableSchema,
+    db: &str,
+    table: &str,
+    pk: &[u8],
+) -> Result<Option<Vec<storage::row::ColValue>>, String> {
+    match block_on_io(e.row_get(db, table, pk)) {
+        Ok(Some(bytes)) => storage::row::decode_row(schema, &bytes)
+            .map(Some)
+            .map_err(|err| err.to_string()),
+        Ok(None) => Ok(None),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+fn row_unique_keys(
+    schema: &storage::schema::TableSchema,
+    values: &[storage::row::ColValue],
+) -> Vec<(u32, Vec<u8>)> {
+    schema
+        .indexes
+        .iter()
+        .filter(|index| index.unique)
+        .filter_map(|index| {
+            storage::sql_rows::index_vals_bytes(schema, index, values)
+                .map(|value| (index.iid, value))
+        })
+        .collect()
+}
+
 /// ⭐ 事务 v1 (F61): COMMIT 原子批 — 先验后写.
 ///
 /// 1. 全部 op 的表 ensure_table (惰性建表)
@@ -559,37 +590,93 @@ pub(crate) fn exec_txn_apply(
         }
     }
     // --- 顺序应用前预检 ---
-    // fallback 路径按操作顺序维护逻辑存在性，允许 DELETE→INSERT / INSERT→DELETE→INSERT。
-    let mut logical_exists: std::collections::HashMap<(String, String, Vec<u8>), bool> =
+    // fallback 按操作顺序模拟行状态与 UNIQUE 键释放/认领，保证错误在写盘前暴露。
+    type RowKey = (String, String, Vec<u8>);
+    type UniqueKey = (String, String, u32, Vec<u8>);
+    type TableKey = (String, String);
+    type ReleasedUniqueKeys =
+        std::collections::HashMap<TableKey, std::collections::HashSet<(u32, Vec<u8>)>>;
+    let mut row_state: std::collections::HashMap<RowKey, Option<Vec<storage::row::ColValue>>> =
+        std::collections::HashMap::new();
+    let mut released: ReleasedUniqueKeys = std::collections::HashMap::new();
+    let mut claimed: std::collections::HashMap<UniqueKey, Vec<u8>> =
         std::collections::HashMap::new();
     for op in &ops {
-        let (db, table, key) = op.locator();
-        let row_key = (db.to_string(), table.to_string(), key.to_vec());
-        match op {
-            BatchOp::RowInsert { .. } => {
-                let exists = match logical_exists.get(&row_key) {
-                    Some(exists) => *exists,
-                    None => match block_on_io(e.row_get(db, table, key)) {
-                        Ok(value) => value.is_some(),
-                        Err(err) => return BatchResult::Error(err.to_string()),
-                    },
+        let (db, table, pk) = op.locator();
+        let row_key = (db.to_string(), table.to_string(), pk.to_vec());
+        let schema = match block_on_io(e.get_schema(db, table)) {
+            Ok(Some(schema)) => schema,
+            Ok(None) => return BatchResult::Error(format!("table {db}.{table} has no schema")),
+            Err(err) => return BatchResult::Error(err.to_string()),
+        };
+        let old_values = match row_state.get(&row_key) {
+            Some(values) => values.clone(),
+            None => {
+                let values = match block_on_io(load_precheck_row(e, &schema, db, table, pk)) {
+                    Ok(values) => values,
+                    Err(err) => return BatchResult::Error(err),
                 };
-                if exists {
-                    return BatchResult::Error("duplicate primary key".into());
+                row_state.insert(row_key.clone(), values.clone());
+                values
+            }
+        };
+        if let Some(values) = &old_values {
+            let table_released = released
+                .entry((db.to_string(), table.to_string()))
+                .or_default();
+            for key in row_unique_keys(&schema, values) {
+                table_released.insert(key);
+            }
+        }
+        let new_values = match op {
+            BatchOp::RowPut { values, .. } | BatchOp::RowInsert { values, .. } => {
+                Some(values.clone())
+            }
+            BatchOp::RowUpdate { sets, .. } => old_values.as_ref().map(|values| {
+                let mut values = values.clone();
+                for (index, set) in sets {
+                    let value = match set {
+                        storage::row::SetVal::Val(value) => value.clone(),
+                        storage::row::SetVal::Expr(expression) => {
+                            storage::row::eval_row_expr(expression, &values)
+                        }
+                    };
+                    if let Some(slot) = values.get_mut(*index as usize) {
+                        *slot = value;
+                    }
                 }
-                logical_exists.insert(row_key, true);
+                values
+            }),
+            BatchOp::RowDelete { .. } => None,
+            _ => continue,
+        };
+        if matches!(op, BatchOp::RowInsert { .. }) && old_values.is_some() {
+            return BatchResult::Error("duplicate primary key".into());
+        }
+        if let Some(values) = new_values {
+            let table_released = released
+                .entry((db.to_string(), table.to_string()))
+                .or_default();
+            if let Err(err) =
+                block_on_io(e.row_put_check_with_released(db, table, pk, &values, table_released))
+            {
+                return BatchResult::Error(err.to_string());
             }
-            BatchOp::RowDelete { .. } => {
-                logical_exists.insert(row_key, false);
+            for (iid, value) in row_unique_keys(&schema, &values) {
+                let key = (db.to_string(), table.to_string(), iid, value);
+                if let Some(previous) = claimed.insert(key, pk.to_vec())
+                    && previous != pk
+                {
+                    return BatchResult::Error(
+                        "duplicate key on unique column (within transaction)".into(),
+                    );
+                }
             }
-            BatchOp::RowPut { .. } | BatchOp::RowPatchUpsert { .. } => {
-                logical_exists.insert(row_key, true);
-            }
-            _ => {}
+            row_state.insert(row_key, Some(values));
+        } else {
+            row_state.insert(row_key, None);
         }
     }
-    // fallback 无法在预检阶段模拟批内 DELETE/UPDATE 释放的 UNIQUE 键；
-    // 顺序应用时由 row_put/row_update 基于当时逻辑状态逐把校验，避免误拒合法复用。
     // --- 应用 ---
     let n = ops.len() as u64;
     for op in ops {
