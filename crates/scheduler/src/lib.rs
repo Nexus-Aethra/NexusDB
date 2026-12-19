@@ -38,7 +38,7 @@ pub use park::{
 pub use pool::{POOL_SIZE, Pool};
 pub use ready::{ReadyQueueHandle, new_handle as new_ready_queue};
 pub use scheduler::current_task_id;
-pub use scheduler::{SchedHandle, Scheduler, with_current};
+pub use scheduler::{SchedHandle, Scheduler, TASK_QUEUE_CAPACITY, with_current};
 pub use task::{JoinError, JoinHandle, spawn, spawn_on, spawn_on_low};
 pub use yield_now::yield_now;
 

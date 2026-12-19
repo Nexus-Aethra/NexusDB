@@ -208,6 +208,21 @@ pub(crate) fn sql_run_agg_select(
     let table_arc: std::sync::Arc<str> = std::sync::Arc::from(table.as_str());
     for sid in 0..num_shards {
         let op = match &plan {
+            // 主键区间不是 schema.indexes 中的二级索引 (iid 无意义): 走
+            // ScanFilteredRows + pk index_hint, 按主键 B+Tree 区间回完整行.
+            Ok(SqlPlan::Index {
+                pk: true, lo, hi, ..
+            }) => BatchOp::ScanFilteredRows {
+                db: db.clone(),
+                table: table_arc.clone(),
+                index_hint: Some(shard_manager::IndexHint {
+                    iid: 0,
+                    lo: lo.clone(),
+                    hi: hi.clone(),
+                    pk: true,
+                }),
+                limit: 0,
+            },
             Ok(SqlPlan::Index { iid, lo, hi, .. }) => BatchOp::IndexScan {
                 db: db.clone(),
                 table: table_arc.clone(),
@@ -813,18 +828,36 @@ pub(crate) fn materialize_agg_groups(
     if spec.group_idx.is_empty() {
         buckets.insert(Vec::new(), (Vec::new(), new_accums(&[])));
     }
+    // 复用组键缓冲: 已有组零分配; 仅新组克隆 key 并保存代表列值 (只存
+    // 输出项对应的 Col 值, 不再整行 clone).
+    let mut key_buf: Vec<u8> = Vec::new();
     for values in &rows {
-        let mut key = Vec::new();
+        key_buf.clear();
         for &gi in &spec.group_idx {
             // 自包含类型标记编码 (只求相等性 + 确定序; 代表值另存)
-            encode_col_key_into(&mut key, &values[gi as usize]);
+            encode_col_key_into(&mut key_buf, &values[gi as usize]);
         }
-        if !buckets.contains_key(&key) && buckets.len() >= AGG_MAX_GROUPS {
-            return Err("too many groups (limit 65536)".into());
-        }
-        let entry = buckets
-            .entry(key)
-            .or_insert_with(|| (values.clone(), new_accums(values)));
+        let entry = match buckets.get_mut(&key_buf) {
+            Some(entry) => entry,
+            None => {
+                if buckets.len() >= AGG_MAX_GROUPS {
+                    return Err("too many groups (limit 65536)".into());
+                }
+                let rep: Vec<ColValue> = spec
+                    .items
+                    .iter()
+                    .map(|it| match &it.kind {
+                        AggItemKind::Col(ci) => {
+                            values.get(*ci as usize).cloned().unwrap_or(ColValue::Null)
+                        }
+                        AggItemKind::Agg { .. } => ColValue::Null,
+                    })
+                    .collect();
+                let accums = new_accums(values);
+                buckets.insert(key_buf.clone(), (rep, accums));
+                buckets.get_mut(&key_buf).expect("just inserted")
+            }
+        };
         for (it, acc) in spec.items.iter().zip(entry.1.iter_mut()) {
             if let AggItemKind::Agg { arg, .. } = &it.kind {
                 // ⭐ F78: arg=Some → 逐行求值 (裸列/字面量/算术); None(COUNT(*)) → 常量 1
@@ -843,13 +876,15 @@ pub(crate) fn materialize_agg_groups(
     for (_, (rep, accums)) in buckets {
         let mut row = Vec::with_capacity(spec.items.len());
         let mut accums = accums.into_iter();
+        let mut rep = rep.into_iter();
         for it in &spec.items {
             match &it.kind {
-                AggItemKind::Col(ci) => {
+                AggItemKind::Col(_) => {
                     accums.next(); // 跳过占位累加器
-                    row.push(rep.get(*ci as usize).cloned().unwrap_or(ColValue::Null));
+                    row.push(rep.next().unwrap_or(ColValue::Null));
                 }
                 AggItemKind::Agg { .. } => {
+                    rep.next(); // 跳过代表值占位
                     row.push(accums.next().expect("accum 与 items 同长").finish());
                 }
             }
@@ -882,7 +917,9 @@ pub(crate) fn materialize_agg_groups(
         .iter()
         .map(|it| (it.label.clone(), it.out_ty))
         .collect();
-    Ok((cols, out[start..end].to_vec()))
+    // move 切片: 避免 out[start..end].to_vec() 的二次整行拷贝.
+    let rows: Vec<Vec<ColValue>> = out.into_iter().skip(start).take(end - start).collect();
+    Ok((cols, rows))
 }
 
 /// SELECT 聚合完成渲染: (val, pk) 排序 → 覆盖重建或 decode → 残余过滤
@@ -921,29 +958,49 @@ pub(crate) fn materialize_select_agg(agg: &mut SqlSelectAgg) -> MatResult {
     if !agg.down_proj.is_empty() {
         let n = agg.schema.columns.len();
         let plain = std::mem::take(&mut agg.plain_rows);
-        // 展开全部行为全列 (未下推列 = NULL; down_proj 契约已含过滤/排序/投影所需列)
-        let mut full: Vec<Vec<ColValue>> = plain
-            .iter()
-            .map(|row| {
-                let mut values = vec![ColValue::Null; n];
-                for (k, &ci) in agg.down_proj.iter().enumerate() {
-                    values[ci as usize] = row.get(k).cloned().unwrap_or(ColValue::Null);
-                }
-                values
-            })
-            .collect();
+        // 全列按 schema 序 (常见 SELECT *) → 免 vec![Null; n] 重建, 直接复用 plain;
+        // 其余投影用 move 填槽, 避免逐列 clone.
+        let mut full: Vec<Vec<ColValue>> = if agg.down_proj.len() == n
+            && agg
+                .down_proj
+                .iter()
+                .enumerate()
+                .all(|(k, &ci)| ci as usize == k)
+        {
+            plain
+        } else {
+            plain
+                .into_iter()
+                .map(|row| {
+                    let mut values = vec![ColValue::Null; n];
+                    for (&ci, v) in agg.down_proj.iter().zip(row) {
+                        values[ci as usize] = v;
+                    }
+                    values
+                })
+                .collect()
+        };
         // ⭐ P0-2: 按 pk 排序 — 与 TableScan 全局 (val,pk) 序一致 (无 ORDER 默认 pk 序;
         // LIMIT 无 ORDER 语义 = 全局 pk 序前 N). pk 列由 row_cols 契约保证已下推.
         full.sort_by(|a, b| sql_order_cmp(a, b, &[(agg.schema.pk_col, false)]));
-        // 简单 SELECT (order 空) → early_cut 即 limit+offset
-        let early_cut: Option<usize> = agg.limit.map(|l| (l + agg.offset) as usize);
-        for values in &full {
-            if eval_pred(&agg.schema, values, &agg.conds) {
+        // early_cut 仅在已消排或 order 空时可用; down_proj 分支已按 pk 升序
+        // 排序, 因此 ORDER BY pk ASC 视为已消排. 其余 ORDER BY 必须先收集
+        // 全部行再排序 (与下方 Index/TableScan 路径一致).
+        let pk_order =
+            agg.order.len() == 1 && !agg.order[0].1 && agg.order[0].0 == agg.schema.pk_col;
+        let order_sorted = agg.order.is_empty() || agg.sorted || pk_order;
+        let early_cut: Option<usize> = if agg.count || !order_sorted || agg.agg_spec.is_some() {
+            None
+        } else {
+            agg.limit.map(|l| (l + agg.offset) as usize)
+        };
+        for values in full {
+            if eval_pred(&agg.schema, &values, &agg.conds) {
                 if count_only {
                     counted += 1;
                     continue;
                 }
-                out_rows.push(values.clone());
+                out_rows.push(values);
                 if let Some(cut) = early_cut
                     && out_rows.len() >= cut
                 {
@@ -954,6 +1011,10 @@ pub(crate) fn materialize_select_agg(agg: &mut SqlSelectAgg) -> MatResult {
     } else {
         let mut rows = std::mem::take(&mut agg.rows);
         rows.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        // ⭐ 修复: OR→IndexUnion 分支区间可能重叠 → 同一 (索引值, pk) 条目
+        // 可能从多个分支重复回传. 排序后重复项相邻, 先去重再做残余过滤/
+        // 早停/排序/分页, 保证 ORDER BY/LIMIT/OFFSET 语义与单分支一致.
+        rows.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
         // ⭐ M2b: sorted=true 时行序已按 (val,pk) 索引序排列 (= ORDER BY 序),
         // 残余过滤不破坏相对顺序 → 过滤后取前 limit+offset 即可早停.
         // (未消排的排序必须全量收集后再 sql_order_cmp, 禁用 early_cut.)
@@ -1053,10 +1114,17 @@ pub(crate) fn materialize_select_agg(agg: &mut SqlSelectAgg) -> MatResult {
                     (name, c.ty)
                 })
                 .collect();
-            let proj_rows: Vec<Vec<ColValue>> = out_rows[start..end]
-                .iter()
-                .map(|r| agg.proj.iter().map(|&i| r[i as usize].clone()).collect())
-                .collect();
+            let proj_rows: Vec<Vec<ColValue>> = if agg.proj.len() == agg.schema.columns.len()
+                && agg.proj.iter().enumerate().all(|(k, &i)| i as usize == k)
+            {
+                // 全列投影 (常见 SELECT *): 直接 move 选中行, 免逐列 clone.
+                out_rows.into_iter().skip(start).take(end - start).collect()
+            } else {
+                out_rows[start..end]
+                    .iter()
+                    .map(|r| agg.proj.iter().map(|&i| r[i as usize].clone()).collect())
+                    .collect()
+            };
             (cols, proj_rows)
         };
     Ok((cols, proj_rows))
@@ -1171,5 +1239,155 @@ mod tests {
             sql::SqlValue::Null,
         ))));
         assert!(!eval_having_pred(&row, &pred));
+    }
+
+    #[test]
+    fn down_proj_permuted_columns_reconstructs_full_row() {
+        let schema = two_col_schema();
+        let mut agg = agg_with_plain_rows(schema.clone(), 3, false);
+        // 下推列序与 schema 序不同: [v, id] → worker 重建为 [id, v]
+        agg.down_proj = vec![1, 0];
+        agg.plain_rows = (0..3)
+            .map(|i| vec![ColValue::I64(100), ColValue::I64(i)])
+            .collect();
+        agg.conds = Pred::Leaf(Cond {
+            col: "v".into(),
+            op: sql::CmpOp::Eq,
+            val: sql::SqlValue::Int(100),
+            set: vec![],
+            is_null_check: false,
+        });
+        agg.order = Vec::new();
+        let (cols, rows) = materialize_select_agg(&mut agg).expect("materialize");
+        assert_eq!(cols.len(), 2);
+        assert_eq!(
+            rows,
+            vec![
+                vec![ColValue::I64(0), ColValue::I64(100)],
+                vec![ColValue::I64(1), ColValue::I64(100)],
+                vec![ColValue::I64(2), ColValue::I64(100)],
+            ]
+        );
+    }
+
+    #[test]
+    fn materialize_select_agg_dedups_duplicate_index_entries() {
+        let schema = two_col_schema();
+        let rb = |id: i64| {
+            storage::row::encode_row(&schema, &[ColValue::I64(id), ColValue::I64(id * 10)]).unwrap()
+        };
+        let mut agg = agg_with_plain_rows(schema.clone(), 0, false);
+        agg.down_proj = Vec::new();
+        agg.plain_rows = Vec::new();
+        agg.rows = vec![
+            (vec![10], vec![1], rb(1)),
+            (vec![10], vec![1], rb(1)), // OR 分支重叠重复条目
+            (vec![20], vec![2], rb(2)),
+        ];
+        agg.order = Vec::new();
+        agg.limit = Some(2); // early_cut 必须发生在去重之后
+        let (_, rows) = materialize_select_agg(&mut agg).expect("materialize");
+        assert_eq!(
+            rows,
+            vec![
+                vec![ColValue::I64(1), ColValue::I64(10)],
+                vec![ColValue::I64(2), ColValue::I64(20)],
+            ],
+            "重复索引条目应在早停/分页前去重"
+        );
+    }
+
+    /// 子集投影 (down_proj 长度 < schema 列数): 未下推列填 NULL,
+    /// 过滤列/投影列仍取到正确值, 不发生长度误判.
+    #[test]
+    fn down_proj_subset_projection_reconstructs_full_row() {
+        let schema = two_col_schema();
+        let mut agg = agg_with_plain_rows(schema, 2, false);
+        agg.down_proj = vec![1]; // 只下推 v
+        agg.plain_rows = vec![vec![ColValue::I64(100)], vec![ColValue::I64(7)]];
+        agg.proj = vec![1];
+        agg.order = Vec::new();
+        agg.conds = Pred::Leaf(Cond {
+            col: "v".into(),
+            op: sql::CmpOp::Eq,
+            val: sql::SqlValue::Int(100),
+            set: vec![],
+            is_null_check: false,
+        });
+        let (cols, rows) = materialize_select_agg(&mut agg).expect("materialize");
+        assert_eq!(cols.len(), 1);
+        assert_eq!(cols[0].0, "v");
+        assert_eq!(rows, vec![vec![ColValue::I64(100)]]);
+    }
+
+    /// 全列按 schema 序 (down_proj identity) 直通: 保留 NULL 值.
+    #[test]
+    fn down_proj_full_identity_preserves_plain_rows() {
+        let schema = two_col_schema();
+        let mut agg = agg_with_plain_rows(schema, 2, false);
+        agg.down_proj = vec![0, 1];
+        agg.plain_rows = vec![
+            vec![ColValue::I64(1), ColValue::Null],
+            vec![ColValue::I64(2), ColValue::I64(5)],
+        ];
+        agg.order = Vec::new();
+        let (_, rows) = materialize_select_agg(&mut agg).expect("materialize");
+        assert_eq!(
+            rows,
+            vec![
+                vec![ColValue::I64(1), ColValue::Null],
+                vec![ColValue::I64(2), ColValue::I64(5)],
+            ]
+        );
+    }
+
+    /// 组键缓冲复用 + 代表值按 items 位置存: 多列组键不串组、
+    /// 重复组只保留首行代表值并正确累计.
+    #[test]
+    fn materialize_agg_groups_reuses_key_buffer_and_rep_values() {
+        let i64_ty = storage::schema::ColType::I64;
+        let spec = AggSpec {
+            items: vec![
+                AggItem {
+                    label: "id".into(),
+                    kind: AggItemKind::Col(0),
+                    out_ty: i64_ty,
+                },
+                AggItem {
+                    label: "v".into(),
+                    kind: AggItemKind::Col(1),
+                    out_ty: i64_ty,
+                },
+                AggItem {
+                    label: "COUNT(*)".into(),
+                    kind: AggItemKind::Agg {
+                        func: sql::AggFn::Count,
+                        arg: None,
+                        distinct: false,
+                    },
+                    out_ty: i64_ty,
+                },
+            ],
+            group_idx: vec![0, 1],
+            having: Pred::And(Vec::new()),
+            order: Vec::new(),
+        };
+        let rows = vec![
+            vec![ColValue::I64(1), ColValue::I64(10)],
+            vec![ColValue::I64(1), ColValue::I64(20)],
+            vec![ColValue::I64(1), ColValue::I64(10)],
+            vec![ColValue::I64(2), ColValue::I64(10)],
+        ];
+        let (cols, out) = materialize_agg_groups(&spec, rows, 0, None).expect("agg groups");
+        assert_eq!(cols.len(), 3);
+        assert_eq!(cols[2].0, "COUNT(*)");
+        assert_eq!(
+            out,
+            vec![
+                vec![ColValue::I64(1), ColValue::I64(10), ColValue::I64(2)],
+                vec![ColValue::I64(1), ColValue::I64(20), ColValue::I64(1)],
+                vec![ColValue::I64(2), ColValue::I64(10), ColValue::I64(1)],
+            ]
+        );
     }
 }

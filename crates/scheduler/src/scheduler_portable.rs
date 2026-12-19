@@ -18,6 +18,8 @@ use crate::waker::make_waker;
 
 const BATCH_SIZE: usize = 200;
 const LOW_PRIO_BUDGET: usize = 1;
+/// 与 Linux 调度器保持一致的队列容量上限.
+pub const TASK_QUEUE_CAPACITY: usize = crate::pool::POOL_SIZE * 2;
 
 pub struct Scheduler {
     pool: Pool,
@@ -58,14 +60,58 @@ impl Scheduler {
         self.submit_with_priority(future, false);
     }
 
+    pub fn try_submit(&self, future: BoxFuture<'static, ()>) -> Result<(), BoxFuture<'static, ()>> {
+        self.try_submit_with_priority(future, false)
+    }
+
+    pub fn try_submit_with_priority(
+        &self,
+        future: BoxFuture<'static, ()>,
+        low_priority: bool,
+    ) -> Result<(), BoxFuture<'static, ()>> {
+        let mut queue = self
+            .task_queue
+            .lock()
+            .expect("scheduler task queue poisoned");
+        if queue.len() >= TASK_QUEUE_CAPACITY {
+            return Err(future);
+        }
+        queue.push_back(InternalMessage::Task(TaskRequest {
+            future,
+            low_priority,
+        }));
+        Ok(())
+    }
+
     pub fn submit_with_priority(&self, future: BoxFuture<'static, ()>, low_priority: bool) {
+        if self.try_submit_with_priority(future, low_priority).is_err() {
+            panic!(
+                "scheduler task queue full (capacity {TASK_QUEUE_CAPACITY}); use try_submit/available_slots for admission control"
+            );
+        }
+    }
+
+    pub fn task_queue_capacity(&self) -> usize {
+        TASK_QUEUE_CAPACITY
+    }
+
+    pub fn queued_tasks(&self) -> usize {
         self.task_queue
             .lock()
             .expect("scheduler task queue poisoned")
-            .push_back(InternalMessage::Task(TaskRequest {
-                future,
-                low_priority,
-            }));
+            .len()
+    }
+
+    pub fn task_capacity(&self) -> usize {
+        crate::pool::POOL_SIZE
+    }
+
+    pub fn available_slots(&self) -> usize {
+        self.pool.available()
+    }
+
+    pub fn in_use_slots(&self) -> usize {
+        self.pool.in_use()
     }
 
     pub fn stop_handle(&self) -> StopHandle {
@@ -202,6 +248,32 @@ impl SchedHandle {
 
     pub fn stop_handle(&self) -> StopHandle {
         self.0.borrow().stop_handle()
+    }
+
+    pub fn try_submit(&self, future: BoxFuture<'static, ()>) -> Result<(), BoxFuture<'static, ()>> {
+        self.0.borrow().try_submit(future)
+    }
+
+    pub fn try_submit_with_priority(
+        &self,
+        future: BoxFuture<'static, ()>,
+        low_priority: bool,
+    ) -> Result<(), BoxFuture<'static, ()>> {
+        self.0
+            .borrow()
+            .try_submit_with_priority(future, low_priority)
+    }
+
+    pub fn task_capacity(&self) -> usize {
+        self.0.borrow().task_capacity()
+    }
+
+    pub fn available_slots(&self) -> usize {
+        self.0.borrow().available_slots()
+    }
+
+    pub fn queued_tasks(&self) -> usize {
+        self.0.borrow().queued_tasks()
     }
 
     /// 有界、非阻塞推进 portable task；外部 reactor 负责等待 I/O 后唤醒 task。

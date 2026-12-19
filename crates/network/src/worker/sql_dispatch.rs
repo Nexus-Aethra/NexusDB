@@ -973,6 +973,80 @@ pub(crate) fn conds_to_scan_preds(
     preds
 }
 
+/// 合并同列索引并集的扫描闭区间: 按索引值有序编码排序, 重叠/相接区间合并,
+/// 避免 OR 分支区间重叠时同一行被多个 IndexScan 重复回传 (SELECT 重复行).
+/// 返回 None = 区间编码失败 (调用方回退全表扫, 正确性优先).
+fn merge_union_bounds(
+    ty: ColType,
+    bounds: Vec<(Option<ColValue>, Option<ColValue>)>,
+) -> Option<Vec<(Option<ColValue>, Option<ColValue>)>> {
+    if bounds.len() <= 1 {
+        return Some(bounds);
+    }
+    struct Bound {
+        lo_enc: Option<Vec<u8>>,
+        hi_enc: Option<Vec<u8>>,
+        lo: Option<ColValue>,
+        hi: Option<ColValue>,
+    }
+    let enc = |v: &Option<ColValue>| -> Option<Option<Vec<u8>>> {
+        match v {
+            None => Some(None),
+            Some(cv) => storage::sql_rows::index_val_bytes(ty, cv).map(Some),
+        }
+    };
+    let mut items: Vec<Bound> = Vec::with_capacity(bounds.len());
+    for (lo, hi) in bounds {
+        let lo_enc = enc(&lo)?;
+        let hi_enc = enc(&hi)?;
+        items.push(Bound {
+            lo_enc,
+            hi_enc,
+            lo,
+            hi,
+        });
+    }
+    // 下界升序; None = -inf 排最前 (同下界保持原顺序).
+    items.sort_by(|a, b| match (&a.lo_enc, &b.lo_enc) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (Some(x), Some(y)) => x.cmp(y),
+    });
+    let mut out: Vec<(Option<ColValue>, Option<ColValue>)> = Vec::with_capacity(items.len());
+    let mut cur: Option<Bound> = None;
+    for b in items {
+        let Some(c) = cur.as_mut() else {
+            cur = Some(b);
+            continue;
+        };
+        // 当前上界 +inf, 或新区间下界 <= 当前上界 → 重叠/相接, 合并.
+        let overlaps = match (&c.hi_enc, &b.lo_enc) {
+            (None, _) | (Some(_), None) => true,
+            (Some(h), Some(l)) => l <= h,
+        };
+        if overlaps {
+            // 上界取较大者 (None = +inf 最大).
+            let extend = match (&c.hi_enc, &b.hi_enc) {
+                (None, _) => false,
+                (Some(_), None) => true,
+                (Some(ch), Some(bh)) => bh > ch,
+            };
+            if extend {
+                c.hi_enc = b.hi_enc;
+                c.hi = b.hi;
+            }
+        } else {
+            let prev = cur.replace(b).expect("cur exists");
+            out.push((prev.lo, prev.hi));
+        }
+    }
+    if let Some(c) = cur {
+        out.push((c.lo, c.hi));
+    }
+    Some(out)
+}
+
 pub(crate) fn sql_plan_select(schema: &TableSchema, pred: &Pred<Cond>) -> Result<SqlPlan, String> {
     // 先校验所有叶子列名 (不论结构)
     for c in pred.leaves() {
@@ -1092,7 +1166,13 @@ pub(crate) fn sql_plan_select(schema: &TableSchema, pred: &Pred<Cond>) -> Result
                 bounds.push((lo, hi));
             }
             if ok && let Some(ipos) = branch_idx {
-                let branches: Vec<(u16, Option<ColValue>, Option<ColValue>)> = bounds
+                // ⭐ 修复: 合并重叠/相接分支区间, 防止同一行被多个 IndexScan
+                // 重复回传 (旧实现 SELECT 直接聚合不去重 → 结果重复行).
+                let ty = schema.columns[schema.indexes[ipos].col as usize].ty;
+                let Some(merged) = merge_union_bounds(ty, bounds) else {
+                    return Ok(SqlPlan::FullScan);
+                };
+                let branches: Vec<(u16, Option<ColValue>, Option<ColValue>)> = merged
                     .into_iter()
                     .map(|(lo, hi)| (ipos as u16, lo, hi))
                     .collect();
@@ -1832,5 +1912,110 @@ mod tests {
             matches!(plan, SqlPlan::FullScan),
             "pk 上的 OR 应 FullScan, got {plan:?}"
         );
+    }
+
+    #[test]
+    fn or_overlapping_index_ranges_merge() {
+        let schema = test_schema();
+        // score > 5 OR score >= 10 → 两个上界无界的范围重叠 → 合并为 [5, +inf)
+        let p = Pred::Or(vec![
+            c("score", CmpOp::Gt, SqlValue::Int(5)),
+            c("score", CmpOp::Ge, SqlValue::Int(10)),
+        ]);
+        let plan = sql_plan_select(&schema, &p).unwrap();
+        match plan {
+            SqlPlan::IndexUnion { branches } => {
+                assert_eq!(branches.len(), 1, "重叠范围应合并为单分支: {branches:?}");
+                assert_eq!(branches[0].0, 1, "score 索引 ipos");
+                assert_eq!(branches[0].1, Some(ColValue::I64(5)));
+                assert_eq!(branches[0].2, None);
+            }
+            other => panic!("expected IndexUnion, got {other:?}"),
+        }
+        // score = 3 OR score > 2 → 闭界 [3,3] 与 [2,+inf) 重叠 → [2,+inf)
+        let p = Pred::Or(vec![
+            c("score", CmpOp::Eq, SqlValue::Int(3)),
+            c("score", CmpOp::Gt, SqlValue::Int(2)),
+        ]);
+        let plan = sql_plan_select(&schema, &p).unwrap();
+        match plan {
+            SqlPlan::IndexUnion { branches } => {
+                assert_eq!(branches.len(), 1, "重叠区间应合并: {branches:?}");
+                assert_eq!(branches[0].1, Some(ColValue::I64(2)));
+                assert_eq!(branches[0].2, None);
+            }
+            other => panic!("expected IndexUnion, got {other:?}"),
+        }
+        // 不相交区间保持两分支 (name='a' OR name='b')
+        let p = Pred::Or(vec![
+            c("name", CmpOp::Eq, SqlValue::Str(b"a".to_vec())),
+            c("name", CmpOp::Eq, SqlValue::Str(b"b".to_vec())),
+        ]);
+        let plan = sql_plan_select(&schema, &p).unwrap();
+        match plan {
+            SqlPlan::IndexUnion { branches } => assert_eq!(branches.len(), 2),
+            other => panic!("expected IndexUnion, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn or_union_bounds_merge_edges() {
+        let schema = test_schema();
+        // 重复等值分支 → 合并为单点区间
+        let p = Pred::Or(vec![
+            c("score", CmpOp::Eq, SqlValue::Int(3)),
+            c("score", CmpOp::Eq, SqlValue::Int(3)),
+        ]);
+        match sql_plan_select(&schema, &p).unwrap() {
+            SqlPlan::IndexUnion { branches } => {
+                assert_eq!(branches.len(), 1, "重复等值应合并: {branches:?}");
+                assert_eq!(branches[0].1, Some(ColValue::I64(3)));
+                assert_eq!(branches[0].2, Some(ColValue::I64(3)));
+            }
+            other => panic!("expected IndexUnion, got {other:?}"),
+        }
+        // 同侧上界包含 → 取较大上界
+        let p = Pred::Or(vec![
+            c("score", CmpOp::Lt, SqlValue::Int(3)),
+            c("score", CmpOp::Le, SqlValue::Int(5)),
+        ]);
+        match sql_plan_select(&schema, &p).unwrap() {
+            SqlPlan::IndexUnion { branches } => {
+                assert_eq!(branches.len(), 1, "包含范围应合并: {branches:?}");
+                assert_eq!(branches[0].1, None);
+                assert_eq!(branches[0].2, Some(ColValue::I64(5)));
+            }
+            other => panic!("expected IndexUnion, got {other:?}"),
+        }
+        // IN 区间 [1,3] 与等值 [2,2] 重叠 → 单区间 [1,3]
+        let in_leaf = Pred::Leaf(Cond {
+            col: "score".into(),
+            op: CmpOp::In,
+            val: SqlValue::Null,
+            set: vec![SqlValue::Int(1), SqlValue::Int(3)],
+            is_null_check: false,
+        });
+        let p = Pred::Or(vec![in_leaf, c("score", CmpOp::Eq, SqlValue::Int(2))]);
+        match sql_plan_select(&schema, &p).unwrap() {
+            SqlPlan::IndexUnion { branches } => {
+                assert_eq!(branches.len(), 1, "IN 与等值重叠应合并: {branches:?}");
+                assert_eq!(branches[0].1, Some(ColValue::I64(1)));
+                assert_eq!(branches[0].2, Some(ColValue::I64(3)));
+            }
+            other => panic!("expected IndexUnion, got {other:?}"),
+        }
+        // 不相交区间不合并 (按下界索引值升序)
+        let p = Pred::Or(vec![
+            c("score", CmpOp::Eq, SqlValue::Int(1)),
+            c("score", CmpOp::Eq, SqlValue::Int(2)),
+        ]);
+        match sql_plan_select(&schema, &p).unwrap() {
+            SqlPlan::IndexUnion { branches } => {
+                assert_eq!(branches.len(), 2);
+                assert_eq!(branches[0].1, Some(ColValue::I64(1)));
+                assert_eq!(branches[1].1, Some(ColValue::I64(2)));
+            }
+            other => panic!("expected IndexUnion, got {other:?}"),
+        }
     }
 }

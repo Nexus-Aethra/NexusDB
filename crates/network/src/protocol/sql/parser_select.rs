@@ -461,11 +461,16 @@ pub(crate) fn parse_having_and(p: &mut P) -> Result<Pred<Cond>, String> {
 
 pub(crate) fn parse_having_not(p: &mut P) -> Result<Pred<Cond>, String> {
     if p.try_kw("NOT") {
-        Ok(Pred::Not(Box::new(parse_having_not(p)?)))
+        p.enter_rec()?; // 递归深度保护：NOT 前缀
+        let inner = parse_having_not(p)?;
+        p.leave_rec();
+        Ok(Pred::Not(Box::new(inner)))
     } else if p.peek() == Some(&Tok::LParen) {
+        p.enter_rec()?; // 递归深度保护：括号嵌套
         p.next()?;
         let inner = parse_having_or(p)?;
         p.expect(&Tok::RParen, ")")?;
+        p.leave_rec();
         Ok(inner)
     } else {
         // 叶子: label [聚合 (形态)] op val

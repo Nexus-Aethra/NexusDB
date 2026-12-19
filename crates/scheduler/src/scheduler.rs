@@ -27,16 +27,17 @@
 //! 否则让出 CPU 100us 避免 spin.
 
 use std::cell::Cell;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::thread::ThreadId;
 use std::time::Duration;
 
 use crate::io_registry::IoRegistry;
-use crate::pool::{BoxFuture, Pool};
+use crate::pool::{BoxFuture, POOL_SIZE, Pool};
 use crate::ready::{self, ReadyQueueHandle};
 use crate::task::{InternalMessage, TaskRequest};
 use crate::waker::make_waker;
@@ -46,8 +47,88 @@ const PARK_TIMEOUT: Duration = Duration::from_micros(100);
 /// ⭐ G0: 每个调度 wave 至多 poll 的低优先级协程数 (后台任务限额).
 const LOW_PRIO_BUDGET: usize = 1;
 const IO_URING_ENTRIES: u32 = 1024;
+/// Read/Write 等借出调用方 buffer 的 Future 被 drop 时, 等待其取消后 CQE 到达
+/// 的上界 (保证内核 DMA 结束; 超时后尽力而为返回, 迟到 CQE 仍由 tombstone 吸收).
+const CANCEL_WAIT_TIMEOUT: Duration = Duration::from_millis(50);
 /// Cancel SQE 的 CQE 不属于任何 task；IoRegistry user_data 从 1 开始分配。
 pub(crate) const CANCEL_CQE_USER_DATA: u64 = 0;
+/// 内部 wake eventfd PollAdd 的保留 user_data (IoRegistry 从 1 单调分配).
+pub(crate) const WAKE_CQE_USER_DATA: u64 = u64::MAX;
+/// 任务队列容量上限 (待准入 task + Stop 控制消息). 超限时 `submit` 快速失败,
+/// 调用方可用 `try_submit` / `available_slots` 做准入控制; 有界避免队列无界增长.
+pub const TASK_QUEUE_CAPACITY: usize = POOL_SIZE * 2;
+
+/// 提交时捕获的调度器身份 + user_data, 用于 drop 时即使 CURRENT 不可用也能
+/// 把取消请求延迟到正确 scheduler 的下一次驱动入口.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SubmittedOp {
+    pub(crate) user_data: u64,
+    pub(crate) scheduler_id: u64,
+}
+
+static NEXT_SCHEDULER_ID: AtomicU64 = AtomicU64::new(1);
+static HAS_DEFERRED_CANCELS: AtomicBool = AtomicBool::new(false);
+
+struct DeferredCancelState {
+    live_schedulers: HashSet<u64>,
+    /// (scheduler_id, user_data, wait_for_cqe). wait_for_cqe=true 表示
+    /// Read/Write/Fsync/Close 等借出 buffer 的请求, 执行时仍须有界同步等待.
+    pending: Vec<(u64, u64, bool)>,
+}
+
+fn deferred_cancel_state() -> &'static Mutex<DeferredCancelState> {
+    static STATE: OnceLock<Mutex<DeferredCancelState>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        Mutex::new(DeferredCancelState {
+            live_schedulers: HashSet::new(),
+            pending: Vec::new(),
+        })
+    })
+}
+
+fn register_live_scheduler(id: u64) {
+    let mut state = deferred_cancel_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    state.live_schedulers.insert(id);
+}
+
+fn unregister_live_scheduler(id: u64) {
+    let mut state = deferred_cancel_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    state.live_schedulers.remove(&id);
+    state.pending.retain(|(sid, _, _)| *sid != id);
+    if state.pending.is_empty() {
+        HAS_DEFERRED_CANCELS.store(false, Ordering::Release);
+    }
+}
+
+/// Drop 时 scheduler 不可借用 (borrow 冲突 / 尚未安装 CURRENT) 的取消请求,
+/// 由对应 scheduler 的驱动入口统一消费; scheduler 已销毁则直接丢弃.
+pub(crate) fn defer_cancel(scheduler_id: u64, user_data: u64, wait_for_cqe: bool) {
+    let mut state = deferred_cancel_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if state.live_schedulers.contains(&scheduler_id) {
+        state.pending.push((scheduler_id, user_data, wait_for_cqe));
+        HAS_DEFERRED_CANCELS.store(true, Ordering::Release);
+    }
+}
+
+fn write_wake_eventfd(fd: RawFd) {
+    let v: u64 = 1;
+    loop {
+        let n = unsafe { libc::write(fd, &v as *const u64 as *const libc::c_void, 8) };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+        }
+        break;
+    }
+}
 
 pub struct Scheduler {
     pool: Pool,
@@ -65,18 +146,27 @@ pub struct Scheduler {
     pub(crate) sq_pending: bool,
     /// 首次驱动时绑定；后续从另一线程驱动会立即失败，而非无声破坏 Rc/RefCell 契约。
     driver_thread: Option<ThreadId>,
+    /// 调度器唯一身份 (用于 deferred cancel 路由).
+    id: u64,
+    /// 跨线程 stop 唤醒源 (eventfd), StopHandle::stop 写入后经 io_uring PollAdd
+    /// 产生 CQE, 打断内核 submit_and_wait(1).
+    wake_fd: Arc<OwnedFd>,
+    wake_poll_armed: bool,
+    wake_notified: bool,
 }
 
-/// 跨线程 stop 句柄 (Send). 克隆后任意线程可调 `stop()` 设置 flag,
-/// 调度线程下一帧检测到后退出 run().
+/// 跨线程 stop 句柄 (Send). 克隆后任意线程可调 `stop()` 设置 flag 并写 wake eventfd,
+/// 调度线程下一帧检测到后退出; 阻塞在 `drive_blocking` 内核等待中也会被唤醒.
 #[derive(Clone)]
 pub struct StopHandle {
     flag: Arc<AtomicBool>,
+    wake_fd: Arc<OwnedFd>,
 }
 
 impl StopHandle {
     pub fn stop(&self) {
         self.flag.store(true, Ordering::Release);
+        write_wake_eventfd(self.wake_fd.as_raw_fd());
     }
 }
 
@@ -108,6 +198,15 @@ impl Scheduler {
     }
 
     fn from_ring(ring: io_uring::IoUring) -> Self {
+        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        assert!(
+            fd >= 0,
+            "scheduler wake eventfd failed: {}",
+            std::io::Error::last_os_error()
+        );
+        let wake_fd = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
+        let id = NEXT_SCHEDULER_ID.fetch_add(1, Ordering::Relaxed);
+        register_live_scheduler(id);
         let stop_flag = Arc::new(AtomicBool::new(false));
         Self {
             pool: Pool::new(),
@@ -118,36 +217,106 @@ impl Scheduler {
             ring,
             sq_pending: false,
             driver_thread: None,
+            id,
+            wake_fd,
+            wake_poll_armed: false,
+            wake_notified: false,
         }
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// 任务队列容量上限 (有界准入).
+    pub fn task_queue_capacity(&self) -> usize {
+        TASK_QUEUE_CAPACITY
+    }
+
+    /// 当前排队等待准入的 task/控制消息数.
+    pub fn queued_tasks(&self) -> usize {
+        self.task_queue.lock().unwrap().len()
+    }
+
+    /// 任务池容量 (= 最大并发活跃 task 数).
+    pub fn task_capacity(&self) -> usize {
+        POOL_SIZE
+    }
+
+    /// 当前空闲 slot 数.
+    pub fn available_slots(&self) -> usize {
+        self.pool.available()
+    }
+
+    /// 当前活跃 (in-use) slot 数.
+    pub fn in_use_slots(&self) -> usize {
+        self.pool.in_use()
     }
 
     pub fn submit(&self, future: BoxFuture<'static, ()>) {
         self.submit_with_priority(future, false);
     }
 
+    /// 非阻塞有界准入: 队列满时返回 Err(future), 不丢失 future 也不阻塞.
+    /// 供网络 worker 等调用方在连接/请求入口做背压控制.
+    pub fn try_submit(&self, future: BoxFuture<'static, ()>) -> Result<(), BoxFuture<'static, ()>> {
+        self.try_submit_with_priority(future, false)
+    }
+
+    /// 带优先级的非阻塞有界准入.
+    pub fn try_submit_with_priority(
+        &self,
+        future: BoxFuture<'static, ()>,
+        low_priority: bool,
+    ) -> Result<(), BoxFuture<'static, ()>> {
+        let mut q = self.task_queue.lock().unwrap();
+        if q.len() >= TASK_QUEUE_CAPACITY {
+            return Err(future);
+        }
+        q.push_back(InternalMessage::Task(TaskRequest {
+            future,
+            low_priority,
+        }));
+        Ok(())
+    }
+
     /// ⭐ G0: 带优先级提交. low_priority=true 的协程在每个 wave 内
     /// 排在普通协程之后, 且每 wave 至多 poll `LOW_PRIO_BUDGET` 个.
+    ///
+    /// 队列满时 fail-fast (panic): 调度器是单线程的, submit 可能在协程 poll
+    /// 内被调用, 阻塞等待会死锁; 需要背压/降级的调用方请用 `try_submit` +
+    /// `available_slots` / `queued_tasks` 在入口做准入控制.
     pub fn submit_with_priority(&self, future: BoxFuture<'static, ()>, low_priority: bool) {
-        self.task_queue
-            .lock()
-            .unwrap()
-            .push_back(InternalMessage::Task(TaskRequest {
-                future,
-                low_priority,
-            }));
+        if self.try_submit_with_priority(future, low_priority).is_err() {
+            panic!(
+                "scheduler task queue full (capacity {TASK_QUEUE_CAPACITY}); use try_submit/available_slots for admission control"
+            );
+        }
     }
 
     pub fn stop(&self) {
-        self.task_queue
-            .lock()
-            .unwrap()
-            .push_back(InternalMessage::Stop);
+        let mut q = self.task_queue.lock().unwrap();
+        if q.len() < TASK_QUEUE_CAPACITY {
+            q.push_back(InternalMessage::Stop);
+            drop(q);
+        } else {
+            drop(q);
+            // 队列已满时 Stop 是控制信号, 不占用队列容量, 直接置位.
+            self.stop_flag.store(true, Ordering::Release);
+        }
+        self.wake_driver();
+    }
+
+    /// 唤醒可能阻塞在内核等待中的 driver (stop/外部唤醒用).
+    fn wake_driver(&self) {
+        write_wake_eventfd(self.wake_fd.as_raw_fd());
     }
 
     /// 获取 Send 句柄, 可被任意线程 clone 并调 stop().
     pub fn stop_handle(&self) -> StopHandle {
         StopHandle {
             flag: self.stop_flag.clone(),
+            wake_fd: self.wake_fd.clone(),
         }
     }
 
@@ -182,6 +351,7 @@ impl Scheduler {
 
     fn drive_once_inner(&mut self) {
         self.bind_driver_thread();
+        self.drain_deferred_cancels();
         // === Phase 1/2: admission queue → 空闲 slot ===
         // 满载时保留队首 task，绝不能回绕覆盖仍在运行的 future。
         {
@@ -235,7 +405,7 @@ impl Scheduler {
                 let r = fut.as_mut().poll(&mut cx);
                 match r {
                     Poll::Ready(()) => {
-                        self.registry.cancel_slot(slot_id);
+                        self.cancel_slot_io(slot_id);
                         self.pool.release(slot_id);
                         clear_current_slot();
                     }
@@ -253,6 +423,7 @@ impl Scheduler {
         }
 
         // === Phase 4: drain CQE + submit_and_wait (修复 hang) ===
+        self.drain_deferred_cancels();
         self.drain_completions_and_wait();
     }
 
@@ -294,12 +465,22 @@ impl Scheduler {
         self.flush_sq();
         self.drain_completions();
         if self.registry.has_awaiting_cqe() {
-            // submit_and_wait(1) 阻塞直到 1 个 CQE 到达.
-            // io-uring 0.6 没有 timeout 参数; 但只有真 in-flight 项才进来,
-            // 内核会完成 SQE, 所以不会真正死锁.
-            let _ = self.ring.submit_and_wait(1);
-            self.drain_completions();
-        } else if !ready::has_any(&self.ready) {
+            if self.stop_flag.load(Ordering::Acquire) {
+                // 已请求停止: 不再阻塞在内核, 避免 shutdown 卡死.
+                std::thread::sleep(PARK_TIMEOUT);
+                return;
+            }
+            // 先 arm wake poll, 让外部 StopHandle::stop() 能通过 CQE 打断等待.
+            if self.arm_wake_poll() {
+                self.flush_sq();
+                if self.registry.has_awaiting_cqe() {
+                    // submit_and_wait(1) 阻塞直到 1 个 CQE 到达 (真 in-flight 项
+                    // 或 wake_fd PollAdd), 不空转烧 CPU.
+                    let _ = self.ring.submit_and_wait(1);
+                    self.drain_completions();
+                }
+            }
+        } else if !ready::has_any(&self.ready) && !self.take_wake_notified() {
             std::thread::sleep(PARK_TIMEOUT);
         }
     }
@@ -337,22 +518,19 @@ impl Scheduler {
         self.sq_pending = true;
     }
 
-    /// 取消一个已提交但其 future 已被 drop 的 io_uring 请求。
-    ///
-    /// 仅从 registry 删除不足以释放内核中的 PollAdd/IO；必须同时提交
-    /// IORING_OP_ASYNC_CANCEL。取消操作本身使用保留 user_data=0，CQE 到达后会被
-    /// drain 路径自然忽略。
-    pub(crate) fn cancel_submitted_io(&mut self, target_user_data: u64) {
-        self.registry.cancel(target_user_data);
-        let entry = io_uring::opcode::AsyncCancel::new(target_user_data)
-            .build()
-            .user_data(CANCEL_CQE_USER_DATA);
+    /// 把一条 SQE 放入 SQ; SQ 满时 sync + submit 腾空间重试, 成功后标记 sq_pending.
+    pub(crate) fn push_sqe_entry(&mut self, entry: &io_uring::squeue::Entry) {
         let mut pushed = false;
         while !pushed {
             let mut sq = self.ring.submission();
-            match unsafe { sq.push(&entry) } {
-                Ok(()) => pushed = true,
+            match unsafe { sq.push(entry) } {
+                Ok(()) => {
+                    drop(sq);
+                    pushed = true;
+                }
                 Err(_) => {
+                    // SQ 满: sync tail + submit 腾空间后重试 (io_uring 0.6:
+                    // push 失败不会更新 tail, 需显式 sync).
                     sq.sync();
                     drop(sq);
                     let _ = self.ring.submit();
@@ -362,20 +540,206 @@ impl Scheduler {
         self.mark_sq_pending();
     }
 
-    fn drain_completions(&mut self) {
-        let cq = self.ring.completion();
-        let mut to_wake: Vec<usize> = Vec::new();
-        for cqe in cq {
-            let ud = cqe.user_data();
-            let result = cqe.result();
-            // mark_completed 不移除, 让 io_ops.poll_cqe 自己取结果 (take_result).
-            if self.registry.mark_completed(ud, result) {
-                if let Some(st) = self.registry.inner_peek(ud) {
-                    to_wake.push(st.slot_id);
+    /// 取消一个已提交但其 future 已被 drop 的 io_uring 请求 (异步非阻塞).
+    ///
+    /// 用于不借出调用方 buffer 的请求 (PollFd/SelectRead): begin_cancel 移除
+    /// live entry 并登记迟到 CQE 的 tombstone; 这里只 push IORING_OP_ASYNC_CANCEL
+    /// SQE 并立即返回, 不等待 CQE. AsyncCancel 自身的 CQE 使用保留 user_data=0,
+    /// 在 CQ 扫描路径被自然忽略.
+    pub(crate) fn cancel_submitted_io(&mut self, target_user_data: u64) {
+        if !self.registry.begin_cancel(target_user_data) {
+            return;
+        }
+        self.push_async_cancel(target_user_data);
+    }
+
+    /// 取消一个在途 IO 并**有界等待**原请求 CQE 到达 (审计 P1-16).
+    ///
+    /// 用于 Read/Write/Fsync/Close 及 Fixed 变体: 这些 Future 借出调用方
+    /// buffer 或 fd, drop 返回后调用方可能立即复用/释放, 必须确认内核已不再
+    /// 访问 (DMA 结束) 才能安全返回. 最多等待 `CANCEL_WAIT_TIMEOUT`; 期间
+    /// 扫描到的其他 CQE 仍按正常路径 mark + 唤醒 owner slot, 不丢唤醒.
+    pub(crate) fn cancel_submitted_io_sync(&mut self, target_user_data: u64) {
+        if !self.registry.begin_cancel(target_user_data) {
+            return;
+        }
+        self.push_async_cancel(target_user_data);
+        self.wait_for_cancelled_cqe(target_user_data, CANCEL_WAIT_TIMEOUT);
+    }
+
+    /// 有界扫描 CQ, 直到 target 的迟到 CQE (正常结果或 -ECANCELED) 被
+    /// tombstone 吸收或超时. 同时消费 wake/cancel 自身 CQE 并唤醒其他 slot.
+    fn wait_for_cancelled_cqe(&mut self, target_user_data: u64, timeout: Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            self.flush_sq();
+            let mut cross_woke: Vec<usize> = Vec::new();
+            let mut wake_seen = false;
+            {
+                let mut cq = self.ring.completion();
+                cq.sync();
+                for cqe in cq {
+                    let ud = cqe.user_data();
+                    let result = cqe.result();
+                    if ud == WAKE_CQE_USER_DATA {
+                        wake_seen = true;
+                        continue;
+                    }
+                    if ud == CANCEL_CQE_USER_DATA {
+                        continue;
+                    }
+                    if self.registry.mark_completed(ud, result) {
+                        if let Some(st) = self.registry.inner_peek(ud) {
+                            cross_woke.push(st.slot_id);
+                        }
+                    } else if !self.registry.consume_cancelled_cqe(ud) {
+                        self.registry.record_unknown_cqe();
+                    }
                 }
-            } else if ud != CANCEL_CQE_USER_DATA {
-                self.registry.record_unknown_cqe();
             }
+            if wake_seen {
+                self.on_wake_cqe();
+            }
+            for slot_id in cross_woke {
+                self.wake_slot(slot_id);
+            }
+            if !self.registry.is_cancelling(target_user_data) {
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_micros(100));
+        }
+    }
+
+    fn push_async_cancel(&mut self, target_user_data: u64) {
+        let entry = io_uring::opcode::AsyncCancel::new(target_user_data)
+            .build()
+            .user_data(CANCEL_CQE_USER_DATA);
+        self.push_sqe_entry(&entry);
+    }
+
+    /// 清理一个已完成 task slot 可能残留的内核 IO 注册 (正常路径为空).
+    fn cancel_slot_io(&mut self, slot_id: usize) {
+        let pending = self.registry.cancel_slot_pending(slot_id);
+        for ud in pending {
+            self.push_async_cancel(ud);
+        }
+    }
+
+    fn drain_deferred_cancels(&mut self) {
+        if !HAS_DEFERRED_CANCELS.load(Ordering::Acquire) {
+            return;
+        }
+        let mut taken = Vec::new();
+        {
+            let mut state = deferred_cancel_state()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let id = self.id;
+            let mut remaining = Vec::with_capacity(state.pending.len());
+            for (sid, ud, wait) in state.pending.drain(..) {
+                if sid == id {
+                    taken.push((ud, wait));
+                } else {
+                    remaining.push((sid, ud, wait));
+                }
+            }
+            state.pending = remaining;
+            if state.pending.is_empty() {
+                HAS_DEFERRED_CANCELS.store(false, Ordering::Release);
+            }
+        }
+        for (ud, wait_for_cqe) in taken {
+            if wait_for_cqe {
+                self.cancel_submitted_io_sync(ud);
+            } else {
+                self.cancel_submitted_io(ud);
+            }
+        }
+    }
+
+    fn drain_wake_eventfd(&self) -> bool {
+        let mut v: u64 = 0;
+        loop {
+            let n = unsafe {
+                libc::read(
+                    self.wake_fd.as_raw_fd(),
+                    &mut v as *mut u64 as *mut libc::c_void,
+                    8,
+                )
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return false;
+            }
+            return n > 0;
+        }
+    }
+
+    pub(crate) fn on_wake_cqe(&mut self) {
+        self.wake_poll_armed = false;
+        let _ = self.drain_wake_eventfd();
+        self.wake_notified = true;
+    }
+
+    fn take_wake_notified(&mut self) -> bool {
+        std::mem::replace(&mut self.wake_notified, false)
+    }
+
+    /// 确保有一个针对 wake_fd 的 PollAdd 在途; 返回 false 表示发现已有 wake
+    /// 信号 (已消费并置 wake_notified, 调用方应回到循环顶部检查 stop/任务).
+    fn arm_wake_poll(&mut self) -> bool {
+        if self.wake_poll_armed {
+            return true;
+        }
+        if self.drain_wake_eventfd() {
+            self.wake_notified = true;
+            return false;
+        }
+        let entry = io_uring::opcode::PollAdd::new(
+            io_uring::types::Fd(self.wake_fd.as_raw_fd()),
+            libc::POLLIN as u32,
+        )
+        .build()
+        .user_data(WAKE_CQE_USER_DATA);
+        self.push_sqe_entry(&entry);
+        self.wake_poll_armed = true;
+        true
+    }
+
+    fn drain_completions(&mut self) {
+        let mut to_wake: Vec<usize> = Vec::new();
+        let mut wake_seen = false;
+        {
+            let mut cq = self.ring.completion();
+            cq.sync();
+            for cqe in cq {
+                let ud = cqe.user_data();
+                let result = cqe.result();
+                if ud == WAKE_CQE_USER_DATA {
+                    wake_seen = true;
+                    continue;
+                }
+                if ud == CANCEL_CQE_USER_DATA {
+                    continue;
+                }
+                // mark_completed 不移除, 让 io_ops.poll_cqe 自己取结果 (take_result).
+                if self.registry.mark_completed(ud, result) {
+                    if let Some(st) = self.registry.inner_peek(ud) {
+                        to_wake.push(st.slot_id);
+                    }
+                } else if !self.registry.consume_cancelled_cqe(ud) {
+                    self.registry.record_unknown_cqe();
+                }
+            }
+        }
+        if wake_seen {
+            self.on_wake_cqe();
         }
         for slot_id in to_wake {
             ready::push(&self.ready, slot_id);
@@ -386,7 +750,9 @@ impl Scheduler {
     /// 不持有 self borrow, 允许 io_ops 通过 with_current borrow_mut.
     ///
     /// **关键**: ready queue 可能为空 (CQE 已经走另一条路径), 但 pool 里仍有
-    /// 挂起的 future. 这里扫描所有 in_use slot, 收集 future 为 Some 的 slot.
+    /// 挂起的 future. 这里只遍历 Pool 维护的 in-use 活跃 slot 列表做兜底,
+    /// 不再扫描 `0..in_use.max(1024)` 的空洞; 等待内核 CQE 或 ParkCurrent 挂起
+    /// 的 slot 会被跳过 (不重 poll), 低优先级候选仍遵守每 wave budget.
     pub fn extract_pending(&mut self) -> Vec<(usize, BoxFuture<'static, ()>)> {
         let mut result = Vec::new();
         let wave: VecDeque<usize> = ready::drain(&self.ready);
@@ -403,26 +769,57 @@ impl Scheduler {
                 result.push((slot_id, fut));
             }
         }
-        // 兜底: ready 为空时, 扫描 pool 里 future Some 的 slot.
-        // ⭐ 审计 P2 修复: 跳过正在等内核 CQE 的 slot. 旧实现把它们也拉出来
-        // 重 poll — poll_cqe! 只空扫一次 CQ 就 Pending, 纯用户态自旋
-        // (logging flush_uring 等写盘时 100% CPU 的根因), 还会让驱动循环的
-        // "work 空 → 阻塞等 CQE" 分支永远走不到. 等 CQE 的 slot 由
-        // drain_completions/poll_cqe! 的 mark→ready 路径唤醒, 不依赖兜底.
         if result.is_empty() {
-            let mut awaiting = self.registry.slots_awaiting_cqe();
-            awaiting.sort_unstable();
-            let in_use = self.pool.in_use();
-            for slot_id in 0..in_use.max(1024) {
-                if awaiting.binary_search(&slot_id).is_ok() {
-                    continue; // 在等内核 IO, 重 poll 无意义
-                }
+            self.fallback_scan_pending(&mut result);
+        }
+        result
+    }
+
+    /// ready 为空时的兜底扫描: 只遍历真实 in-use slot (O(in_use), 不再 O(1024) 空洞).
+    ///
+    /// - 跳过正在等待内核 CQE 的 slot (O(1) 查 registry 索引): 重 poll 只会在
+    ///   poll_cqe! 空扫 CQ, 纯用户态自旋, 且会让阻塞等待分支永远走不到.
+    /// - 跳过 ParkCurrent/AwaitPredicate 挂起的 slot: 它们由 unpark/waker 唤醒,
+    ///   不应在无事件时被反复 poll (drive_blocking 忙循环根因).
+    /// - 兜底候选仍按低优先级 budget 限额; 超额低优先级 slot 放回 ready.
+    fn fallback_scan_pending(&mut self, result: &mut Vec<(usize, BoxFuture<'static, ()>)>) {
+        if self.pool.in_use() == 0 {
+            return;
+        }
+        let active_len = self.pool.active_len();
+        let mut low_candidates: Vec<usize> = Vec::new();
+        for i in 0..active_len {
+            let Some(slot_id) = self.pool.active_slot(i) else {
+                break;
+            };
+            if self.registry.is_slot_awaiting_cqe(slot_id) {
+                continue; // 在等内核 IO, 重 poll 无意义
+            }
+            if crate::park::is_parked(slot_id) {
+                continue; // 显式 park 等待外部 unpark, 不应忙轮询
+            }
+            let low_priority = self.pool.slot(slot_id).low_priority;
+            let has_future = self.pool.slot(slot_id).future.is_some();
+            if !has_future {
+                continue;
+            }
+            if low_priority {
+                low_candidates.push(slot_id);
+            } else if let Some(fut) = self.pool.slot(slot_id).future.take() {
+                result.push((slot_id, fut));
+            }
+        }
+        let mut budget = LOW_PRIO_BUDGET;
+        for slot_id in low_candidates {
+            if budget > 0 {
+                budget -= 1;
                 if let Some(fut) = self.pool.slot(slot_id).future.take() {
                     result.push((slot_id, fut));
                 }
+            } else {
+                ready::push(&self.ready, slot_id);
             }
         }
-        result
     }
 
     /// 把 task_queue 中的新 task 装入 pool + push 到 ready (供 SchedHandle 三阶段驱动).
@@ -507,59 +904,35 @@ impl Scheduler {
         crate::ready::push(&self.ready, slot_id);
     }
 
-    /// ⭐ 2026-10-17 (审计新 P1-16): 有界等待指定 ud 的 CQE 到达.
-    ///
-    /// **用途**: Read/Write future 被 drop (取消) 时, 内核在 cancel 生效前
-    /// 可能仍在 DMA 读写调用方的 buffer. 必须等到该 op 的 CQE 到达
-    /// (正常结果或 -ECANCELED), DMA 确已结束, buffer 才能安全交还调用方
-    /// 复用 — 否则数据竞争 (UB).
-    ///
-    /// 扫描期间也会 mark/唤醒**其他** ud (与 drain_completions/poll_cqe!
-    /// 对齐). 超时 (正常情况 CQE 微秒级到达) 后放弃等待, 尽力而为.
-    pub(crate) fn drain_cqe_until(&mut self, ud: u64, timeout: std::time::Duration) {
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            self.flush_sq();
-            let mut found = false;
-            let mut cross_woke: Vec<usize> = Vec::new();
-            {
-                let mut cq = self.ring.completion();
-                cq.sync();
-                for cqe in cq {
-                    let u = cqe.user_data();
-                    let r = cqe.result();
-                    if u == ud {
-                        found = true;
-                        self.registry.mark_completed(u, r);
-                    } else if self.registry.mark_completed(u, r)
-                        && let Some(st) = self.registry.inner_peek(u)
-                    {
-                        cross_woke.push(st.slot_id);
-                    }
-                }
-            }
-            for slot_id in cross_woke {
-                self.wake_slot(slot_id);
-            }
-            // 已到达 (本轮或此前被其他扫描 mark) → 结束
-            if found || self.registry.has_result(ud) {
-                return;
-            }
-            if std::time::Instant::now() >= deadline {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_micros(100));
+    /// 是否存在立即可执行的 work (队列有新 task 或 ready 有唤醒的 slot).
+    /// 注意: 仅剩 ParkCurrent/AwaitPredicate 挂起 task 时返回 false, 驱动循环
+    /// 应退出等待外部事件, 而不是把挂起 future 反复拉出来 poll.
+    fn has_runnable_work(&self) -> bool {
+        if !self.task_queue.lock().unwrap().is_empty() {
+            return true;
         }
+        ready::has_any(&self.ready)
     }
 
     pub fn io_registry_stats(&self) -> crate::io_registry::IoRegistryStats {
         self.registry.stats()
+    }
+
+    /// 已取消但迟到 CQE 尚未回收的请求数 (诊断/测试用).
+    pub fn pending_cancel_count(&self) -> usize {
+        self.registry.pending_cancel_count()
     }
 }
 
 impl Default for Scheduler {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for Scheduler {
+    fn drop(&mut self) {
+        unregister_live_scheduler(self.id);
     }
 }
 
@@ -649,6 +1022,42 @@ impl SchedHandle {
         self.0.borrow().stop_handle()
     }
 
+    /// 非阻塞有界准入 (队列满时返回 Err(future)).
+    pub fn try_submit(&self, future: BoxFuture<'static, ()>) -> Result<(), BoxFuture<'static, ()>> {
+        self.0.borrow().try_submit(future)
+    }
+
+    /// 带优先级的非阻塞有界准入.
+    pub fn try_submit_with_priority(
+        &self,
+        future: BoxFuture<'static, ()>,
+        low_priority: bool,
+    ) -> Result<(), BoxFuture<'static, ()>> {
+        self.0
+            .borrow()
+            .try_submit_with_priority(future, low_priority)
+    }
+
+    /// 任务池容量 (= 最大并发活跃 task 数).
+    pub fn task_capacity(&self) -> usize {
+        self.0.borrow().task_capacity()
+    }
+
+    /// 当前空闲 slot 数 (供入口背压控制).
+    pub fn available_slots(&self) -> usize {
+        self.0.borrow().available_slots()
+    }
+
+    /// 当前排队等待准入的任务数.
+    pub fn queued_tasks(&self) -> usize {
+        self.0.borrow().queued_tasks()
+    }
+
+    /// 已取消但迟到 CQE 尚未回收的请求数 (诊断/测试用).
+    pub fn pending_cancel_count(&self) -> usize {
+        self.0.borrow().pending_cancel_count()
+    }
+
     /// 非阻塞驱动: 每轮临时 borrow_mut, drive 完成后释放 borrow, 让 wrapper poll 时无冲突.
     ///
     /// ready 空但有 in-flight IO 时只做**非阻塞** CQE 扫描 — 调用方循环重入
@@ -679,6 +1088,7 @@ impl SchedHandle {
             // task_queue 里的新任务永远进不了 pool + ready, 调度卡死.
             let (work, ready_rc): (Vec<(usize, BoxFuture<'static, ()>)>, ReadyQueueHandle) = {
                 let mut s = self.0.borrow_mut();
+                s.drain_deferred_cancels();
                 s.drain_task_queue_phase();
                 let hw = s.has_work();
                 crate::trace!(
@@ -700,24 +1110,48 @@ impl SchedHandle {
                 }
             };
             if work.is_empty() {
-                // 即便 work 空, 也可能有 in-flight IO (registry 非空).
-                // 再 drain 一次 CQE 让 await 的 future 完成.
+                // work 为空: 先 flush SQ + 非阻塞 drain 已完成 CQE. 不能因为
+                // pool 里还有 ParkCurrent 挂起 task 就继续循环/重 poll (会忙循环).
                 let mut s = self.0.borrow_mut();
+                s.drain_deferred_cancels();
                 crate::trace!(
                     "iter={total_iters} phase=A work_empty in_use={} registry={}",
                     s.pool.in_use(),
                     s.registry.len()
                 );
-                if !s.registry.is_empty() {
-                    if block_on_inflight {
-                        // 阻塞变体: 内核里等至少 1 个 CQE, 不空转 (审计 P2).
-                        s.drain_completions_and_wait();
-                    } else {
-                        s.drain_completions_with_submit();
-                    }
+                // 保留原有语义: 有未消费 SQE 时 submit_and_wait(1) 等一个 CQE,
+                // 否则仅非阻塞 drain; 不能纯自旋耗尽 max_iters 提前返回.
+                s.drain_completions_with_submit();
+                if s.take_wake_notified() {
+                    // wake/stop 事件: 回 Phase A 处理 task_queue 里的 Stop 消息或新 ready.
+                    continue;
                 }
-                // 再判一次: 如果 has_work 还在 (CQE 唤醒的 slot 进 ready 了), 继续循环.
-                if s.has_work() {
+                if s.has_runnable_work() {
+                    continue;
+                }
+                if block_on_inflight {
+                    let stop_requested = s.stop_flag.load(Ordering::Acquire);
+                    if !stop_requested && s.registry.has_awaiting_cqe() {
+                        // arm wake poll, 让外部 StopHandle::stop() 能打断内核等待.
+                        if s.arm_wake_poll() && !s.stop_flag.load(Ordering::Acquire) {
+                            s.flush_sq();
+                            if s.registry.has_awaiting_cqe() {
+                                // 内核里阻塞等至少 1 个 CQE, 不空转.
+                                let _ = s.ring.submit_and_wait(1);
+                                s.drain_completions();
+                            }
+                        }
+                        if s.take_wake_notified()
+                            || s.has_runnable_work()
+                            || (!s.stop_flag.load(Ordering::Acquire)
+                                && s.registry.has_awaiting_cqe())
+                        {
+                            continue;
+                        }
+                    }
+                } else if s.registry.has_awaiting_cqe() {
+                    // 非阻塞模式保持原有语义: 有 in-flight IO 时由 max_iters
+                    // 限制的非阻塞 CQE 扫描循环.
                     continue;
                 }
                 crate::trace!("iter={total_iters} drive complete after {total_iters} iters");
@@ -756,8 +1190,9 @@ impl SchedHandle {
 
             // Phase C: 重新 borrow_mut, 提交完成的 slot + 重新挂起 pending 的 future.
             let mut s = self.0.borrow_mut();
+            s.drain_deferred_cancels();
             for slot_id in completed {
-                s.registry.cancel_slot(slot_id);
+                s.cancel_slot_io(slot_id);
                 s.pool.release(slot_id);
             }
             for (slot_id, fut) in requeue {
@@ -928,16 +1363,23 @@ mod p1_15_tests {
             "drop 在途 read future 耗时 {drop_elapsed:?} — 疑似无界等待"
         );
 
-        // registry 应已排空 (CQE 被消费, 无残留 pending entry)
-        let after = CURRENT
-            .with(|c| c.borrow().clone().expect("current"))
-            .borrow()
-            .io_registry_stats();
+        // drop 必须已同步等待原请求迟到 CQE 并被 tombstone 吸收 (无残留).
+        let (after, pending) = {
+            let rc = CURRENT.with(|c| c.borrow().clone().expect("current"));
+            let s = rc.borrow();
+            (s.io_registry_stats(), s.pending_cancel_count())
+        };
         assert_eq!(after.registered, before.registered, "drop 不应留新注册");
-        assert!(
-            after.completed > before.completed || after.cancelled > before.cancelled,
-            "在途 op 的 CQE 应已被 drain (completed/cancelled 增加)"
+        assert_eq!(
+            after.cancelled,
+            before.cancelled + 1,
+            "在途 read 的一次取消应被记录"
         );
+        assert_eq!(
+            pending, 0,
+            "Read drop 必须等待原请求 CQE 并消费 tombstone (DMA 已结束)"
+        );
+        assert_eq!(after.unknown_cqe, before.unknown_cqe);
 
         // buffer 交还后可安全复用 (无 sanitizer 报告即通过)
         buf = [0xABu8; 64];

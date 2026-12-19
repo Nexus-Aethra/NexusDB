@@ -41,7 +41,10 @@ where
     let rt = scheduler::SchedHandle::new(scheduler::Scheduler::new());
     rt.set_current();
     let h = scheduler::spawn_on(&rt, f);
-    let _ = rt.drive_until_idle(10_000);
+    // 阻塞驱动直到当前 runnable/在途 IO 完成, 避免依赖迭代次数 (旧
+    // drive_until_idle(10_000) 在调度器优化后可能提前耗尽预算, 导致
+    // 随后 pollster::block_on 永久等待).
+    let _ = rt.clone().drive_blocking(100_000);
     pollster::block_on(h).unwrap();
 }
 
@@ -55,6 +58,6 @@ where
     let rt = scheduler::SchedHandle::new(scheduler::Scheduler::new());
     rt.set_current();
     let h = scheduler::spawn_on(&rt, f);
-    let _ = rt.drive_until_idle(10_000);
+    let _ = rt.clone().drive_blocking(100_000);
     pollster::block_on(h).unwrap()
 }

@@ -16,6 +16,8 @@ fn queued_tasks_run_after_capacity_is_released() {
         });
     }
 
-    assert!(sched.clone().drive_until_idle(8));
+    // BATCH_SIZE=200: 需要 ceil((POOL_SIZE+1)/200) 轮准入 + 轮询才能全部完成.
+    let max_iters = (scheduler::POOL_SIZE + 1).div_ceil(200) + 8;
+    assert!(sched.clone().drive_until_idle(max_iters));
     assert_eq!(completed.get(), scheduler::POOL_SIZE + 1);
 }

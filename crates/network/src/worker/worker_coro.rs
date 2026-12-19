@@ -23,6 +23,9 @@
 //! **可回退**: 与 `worker_main_epoll` 并存, 通过 server.rs 的 env 开关选择.
 
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
 use super::*;
 use crate::protocol::mysql as my;
@@ -30,7 +33,6 @@ use scheduler::io_ops as sio;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
 
 /// 每连接的 reply 队列 + 本地 scheduler task id.
 struct ConnReply {
@@ -40,6 +42,132 @@ struct ConnReply {
 
 /// 所有访问均发生在同一 worker 的 scheduler thread，不需要 Mutex。
 type ConnRegistry = Rc<RefCell<HashMap<u64, ConnReply>>>;
+
+/// 唤醒一个 eventfd (nonblocking; 用于 shutdown 唤醒阻塞等待的协程).
+fn signal_eventfd(fd: RawFd) {
+    let val: u64 = 1;
+    unsafe {
+        libc::write(fd, &val as *const u64 as *const libc::c_void, 8);
+    }
+}
+
+/// 唤醒所有已注册连接协程 (必须遍历全部, 不能 any() 短路).
+fn unpark_all_conns(registry: &ConnRegistry) -> bool {
+    let mut woke = false;
+    for entry in registry.borrow().values() {
+        if let Some(task_id) = entry.task_id {
+            woke |= scheduler::unpark(task_id);
+        }
+    }
+    woke
+}
+
+/// 连接协程等待结果.
+enum ConnWake {
+    /// socket 上有可读/可写/挂断事件 (mask 为 libc::POLL* 位).
+    Fd(u32),
+    /// 本连接 reply 队列被 unpark 唤醒.
+    Reply,
+    /// worker shutdown 唤醒.
+    Stop,
+    /// fd/poll 错误.
+    Error,
+}
+
+/// 同时等待: socket 事件 (可选) + reply unpark + worker shutdown eventfd.
+///
+/// 所有等待都注册 ParkCurrent, 因此 new_conn_loop 的 unpark 一定能把
+/// 连接协程从任意等待点唤醒并检查 stop; stop_efd 提供第二重唤醒保证.
+struct ConnWait {
+    fd_poll: Option<Pin<Box<dyn Future<Output = std::io::Result<u32>>>>>,
+    stop_poll: Pin<Box<dyn Future<Output = std::io::Result<u32>>>>,
+    park: Pin<Box<dyn Future<Output = ()>>>,
+}
+
+impl ConnWait {
+    fn new(fd: RawFd, events: libc::c_short, stop_efd: RawFd) -> Self {
+        let fd_poll: Option<Pin<Box<dyn Future<Output = std::io::Result<u32>>>>> = if events != 0 {
+            Some(Box::pin(sio::poll(fd, events)))
+        } else {
+            None
+        };
+        let stop_poll: Pin<Box<dyn Future<Output = std::io::Result<u32>>>> =
+            Box::pin(sio::poll(stop_efd, libc::POLLIN));
+        let park: Pin<Box<dyn Future<Output = ()>>> = Box::pin(scheduler::park_current_coroutine());
+        Self {
+            fd_poll,
+            stop_poll,
+            park,
+        }
+    }
+}
+
+impl Future for ConnWait {
+    type Output = ConnWake;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.as_mut().get_mut();
+        // 先注册 unpark waker, 避免 poll 注册前 reply 到达丢唤醒.
+        if let Poll::Ready(()) = this.park.as_mut().poll(cx) {
+            return Poll::Ready(ConnWake::Reply);
+        }
+        // shutdown 优先于 socket 事件: stop_efd 已就绪时不得再消费新 fd 事件.
+        match this.stop_poll.as_mut().poll(cx) {
+            Poll::Ready(Ok(_)) => return Poll::Ready(ConnWake::Stop),
+            Poll::Ready(Err(_)) => return Poll::Ready(ConnWake::Error),
+            Poll::Pending => {}
+        }
+        if let Some(fd_poll) = this.fd_poll.as_mut() {
+            match fd_poll.as_mut().poll(cx) {
+                Poll::Ready(Ok(mask)) => return Poll::Ready(ConnWake::Fd(mask)),
+                Poll::Ready(Err(_)) => return Poll::Ready(ConnWake::Error),
+                Poll::Pending => {}
+            }
+        }
+        Poll::Pending
+    }
+}
+
+/// 协程读 socket 的结果: 读完成/出错 或 worker shutdown.
+enum RecvWake {
+    Read(std::io::Result<bool>),
+    Stop,
+}
+
+/// 同时等待 socket io_uring read 与 worker shutdown eventfd.
+///
+/// 防止 shutdown 时连接协程卡在未完成的 read SQE 上无法退出; read 完成时
+/// 丢弃 stop_poll 会取消其残留 SQE (tombstone 吸收迟到 CQE).
+struct RecvOrStop<'a> {
+    read: Pin<Box<dyn Future<Output = std::io::Result<bool>> + 'a>>,
+    stop_poll: Pin<Box<dyn Future<Output = std::io::Result<u32>>>>,
+}
+
+impl<'a> RecvOrStop<'a> {
+    fn new(conn: &'a mut ConnState, stop_efd: RawFd) -> Self {
+        Self {
+            read: Box::pin(conn.recv_async()),
+            stop_poll: Box::pin(sio::poll(stop_efd, libc::POLLIN)),
+        }
+    }
+}
+
+impl Future for RecvOrStop<'_> {
+    type Output = RecvWake;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.as_mut().get_mut();
+        // shutdown 优先: 即使 read 同时可完成也立即返回 Stop, 由 drop 取消读 SQE.
+        match this.stop_poll.as_mut().poll(cx) {
+            Poll::Ready(Ok(_)) | Poll::Ready(Err(_)) => return Poll::Ready(RecvWake::Stop),
+            Poll::Pending => {}
+        }
+        match this.read.as_mut().poll(cx) {
+            Poll::Ready(r) => Poll::Ready(RecvWake::Read(r)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
 
 /// 协程 worker 入口. 每 worker 1 个 Scheduler, 每连接 1 个协程.
 pub(crate) fn worker_main_coro(cfg: WorkerConfig) {
@@ -73,7 +201,8 @@ pub(crate) fn worker_main_coro(cfg: WorkerConfig) {
 
     // ---- per-conn reply 注册表 (reply_dispatch 写, 连接协程读) ----
     let registry: ConnRegistry = Rc::new(RefCell::new(HashMap::new()));
-    // ⭐ shutdown: 停止 reply_dispatch 协程的信号 eventfd (主循环退出时写, 让协程 break).
+    // ⭐ shutdown: 停止 reply_dispatch / 唤醒阻塞等待连接协程的信号 eventfd.
+    // 只写不读 (保持 level-readable), 保证任意时刻开始等待的协程都能立即看到.
     let stop_efd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
     assert!(stop_efd >= 0, "stop_efd failed");
 
@@ -134,12 +263,17 @@ pub(crate) fn worker_main_coro(cfg: WorkerConfig) {
     let stop2 = stop.clone();
     let active2 = active.clone();
     let registry2 = registry.clone();
+    let stop_efd_new = stop_efd;
 
     scheduler::spawn_on(&sched2, async move {
         let mut next_conn_id: u64 = 0;
         'outer: loop {
             // 等 conn_eventfd 可读 (acceptor 投递新连接). shutdown 时 server 会写它唤醒.
             if sio::poll(conn_eventfd, libc::POLLIN).await.is_err() {
+                stop_handle.stop();
+                stop2.store(true, std::sync::atomic::Ordering::Release);
+                unpark_all_conns(&registry2);
+                signal_eventfd(stop_efd_new);
                 break;
             }
             let mut v: u64 = 0;
@@ -154,6 +288,10 @@ pub(crate) fn worker_main_coro(cfg: WorkerConfig) {
                     Err(crossbeam_channel::TryRecvError::Disconnected) => {
                         stop_handle.stop();
                         stop2.store(true, std::sync::atomic::Ordering::Release);
+                        // 唤醒所有阻塞中的连接协程与 reply_dispatch: 连接协程经
+                        // ParkCurrent/unpark + stop_efd, reply_dispatch 经 stop_efd.
+                        unpark_all_conns(&registry2);
+                        signal_eventfd(stop_efd_new);
                         break 'outer;
                     }
                     Err(_) => break,
@@ -246,6 +384,7 @@ pub(crate) fn worker_main_coro(cfg: WorkerConfig) {
                         shard_inboxes_c,
                         num_shards,
                         tls_c,
+                        stop_efd,
                     )
                     .await;
                     active_c.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
@@ -254,29 +393,29 @@ pub(crate) fn worker_main_coro(cfg: WorkerConfig) {
         }
     });
 
-    // ---- 驱动: 阻塞式 (io_uring 等待连接/reply/socket 事件) ----
-    // shutdown: new_conn_loop 检测到 acceptor 断开 (stop=true) 且所有连接协程结束 (active==0) 时退出.
+    // ---- 驱动: 阻塞式 (io_uring 内核等待连接/reply/socket/shutdown 事件) ----
+    // 空闲时所有常驻协程都有 in-flight poll SQE, drive_blocking 在 submit_and_wait(1)
+    // 中睡眠, 不再 50µs 空转/固定睡眠. shutdown 时 new_conn_loop 已 unpark 连接协程
+    // 并写 stop_efd 唤醒 reply_dispatch/连接协程, 所有协程退出后 registry 为空,
+    // drive_blocking 自然返回; active==0 时主循环退出.
     loop {
-        // ⭐ 限制 drive_until_idle 迭代: 连接空闲时有常驻 poll 协程 (has_work 恒 true),
-        // 若 max_iters 过大 drive 会忙循环到上限 (1e6 次 ≈ 14s). 用小上限 + sleep 让出,
-        // 避免卡死; 事件不因 sleep 丢失 (CQE 在 io_uring queue, 下轮 drive 处理).
-        sched.clone().drive_until_idle(2048);
+        sched.clone().drive_blocking(usize::MAX);
         let stopped = stop.load(std::sync::atomic::Ordering::Acquire);
         if stopped && active.load(std::sync::atomic::Ordering::Acquire) == 0 {
             break;
         }
-        // shutdown: 唤醒所有 parked 连接协程检查 stop，避免 pool.join 等待 idle conn。
         if stopped {
-            let woke = registry
-                .borrow()
-                .values()
-                .filter_map(|entry| entry.task_id)
-                .any(scheduler::unpark);
+            // 兜底: 若仍有未退出的连接协程 (例如 unpark 与等待注册的竞态),
+            // 再次唤醒并重写 stop_efd 后继续驱动.
+            let woke = unpark_all_conns(&registry);
+            signal_eventfd(stop_efd);
             if woke {
-                continue; // 立即再 drive, 让连接协程处理 stop 退出
+                continue;
             }
         }
-        std::thread::sleep(Duration::from_micros(50));
+        // drive_blocking 在 registry 为空时才会立即返回; 非 shutdown 正常不会走到,
+        // 让出时间片防止异常状态下忙转.
+        std::thread::yield_now();
     }
 
     // ---- 收尾 ----
@@ -309,6 +448,7 @@ async fn conn_coro(
     shard_inboxes: Vec<SharedTaskInbox>,
     num_shards: usize,
     tls_config: Option<std::sync::Arc<rustls::ServerConfig>>,
+    stop_efd: std::os::unix::io::RawFd,
 ) {
     let task_id = scheduler::current_task_id();
     if let Some(entry) = registry.borrow_mut().get_mut(&conn_id) {
@@ -317,51 +457,32 @@ async fn conn_coro(
         return;
     }
     loop {
-        // 先检查已到达的 reply；随后 `select_fd_or_unpark` 会先注册 park waker，避免
-        // 两步之间的 reply 丢唤醒。
-        let which = if registry
-            .borrow()
-            .get(&conn_id)
-            .is_some_and(|entry| !entry.queue.is_empty())
-        {
-            2
-        } else {
-            match sio::select_fd_or_unpark(fd).await {
-                Ok(w) => w,
-                Err(_) => break, // fd 关闭/错误 → 结束
-            }
-        };
-        // ⭐ shutdown: worker 已停止 → 连接协程退出 (server.shutdown 不依赖客户端断开).
+        // ⭐ shutdown: 在进入任何等待前先检查, 避免 stop 置位后 unpark 已错过仍挂起.
         if stop.load(std::sync::atomic::Ordering::Acquire) {
             break;
         }
+        if conn.output_overflowed {
+            break;
+        }
 
-        if which == 1 {
-            // socket 可读: 读数据 → 协议处理
-            match conn.recv_async().await {
-                Ok(true) => {
-                    // ⭐ 审计 P3-3: 协议分派收敛到公共层 (与 epoll worker 共用).
-                    let d = ConnDispatch {
-                        conn_id,
-                        worker_id,
-                        db: &db,
-                        table: &table,
-                        limits: &limits,
-                        auth_pw: &sql_password,
-                        tls: &tls_config,
-                        db_view: &db_view,
-                        shard_inboxes: &shard_inboxes,
-                        num_shards,
-                    };
-                    if dispatch_conn_input(&mut conn, &d) {
-                        break;
-                    }
-                }
-                Ok(false) => break, // EOF
-                Err(_) => break,
-            }
-        } else {
-            // 本连接 reply 到达: drain 自己队列处理
+        // 1. 非阻塞 flush 输出缓冲 (协程 worker 的输出绝不在调度线程 sleep/spin).
+        if conn.has_pending_output() && !conn.flush_pending_output() {
+            break;
+        }
+        if conn.output_overflowed {
+            break;
+        }
+        // flush 完成后 close_after_flush 的连接在此退出 (协议回复已全部发出).
+        if conn.resp_should_close() {
+            break;
+        }
+
+        // 2. 优先处理本连接已到达的 shard 回包 (不等待 socket).
+        let has_reply = registry
+            .borrow()
+            .get(&conn_id)
+            .is_some_and(|entry| !entry.queue.is_empty());
+        if has_reply {
             let mut close = false;
             loop {
                 let r = {
@@ -381,9 +502,82 @@ async fn conn_coro(
                     &shard_inboxes,
                     num_shards,
                 ) || close;
+                if conn.output_overflowed {
+                    break;
+                }
             }
-            if close {
+            if conn.output_overflowed {
                 break;
+            }
+            if close && conn.resp_should_close() {
+                break;
+            }
+            // 回包可能产生了待写字节, 回到顶部 flush.
+            continue;
+        }
+
+        // 3. 等待: socket 事件 / reply unpark / shutdown.
+        // close_after_flush 后不再监听 POLLIN (不消费新输入), 只在仍有待写
+        // 字节时等 POLLOUT; 无待写时仅等 reply unpark/stop.
+        let want_write = conn.has_pending_output();
+        let events = if conn.close_after_flush {
+            if want_write { libc::POLLOUT } else { 0 }
+        } else if want_write {
+            libc::POLLIN | libc::POLLOUT
+        } else {
+            libc::POLLIN
+        };
+        match ConnWait::new(fd, events, stop_efd).await {
+            ConnWake::Stop | ConnWake::Error => break,
+            ConnWake::Reply => continue,
+            ConnWake::Fd(mask) => {
+                // shutdown 可能刚置位: 不再消费新输入.
+                if stop.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                if mask & (libc::POLLERR as u32 | libc::POLLNVAL as u32) != 0 {
+                    break;
+                }
+                if mask & libc::POLLOUT as u32 != 0 {
+                    // 可写: 回顶部 flush 缓冲.
+                    continue;
+                }
+                if mask & libc::POLLIN as u32 != 0 {
+                    if conn.close_after_flush {
+                        // 不再解析新输入; 回顶部等待 flush/关闭条件.
+                        continue;
+                    }
+                    // socket 可读: 读数据 (可与 shutdown 竞争取消) → 协议处理
+                    let outcome = RecvOrStop::new(&mut conn, stop_efd).await;
+                    if stop.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    match outcome {
+                        RecvWake::Stop => break,
+                        RecvWake::Read(Ok(true)) => {
+                            // ⭐ 审计 P3-3: 协议分派收敛到公共层 (与 epoll worker 共用).
+                            let d = ConnDispatch {
+                                conn_id,
+                                worker_id,
+                                db: &db,
+                                table: &table,
+                                limits: &limits,
+                                auth_pw: &sql_password,
+                                tls: &tls_config,
+                                db_view: &db_view,
+                                shard_inboxes: &shard_inboxes,
+                                num_shards,
+                            };
+                            if dispatch_conn_input(&mut conn, &d) {
+                                break;
+                            }
+                        }
+                        RecvWake::Read(Ok(false)) => break, // EOF
+                        RecvWake::Read(Err(_)) => break,
+                    }
+                } else if mask & libc::POLLHUP as u32 != 0 {
+                    break;
+                }
             }
         }
     }
