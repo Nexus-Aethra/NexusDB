@@ -523,6 +523,21 @@ fn sql_null_comparisons_and_in_lists_follow_three_valued_logic() {
         )
         .unwrap();
     assert!(bound_not_in.rows.is_empty());
+
+    assert_eq!(
+        ids(&session
+            .query("SELECT id FROM users WHERE nickname < 'z'", &[])
+            .unwrap()
+            .rows),
+        vec![2]
+    );
+    assert!(
+        session
+            .query("SELECT id FROM users WHERE nickname <> 'x'", &[])
+            .unwrap()
+            .rows
+            .is_empty()
+    );
 }
 
 #[test]
@@ -655,6 +670,41 @@ fn sql_transaction_allows_delete_then_reinsert_same_primary_key() {
             .get::<String>("value")
             .unwrap(),
         "second"
+    );
+}
+
+#[test]
+fn sql_transaction_allows_reusing_released_unique_key() {
+    let (_temp, _db, mut session) = open_sql_fixture(2);
+    session
+        .execute(
+            "CREATE TABLE unique_rows (id INT PRIMARY KEY, email TEXT UNIQUE)",
+            &[],
+        )
+        .unwrap();
+    session
+        .execute("INSERT INTO unique_rows VALUES (1, 'a@example.com')", &[])
+        .unwrap();
+
+    session.begin().unwrap();
+    session
+        .execute("DELETE FROM unique_rows WHERE id = 1", &[])
+        .unwrap();
+    session
+        .execute("INSERT INTO unique_rows VALUES (2, 'a@example.com')", &[])
+        .unwrap();
+    session.commit().unwrap();
+    assert_eq!(
+        session
+            .query(
+                "SELECT id FROM unique_rows WHERE email = 'a@example.com'",
+                &[]
+            )
+            .unwrap()
+            .rows[0]
+            .get::<i64>("id")
+            .unwrap(),
+        2
     );
 }
 

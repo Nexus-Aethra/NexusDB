@@ -949,6 +949,9 @@ pub(crate) fn sql_join_broadcast(
             if ti != idx {
                 continue;
             }
+            if cond.is_null_check || (cond.op != CmpOp::In && matches!(cond.val, SqlValue::Null)) {
+                continue;
+            }
             // ⭐ compat: JSONB '?' 无 shard 下推语义 → 纯残余过滤
             if cond.op == CmpOp::JsonExists {
                 continue;
@@ -965,12 +968,18 @@ pub(crate) fn sql_join_broadcast(
                 CmpOp::JsonExists => unreachable!("上续 continue"),
             };
             if cond.op == CmpOp::In {
+                let non_null = cond
+                    .set
+                    .iter()
+                    .filter(|v| !matches!(v, SqlValue::Null))
+                    .count();
                 let set: Vec<ColValue> = cond
                     .set
                     .iter()
+                    .filter(|v| !matches!(v, SqlValue::Null))
                     .filter_map(|v| sql_to_col(ty, v).ok())
                     .collect();
-                if set.len() == cond.set.len() {
+                if !set.is_empty() && set.len() == non_null {
                     preds.push(shard_manager::ScanPred {
                         col: cidx,
                         op,

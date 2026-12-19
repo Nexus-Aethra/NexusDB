@@ -1943,7 +1943,7 @@ fn eval_cond(schema: &TableSchema, table: &str, values: &[ColValue], cond: &Cond
         }
         return Some(matched).filter(|matched| *matched || !has_null);
     }
-    if matches!(cond.val, parser::SqlValue::Null) {
+    if matches!(cond.val, parser::SqlValue::Null) || *value == ColValue::Null {
         return None;
     }
     let literal = sql_to_col(schema.columns[index].ty, &cond.val).ok()?;

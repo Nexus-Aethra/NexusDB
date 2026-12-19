@@ -658,6 +658,16 @@ mod tests {
             conds.as_conjuncts().unwrap()[0].set,
             vec![SqlValue::Int(2), SqlValue::Int(3)]
         );
+        let (s, _) = parse_prepared(b"SELECT * FROM t WHERE a IN (?, ?, ?)").unwrap();
+        let bound =
+            bind_params(&s, &[SqlValue::Int(3), SqlValue::Int(1), SqlValue::Int(2)]).unwrap();
+        let SqlStmt::Select { conds, .. } = bound else {
+            panic!()
+        };
+        assert_eq!(
+            conds.as_conjuncts().unwrap()[0].set,
+            vec![SqlValue::Int(1), SqlValue::Int(2), SqlValue::Int(3)]
+        );
         // 个数不符 / 混用 / simple query 拒绝 / LIMIT 位置拒绝
         assert!(
             bind_params(&s, &[SqlValue::Int(1)])

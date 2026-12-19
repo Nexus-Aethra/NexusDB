@@ -588,43 +588,8 @@ pub(crate) fn exec_txn_apply(
             _ => {}
         }
     }
-    let mut batch_uniques: std::collections::HashMap<(String, u32, Vec<u8>), Vec<u8>> =
-        std::collections::HashMap::new();
-    for op in &ops {
-        if let BatchOp::RowPut {
-            db,
-            table,
-            pk,
-            values,
-        }
-        | BatchOp::RowInsert {
-            db,
-            table,
-            pk,
-            values,
-        } = op
-        {
-            if let Err(err) = block_on_io(e.row_put_check(db, table, pk, values)) {
-                return BatchResult::Error(err.to_string());
-            }
-            // 批内自冲突 (盘上探测看不见未应用的同批写)
-            if let Ok(Some(schema)) = block_on_io(e.get_schema(db, table)) {
-                for idx in schema.indexes.iter().filter(|i| i.unique) {
-                    if let Some(nv) = storage::sql_rows::index_vals_bytes(&schema, idx, values) {
-                        let key = (format!("{db}\u{0}{table}"), idx.iid, nv);
-                        if let Some(prev) = batch_uniques.insert(key, pk.clone())
-                            && &prev != pk
-                        {
-                            return BatchResult::Error(format!(
-                                "duplicate key on unique column '{}' (within transaction)",
-                                schema.columns[idx.col as usize].name
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-    }
+    // fallback 无法在预检阶段模拟批内 DELETE/UPDATE 释放的 UNIQUE 键；
+    // 顺序应用时由 row_put/row_update 基于当时逻辑状态逐把校验，避免误拒合法复用。
     // --- 应用 ---
     let n = ops.len() as u64;
     for op in ops {

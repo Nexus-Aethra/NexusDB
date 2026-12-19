@@ -919,9 +919,9 @@ pub(crate) fn conds_to_scan_preds(
         if matches!(ty, ColType::Decimal { .. }) {
             continue;
         }
-        // ⭐ IS [NOT] NULL (desugar 为 =/<> NULL): shard 端有序编码比较不支持 NULL 语义
-        // → 留 worker 残余过滤 (eval 用 sql_cmp 专有分支).
-        if matches!(cond.val, SqlValue::Null) {
+        // ⭐ IS [NOT] NULL 与普通 NULL 比较：shard 端有序编码不支持 NULL 语义，
+        // 留 worker 残余三值过滤。IN 的 val=Null 只是集合哨兵，不能在此跳过。
+        if cond.is_null_check || (cond.op != CmpOp::In && matches!(cond.val, SqlValue::Null)) {
             continue;
         }
         // ⭐ compat: JSONB '?' 无 shard 下推语义 → 纯残余过滤
@@ -942,6 +942,9 @@ pub(crate) fn conds_to_scan_preds(
             let mut set = Vec::with_capacity(cond.set.len());
             let mut all_ok = true;
             for v in &cond.set {
+                if matches!(v, SqlValue::Null) {
+                    continue;
+                }
                 match sql_to_col(ty, v) {
                     Ok(cv) => set.push(cv),
                     Err(_) => {
@@ -1494,6 +1497,21 @@ mod tests {
             }
             other => panic!("IN(NULL,'x') 应使用非空索引界: {other:?}"),
         }
+    }
+
+    #[test]
+    fn in_scan_predicate_skips_null_members() {
+        let schema = test_schema();
+        let pred = Pred::Leaf(Cond {
+            col: "score".into(),
+            op: CmpOp::In,
+            val: SqlValue::Null,
+            set: vec![SqlValue::Null, SqlValue::Int(1)],
+            is_null_check: false,
+        });
+        let preds = conds_to_scan_preds(&schema, &pred);
+        assert_eq!(preds.len(), 1);
+        assert_eq!(preds[0].set, vec![ColValue::I64(1)]);
     }
 
     #[test]
