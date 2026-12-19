@@ -8,6 +8,9 @@ use std::sync::Arc;
 
 use shard_manager::{ShardError, ShardManager, ShardManagerOptions};
 
+pub mod orm;
+pub mod sql;
+
 pub type EmbeddedResult<T> = Result<T, EmbeddedError>;
 
 /// ⭐ Phase Scan: 解释存储层 type tag 后的值类型.
@@ -116,6 +119,8 @@ impl EmbeddedIoBackend {
 pub enum EmbeddedError {
     #[error(transparent)]
     Engine(#[from] ShardError),
+    #[error(transparent)]
+    Sql(#[from] crate::sql::SqlError),
     #[error("database not found: {0}")]
     DatabaseNotFound(String),
     #[error("cannot close NexusDb while Database or Table handles are still alive")]
@@ -205,6 +210,15 @@ impl NexusDb {
             manager: self.manager.clone(),
             name,
         })
+    }
+
+    /// Opens an in-process SQL session bound to an existing database.
+    pub fn sql(&self, name: impl Into<Arc<str>>) -> EmbeddedResult<crate::sql::SqlSession> {
+        let name = name.into();
+        if self.manager.db_view().id_of(&name).is_none() {
+            return Err(EmbeddedError::DatabaseNotFound(name.to_string()));
+        }
+        Ok(crate::sql::SqlSession::new(self.manager.clone(), name))
     }
 
     /// Creates a database across all shards, then returns its selected handle.

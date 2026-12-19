@@ -10,6 +10,7 @@ members = [
     "crates/config",
     "crates/logging",
     "crates/scanner",
+    "crates/orm_derive",
 ]
 
 [package]
@@ -27,6 +28,8 @@ nlog = { path = "crates/logging" }
 storage = { path = "crates/storage" }
 shard_manager = { path = "crates/shard_manager" }
 network = { path = "crates/network" }
+nexusdb-orm-derive = { path = "crates/orm_derive" }
+pollster = "0.4"
 libc = "0.2"
 thiserror = "2"
 
@@ -34,5 +37,4 @@ thiserror = "2"
 windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
 
 [dev-dependencies]
-pollster = "0.4"
 tempfile = "3"

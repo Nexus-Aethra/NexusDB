@@ -141,6 +141,7 @@ pub(crate) fn parse_primary(p: &mut P) -> Result<Pred<Cond>, String> {
             op: CmpOp::Eq,
             val: SqlValue::Subquery(stmt),
             set: vec![],
+            is_null_check: false,
         }));
     }
     if p.peek() == Some(&Tok::LParen) {
@@ -197,6 +198,7 @@ pub(crate) fn parse_where_atom(p: &mut P) -> Result<Pred<Cond>, String> {
                 op: CmpOp::In,
                 val: SqlValue::Subquery(stmt),
                 set: vec![],
+                is_null_check: false,
             });
             return Ok(if negated_in {
                 Pred::Not(Box::new(leaf))
@@ -209,9 +211,6 @@ pub(crate) fn parse_where_atom(p: &mut P) -> Result<Pred<Cond>, String> {
         let mut set = Vec::new();
         loop {
             let v = p.value()?;
-            if v == SqlValue::Null {
-                return Err("NULL is not valid in IN list".into());
-            }
             set.push(v);
             match p.next()? {
                 Tok::Comma => continue,
@@ -228,6 +227,7 @@ pub(crate) fn parse_where_atom(p: &mut P) -> Result<Pred<Cond>, String> {
             op: CmpOp::In,
             val: SqlValue::Null,
             set,
+            is_null_check: false,
         });
         return Ok(if negated_in {
             Pred::Not(Box::new(leaf))
@@ -250,12 +250,14 @@ pub(crate) fn parse_where_atom(p: &mut P) -> Result<Pred<Cond>, String> {
             op: CmpOp::Ge,
             val: a,
             set: vec![],
+            is_null_check: false,
         });
         conds.push(Cond {
             col,
             op: CmpOp::Le,
             val: b,
             set: vec![],
+            is_null_check: false,
         });
     } else if p.try_kw("LIKE") {
         // 仅前缀模式 'p%' → [p, p+1) 字节范围 (与 starts_with 精确等价);
@@ -280,6 +282,7 @@ pub(crate) fn parse_where_atom(p: &mut P) -> Result<Pred<Cond>, String> {
                     op: CmpOp::Eq,
                     val: SqlValue::Str(pat),
                     set: vec![],
+                    is_null_check: false,
                 });
             }
             Some(i) if i == pat.len() - 1 => {
@@ -299,6 +302,7 @@ pub(crate) fn parse_where_atom(p: &mut P) -> Result<Pred<Cond>, String> {
                         op: CmpOp::Ge,
                         val: SqlValue::Str(prefix.clone()),
                         set: vec![],
+                        is_null_check: false,
                     });
                     // 上界 = 前缀末个非 0xFF 字节 +1 截断; 全 0xFF → 无上界
                     let mut hi = prefix;
@@ -312,6 +316,7 @@ pub(crate) fn parse_where_atom(p: &mut P) -> Result<Pred<Cond>, String> {
                             op: CmpOp::Lt,
                             val: SqlValue::Str(hi),
                             set: vec![],
+                            is_null_check: false,
                         });
                     }
                 }
@@ -327,6 +332,7 @@ pub(crate) fn parse_where_atom(p: &mut P) -> Result<Pred<Cond>, String> {
             op: if not { CmpOp::Ne } else { CmpOp::Eq },
             val: SqlValue::Null,
             set: vec![],
+            is_null_check: true,
         });
         return Ok(leaf);
     } else {
@@ -343,6 +349,7 @@ pub(crate) fn parse_where_atom(p: &mut P) -> Result<Pred<Cond>, String> {
                 op: CmpOp::JsonExists,
                 val: key,
                 set: vec![],
+                is_null_check: false,
             });
         } else {
             let op = match p.next()? {
@@ -362,6 +369,7 @@ pub(crate) fn parse_where_atom(p: &mut P) -> Result<Pred<Cond>, String> {
                     op,
                     val: SqlValue::Subquery(stmt),
                     set: vec![],
+                    is_null_check: false,
                 }));
             }
             // ⭐ F74: col op ident (非 NULL) → ColRef (关联子查询相关列; decorrelate 前收集)
@@ -379,19 +387,18 @@ pub(crate) fn parse_where_atom(p: &mut P) -> Result<Pred<Cond>, String> {
                     op,
                     val: SqlValue::ColRef(rhs),
                     set: vec![],
+                    is_null_check: false,
                 }));
             }
             // ⭐ P0-1: 字面量算术折叠 (`a = 1+2` → `a = 3`)
             let rv = p.value()?;
             let val = fold_cond_arith(p, rv)?;
-            if val == SqlValue::Null {
-                return Err("NULL is not a valid comparison bound".into());
-            }
             conds.push(Cond {
                 col,
                 op,
                 val,
                 set: vec![],
+                is_null_check: false,
             });
         }
     }

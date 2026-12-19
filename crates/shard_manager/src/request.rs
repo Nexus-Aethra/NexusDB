@@ -632,6 +632,13 @@ pub enum BatchOp {
         pk: Vec<u8>,
         values: Vec<storage::row::ColValue>,
     },
+    /// 仅当主键不存在时插入；检查与写入在 shard 内原子完成。
+    RowInsert {
+        db: std::sync::Arc<str>,
+        table: std::sync::Arc<str>,
+        pk: Vec<u8>,
+        values: Vec<storage::row::ColValue>,
+    },
     /// 主键点查: 回 GetValue (TAG_ROW 字节).
     RowGet {
         db: std::sync::Arc<str>,
@@ -856,6 +863,7 @@ impl BatchOp {
             // ⭐ Q5: row op 以 PK 为路由 key (索引行与 row co-location 的根基);
             // IndexScan 是广播 op 不走 locator 路由, 兜底返回空 key.
             RowPut { db, table, pk, .. }
+            | RowInsert { db, table, pk, .. }
             | RowGet { db, table, pk }
             | RowDelete { db, table, pk }
             | RowUpdate { db, table, pk, .. }
@@ -973,6 +981,7 @@ impl BatchOp {
             MultiGet { .. } | MultiPut { .. } | MultiPutNx { .. } => None,
             // ⭐ Q5: SQL row op 的 pk 是二进制主键, 不参与 RESP 冒号选表
             RowPut { .. }
+            | RowInsert { .. }
             | RowGet { .. }
             | RowDelete { .. }
             | RowUpdate { .. }

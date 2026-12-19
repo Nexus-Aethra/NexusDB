@@ -256,6 +256,22 @@ pub(crate) fn exec_row_put(
     }
 }
 
+/// shard 内原子地检查主键不存在并写入。
+pub(crate) fn exec_row_insert(
+    e: &mut storage::StorageEngine,
+    db: &str,
+    table: &str,
+    pk: &[u8],
+    values: &[storage::row::ColValue],
+) -> crate::request::BatchResult {
+    use crate::request::BatchResult;
+    match block_on_io(e.row_get(db, table, pk)) {
+        Ok(None) => exec_row_put(e, db, table, pk, values),
+        Ok(Some(_)) => BatchResult::Error("duplicate primary key".into()),
+        Err(err) => BatchResult::Error(err.to_string()),
+    }
+}
+
 /// ⭐ Phase Scan: 列出表内 String 类型 user keys (BTree 有序, 跨 leaf 游标).
 ///
 /// 行为契约:
@@ -453,6 +469,17 @@ pub(crate) fn exec_txn_apply(
                 pk: pk.clone(),
                 values: values.clone(),
             }),
+            BatchOp::RowInsert {
+                db,
+                table,
+                pk,
+                values,
+            } => Some(storage::segment_txn::TxnWriteOp::RowInsert {
+                db: db.to_string(),
+                table: table.to_string(),
+                pk: pk.clone(),
+                values: values.clone(),
+            }),
             BatchOp::RowDelete { db, table, pk } => {
                 Some(storage::segment_txn::TxnWriteOp::RowDelete {
                     db: db.to_string(),
@@ -532,10 +559,45 @@ pub(crate) fn exec_txn_apply(
         }
     }
     // --- 顺序应用前预检 ---
+    // fallback 路径按操作顺序维护逻辑存在性，允许 DELETE→INSERT / INSERT→DELETE→INSERT。
+    let mut logical_exists: std::collections::HashMap<(String, String, Vec<u8>), bool> =
+        std::collections::HashMap::new();
+    for op in &ops {
+        let (db, table, key) = op.locator();
+        let row_key = (db.to_string(), table.to_string(), key.to_vec());
+        match op {
+            BatchOp::RowInsert { .. } => {
+                let exists = match logical_exists.get(&row_key) {
+                    Some(exists) => *exists,
+                    None => match block_on_io(e.row_get(db, table, key)) {
+                        Ok(value) => value.is_some(),
+                        Err(err) => return BatchResult::Error(err.to_string()),
+                    },
+                };
+                if exists {
+                    return BatchResult::Error("duplicate primary key".into());
+                }
+                logical_exists.insert(row_key, true);
+            }
+            BatchOp::RowDelete { .. } => {
+                logical_exists.insert(row_key, false);
+            }
+            BatchOp::RowPut { .. } | BatchOp::RowPatchUpsert { .. } => {
+                logical_exists.insert(row_key, true);
+            }
+            _ => {}
+        }
+    }
     let mut batch_uniques: std::collections::HashMap<(String, u32, Vec<u8>), Vec<u8>> =
         std::collections::HashMap::new();
     for op in &ops {
         if let BatchOp::RowPut {
+            db,
+            table,
+            pk,
+            values,
+        }
+        | BatchOp::RowInsert {
             db,
             table,
             pk,
@@ -1105,6 +1167,12 @@ pub(crate) fn exec_task_op(
             ref pk,
             ref values,
         } => exec_row_put(e, db, table, pk, values),
+        crate::request::BatchOp::RowInsert {
+            ref db,
+            ref table,
+            ref pk,
+            ref values,
+        } => exec_row_insert(e, db, table, pk, values),
         crate::request::BatchOp::RowGet {
             ref db,
             ref table,

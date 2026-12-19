@@ -263,6 +263,7 @@ mod tests {
                 op: CmpOp::Eq,
                 val: SqlValue::Str(b"app.users".to_vec()),
                 set: vec![],
+                is_null_check: false,
             }),
             order: vec![],
             limit: None,

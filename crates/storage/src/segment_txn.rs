@@ -37,6 +37,12 @@ pub enum TxnWriteOp {
         pk: Vec<u8>,
         values: Vec<ColValue>,
     },
+    RowInsert {
+        db: String,
+        table: String,
+        pk: Vec<u8>,
+        values: Vec<ColValue>,
+    },
     RowDelete {
         db: String,
         table: String,
@@ -83,6 +89,7 @@ impl TxnWriteOp {
             TxnWriteOp::Put { db, table, .. }
             | TxnWriteOp::Delete { db, table, .. }
             | TxnWriteOp::RowPut { db, table, .. }
+            | TxnWriteOp::RowInsert { db, table, .. }
             | TxnWriteOp::RowDelete { db, table, .. }
             | TxnWriteOp::RowUpdate { db, table, .. }
             | TxnWriteOp::RowUnset { db, table, .. }
@@ -176,6 +183,7 @@ impl StorageEngine {
         pk: &[u8],
         values: &[ColValue],
         count_delta: bool,
+        insert_only: bool,
     ) -> Result<(), RegistryError> {
         let schema: Arc<TableSchema> = self
             .get_schema(db, table)
@@ -184,6 +192,9 @@ impl StorageEngine {
         let new_bytes = row::encode_row(&schema, values).map_err(schema_err)?;
         let rk = ks::encode_string(pk);
         let old = self.stage_read(stage, db, table, &rk).await?;
+        if insert_only && old.is_some() {
+            return Err(schema_err("duplicate primary key"));
+        }
         let old_values = match &old {
             Some(bytes) if bytes.first() == Some(&row::TAG_ROW) => {
                 Some(row::decode_row(&schema, bytes).map_err(schema_err)?)
@@ -400,7 +411,7 @@ impl StorageEngine {
                 SetVal::Expr(e) => row::eval_row_expr(e, &values),
             };
         }
-        self.stage_row_put(stage, db, table, pk, &values, false)
+        self.stage_row_put(stage, db, table, pk, &values, false, false)
             .await
     }
 
@@ -433,7 +444,7 @@ impl StorageEngine {
             }
         }
         if changed {
-            self.stage_row_put(stage, db, table, pk, &values, false)
+            self.stage_row_put(stage, db, table, pk, &values, false, false)
                 .await?;
         }
         Ok(())
@@ -468,7 +479,7 @@ impl StorageEngine {
             return Ok(());
         }
         values[i] = val.clone();
-        self.stage_row_put(stage, db, table, pk, &values, false)
+        self.stage_row_put(stage, db, table, pk, &values, false, false)
             .await
     }
 
@@ -488,7 +499,7 @@ impl StorageEngine {
         let rk = ks::encode_string(pk);
         let Some(old) = self.stage_read(stage, db, table, &rk).await? else {
             return self
-                .stage_row_put(stage, db, table, pk, insert_values, true)
+                .stage_row_put(stage, db, table, pk, insert_values, true, false)
                 .await;
         };
         let mut values = row::decode_row(&schema, &old).map_err(schema_err)?;
@@ -502,7 +513,7 @@ impl StorageEngine {
                 SetVal::Expr(e) => row::eval_row_expr(e, &values),
             };
         }
-        self.stage_row_put(stage, db, table, pk, &values, false)
+        self.stage_row_put(stage, db, table, pk, &values, false, false)
             .await
     }
 
@@ -559,7 +570,7 @@ impl StorageEngine {
             _ => return Err(schema_err("increment requires a numeric SQL column")),
         };
         values[i] = next;
-        self.stage_row_put(stage, db, table, pk, &values, false)
+        self.stage_row_put(stage, db, table, pk, &values, false, false)
             .await
     }
 
@@ -644,7 +655,16 @@ impl StorageEngine {
                     pk,
                     values,
                 } => {
-                    self.stage_row_put(&mut stage, db, table, pk, values, true)
+                    self.stage_row_put(&mut stage, db, table, pk, values, true, false)
+                        .await?;
+                }
+                TxnWriteOp::RowInsert {
+                    db,
+                    table,
+                    pk,
+                    values,
+                } => {
+                    self.stage_row_put(&mut stage, db, table, pk, values, true, true)
                         .await?;
                 }
                 TxnWriteOp::RowDelete { db, table, pk } => {

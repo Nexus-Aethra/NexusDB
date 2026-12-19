@@ -694,32 +694,59 @@ pub(crate) fn eval_having_pred(
     row: &[ColValue],
     pred: &Pred<(usize, sql::CmpOp, sql::SqlValue)>,
 ) -> bool {
+    eval_having_pred_nullable(row, pred) == Some(true)
+}
+
+fn eval_having_pred_nullable(
+    row: &[ColValue],
+    pred: &Pred<(usize, sql::CmpOp, sql::SqlValue)>,
+) -> Option<bool> {
     match pred {
         Pred::Leaf((idx, op, val)) => {
+            if matches!(val, sql::SqlValue::Null) || matches!(row[*idx], ColValue::Null) {
+                return None;
+            }
             let rhs = match val {
                 sql::SqlValue::Int(x) => ColValue::I64(*x),
                 sql::SqlValue::Float(x) => ColValue::F64(*x),
                 sql::SqlValue::Str(s) => ColValue::Bytes(s.clone()),
-                _ => return false,
+                _ => return Some(false),
             };
-            if matches!(row[*idx], ColValue::Null) {
-                return false; // NULL 不满足任何比较 (SQL 语义)
-            }
             let ord = cmp_colvalue(&row[*idx], &rhs);
-            match op {
+            Some(match op {
                 sql::CmpOp::Eq => ord.is_eq(),
                 sql::CmpOp::Ne => ord.is_ne(),
                 sql::CmpOp::Gt => ord.is_gt(),
                 sql::CmpOp::Ge => ord.is_ge(),
                 sql::CmpOp::Lt => ord.is_lt(),
                 sql::CmpOp::Le => ord.is_le(),
-                sql::CmpOp::In => false,         // HAVING 不支持 IN
-                sql::CmpOp::JsonExists => false, // HAVING 不支持 JSONB '?'
-            }
+                sql::CmpOp::In => false,
+                sql::CmpOp::JsonExists => false,
+            })
         }
-        Pred::And(v) => v.iter().all(|p| eval_having_pred(row, p)),
-        Pred::Or(v) => v.iter().any(|p| eval_having_pred(row, p)),
-        Pred::Not(b) => !eval_having_pred(row, b),
+        Pred::And(v) => {
+            let mut unknown = false;
+            for child in v {
+                match eval_having_pred_nullable(row, child) {
+                    Some(false) => return Some(false),
+                    None => unknown = true,
+                    Some(true) => {}
+                }
+            }
+            if unknown { None } else { Some(true) }
+        }
+        Pred::Or(v) => {
+            let mut unknown = false;
+            for child in v {
+                match eval_having_pred_nullable(row, child) {
+                    Some(true) => return Some(true),
+                    None => unknown = true,
+                    Some(false) => {}
+                }
+            }
+            if unknown { None } else { Some(false) }
+        }
+        Pred::Not(inner) => eval_having_pred_nullable(row, inner).map(|value| !value),
     }
 }
 
@@ -1133,5 +1160,16 @@ mod tests {
         agg.limit = Some(10);
         let (_, rows) = materialize_select_agg(&mut agg).expect("limit 内应正常");
         assert_eq!(rows.len(), 10);
+    }
+
+    #[test]
+    fn having_null_comparison_stays_unknown_under_not() {
+        let row = vec![ColValue::I64(1), ColValue::Null];
+        let pred = Pred::Not(Box::new(Pred::Leaf((
+            1,
+            sql::CmpOp::Eq,
+            sql::SqlValue::Null,
+        ))));
+        assert!(!eval_having_pred(&row, &pred));
     }
 }

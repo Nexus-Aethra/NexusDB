@@ -142,6 +142,7 @@ pub fn negate_cond(cond: &Cond) -> Option<Cond> {
         op,
         val: cond.val.clone(),
         set: vec![],
+        is_null_check: cond.is_null_check,
     })
 }
 
@@ -150,6 +151,7 @@ pub trait OrEqInLeaf {
     fn op(&self) -> CmpOp;
     fn val(&self) -> &SqlValue;
     fn set(&self) -> &Vec<SqlValue>;
+    fn is_null_check(&self) -> bool;
     fn col_key(&self) -> &str;
     fn build_in(col: &Self, set: Vec<SqlValue>) -> Self;
 }
@@ -164,6 +166,9 @@ impl OrEqInLeaf for Cond {
     fn set(&self) -> &Vec<SqlValue> {
         &self.set
     }
+    fn is_null_check(&self) -> bool {
+        self.is_null_check
+    }
     fn col_key(&self) -> &str {
         &self.col
     }
@@ -173,6 +178,7 @@ impl OrEqInLeaf for Cond {
             op: CmpOp::In,
             val: SqlValue::Null,
             set,
+            is_null_check: false,
         }
     }
 }
@@ -187,6 +193,9 @@ impl OrEqInLeaf for JoinCond {
     fn set(&self) -> &Vec<SqlValue> {
         &self.set
     }
+    fn is_null_check(&self) -> bool {
+        self.is_null_check
+    }
     fn col_key(&self) -> &str {
         &self.col.col
     }
@@ -196,6 +205,7 @@ impl OrEqInLeaf for JoinCond {
             op: CmpOp::In,
             val: SqlValue::Null,
             set,
+            is_null_check: false,
         }
     }
 }
@@ -217,14 +227,18 @@ where
             let mut ok = true;
             for b in v {
                 match b {
-                    Pred::Leaf(c) if c.op() == CmpOp::Eq && c.set().is_empty() => match col {
-                        None => col = Some(c.col_key()),
-                        Some(ex) if ex != c.col_key() => {
-                            ok = false;
-                            break;
+                    Pred::Leaf(c)
+                        if c.op() == CmpOp::Eq && c.set().is_empty() && !c.is_null_check() =>
+                    {
+                        match col {
+                            None => col = Some(c.col_key()),
+                            Some(ex) if ex != c.col_key() => {
+                                ok = false;
+                                break;
+                            }
+                            _ => {}
                         }
-                        _ => {}
-                    },
+                    }
                     _ => {
                         ok = false;
                         break;
@@ -303,6 +317,7 @@ mod tests {
             op,
             val: SqlValue::Int(val),
             set: vec![],
+            is_null_check: false,
         }
     }
 
@@ -413,6 +428,20 @@ mod tests {
             }
             other => panic!("expected In leaf, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn or_eq_in_keeps_is_null_check_separate() {
+        let null_check = Cond {
+            col: "a".into(),
+            op: CmpOp::Eq,
+            val: SqlValue::Null,
+            set: vec![],
+            is_null_check: true,
+        };
+        let p = Pred::Or(vec![Pred::Leaf(null_check), eq("a", 1)]);
+        let (np, _) = normalize_pred_cond(&p);
+        assert!(matches!(np, Pred::Or(_)), "IS NULL 不得并入 IN: {np:?}");
     }
 
     #[test]

@@ -909,6 +909,7 @@ pub fn bind_params(stmt: &SqlStmt, params: &[SqlValue]) -> Result<SqlStmt, Strin
             op: c.op,
             val: subst(&c.val)?,
             set: c.set.iter().map(&subst).collect::<Result<_, _>>()?,
+            is_null_check: c.is_null_check,
         })
     };
     let bind_conds = |pred: &Pred<Cond>| -> Result<Pred<Cond>, String> { pred.try_map(&bind_cond) };
@@ -984,6 +985,7 @@ pub fn bind_params(stmt: &SqlStmt, params: &[SqlValue]) -> Result<SqlStmt, Strin
                         op: c.op,
                         val: subst(&c.val)?,
                         set: c.set.iter().map(&subst).collect::<Result<_, _>>()?,
+                        is_null_check: c.is_null_check,
                     })
                 })?,
                 order: order.clone(),
