@@ -8,7 +8,7 @@ fn build_root() -> PathBuf {
     let executable = std::env::current_exe().expect("current test executable");
     let mut current = executable.parent();
     while let Some(dir) = current {
-        if dir.join("deps").is_dir() && dir.join("build").is_dir() {
+        if dir.join("deps").is_dir() {
             return dir.to_path_buf();
         }
         current = dir.parent();
