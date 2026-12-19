@@ -405,44 +405,12 @@ pub(crate) fn exec_index_scan(
     }
 }
 
-async fn load_precheck_row(
-    e: &mut StorageEngine,
-    schema: &storage::schema::TableSchema,
-    db: &str,
-    table: &str,
-    pk: &[u8],
-) -> Result<Option<Vec<storage::row::ColValue>>, String> {
-    match block_on_io(e.row_get(db, table, pk)) {
-        Ok(Some(bytes)) => storage::row::decode_row(schema, &bytes)
-            .map(Some)
-            .map_err(|err| err.to_string()),
-        Ok(None) => Ok(None),
-        Err(err) => Err(err.to_string()),
-    }
-}
-
-fn row_unique_keys(
-    schema: &storage::schema::TableSchema,
-    values: &[storage::row::ColValue],
-) -> Vec<(u32, Vec<u8>)> {
-    schema
-        .indexes
-        .iter()
-        .filter(|index| index.unique)
-        .filter_map(|index| {
-            storage::sql_rows::index_vals_bytes(schema, index, values)
-                .map(|value| (index.iid, value))
-        })
-        .collect()
-}
-
 /// ⭐ 事务 v1 (F61): COMMIT 原子批 — 先验后写.
 ///
 /// 1. 全部 op 的表 ensure_table (惰性建表)
 /// 2. segment 表事务走暂存式 `apply_segment_txn` (WAL v2 + TxnCommit 先落盘,
 ///    验证/唯一约束在该路径内基于暂存视图完成)
-/// 3. 无法暂存的操作回退顺序路径: 先 RowPut 预检 + 批内 UNIQUE 冲突检查,
-///    再逐 op 执行 + wal_barrier
+/// 3. 无法暂存的操作在写盘前拒绝，不使用非原子 fallback。
 pub(crate) fn exec_txn_apply(
     e: &mut StorageEngine,
     ops: Vec<crate::request::BatchOp>,
@@ -459,13 +427,6 @@ pub(crate) fn exec_txn_apply(
             return BatchResult::Error(
                 "serialization failure: concurrent update detected (retry transaction)".into(),
             );
-        }
-    }
-    // --- 先确保所有涉及表存在 (惰性建表) ---
-    for op in &ops {
-        let (db, table, _) = op.locator();
-        if let Err(err) = block_on_io(e.ensure_table(db, table)) {
-            return BatchResult::Error(err.to_string());
         }
     }
     // --- ⭐ Phase 2/3: segment-format tables use staged transactional apply
@@ -582,152 +543,26 @@ pub(crate) fn exec_txn_apply(
             _ => None,
         })
         .collect();
-    if let Some(stage_ops) = stage_ops {
-        match block_on_io(e.apply_segment_txn(&stage_ops)) {
-            Ok(Some(n)) => return BatchResult::TxnApplied(n),
-            Ok(None) => {} // 无法暂存 → 回退顺序应用
-            Err(err) => return BatchResult::Error(format!("txn apply failed: {err}")),
-        }
-    }
-    // --- 顺序应用前预检 ---
-    // fallback 按操作顺序模拟行状态与 UNIQUE 键释放/认领，保证错误在写盘前暴露。
-    type RowKey = (String, String, Vec<u8>);
-    type UniqueKey = (String, String, u32, Vec<u8>);
-    type TableKey = (String, String);
-    type ReleasedUniqueKeys =
-        std::collections::HashMap<TableKey, std::collections::HashSet<(u32, Vec<u8>)>>;
-    let mut row_state: std::collections::HashMap<RowKey, Option<Vec<storage::row::ColValue>>> =
-        std::collections::HashMap::new();
-    let mut released: ReleasedUniqueKeys = std::collections::HashMap::new();
-    let mut claimed: std::collections::HashMap<UniqueKey, Vec<u8>> =
-        std::collections::HashMap::new();
-    for op in &ops {
-        let is_row_op = matches!(
-            op,
-            BatchOp::RowPut { .. }
-                | BatchOp::RowInsert { .. }
-                | BatchOp::RowDelete { .. }
-                | BatchOp::RowUpdate { .. }
-                | BatchOp::RowUnset { .. }
-                | BatchOp::RowSetNx { .. }
-                | BatchOp::RowPatchUpsert { .. }
-                | BatchOp::RowIncr { .. }
+    let Some(stage_ops) = stage_ops else {
+        return BatchResult::Error(
+            "transaction contains operations that cannot be staged atomically".into(),
         );
-        if !is_row_op {
-            continue;
-        }
-        let (db, table, pk) = op.locator();
-        let row_key = (db.to_string(), table.to_string(), pk.to_vec());
-        let schema = match block_on_io(e.get_schema(db, table)) {
-            Ok(Some(schema)) => schema,
-            Ok(None) => return BatchResult::Error(format!("table {db}.{table} has no schema")),
-            Err(err) => return BatchResult::Error(err.to_string()),
-        };
-        if matches!(
-            op,
-            BatchOp::RowUnset { .. }
-                | BatchOp::RowSetNx { .. }
-                | BatchOp::RowPatchUpsert { .. }
-                | BatchOp::RowIncr { .. }
-        ) {
-            if schema.indexes.iter().any(|index| index.unique) {
-                return BatchResult::Error(
-                    "fallback transaction with complex row mutation on a UNIQUE table is not supported".into(),
-                );
-            }
-            continue;
-        }
-        let old_values = match row_state.get(&row_key) {
-            Some(values) => values.clone(),
-            None => {
-                let values = match block_on_io(load_precheck_row(e, &schema, db, table, pk)) {
-                    Ok(values) => values,
-                    Err(err) => return BatchResult::Error(err),
-                };
-                row_state.insert(row_key.clone(), values.clone());
-                values
-            }
-        };
-        if let Some(values) = &old_values {
-            let table_released = released
-                .entry((db.to_string(), table.to_string()))
-                .or_default();
-            for (iid, value) in row_unique_keys(&schema, values) {
-                table_released.insert((iid, value.clone()));
-                let key = (db.to_string(), table.to_string(), iid, value);
-                if claimed
-                    .get(&key)
-                    .is_some_and(|owner| owner.as_slice() == pk)
-                {
-                    claimed.remove(&key);
-                }
-            }
-        }
-        let new_values = match op {
-            BatchOp::RowPut { values, .. } | BatchOp::RowInsert { values, .. } => {
-                Some(values.clone())
-            }
-            BatchOp::RowUpdate { sets, .. } => old_values.as_ref().map(|values| {
-                let mut values = values.clone();
-                for (index, set) in sets {
-                    let value = match set {
-                        storage::row::SetVal::Val(value) => value.clone(),
-                        storage::row::SetVal::Expr(expression) => {
-                            storage::row::eval_row_expr(expression, &values)
-                        }
-                    };
-                    if let Some(slot) = values.get_mut(*index as usize) {
-                        *slot = value;
-                    }
-                }
-                values
-            }),
-            BatchOp::RowDelete { .. } => None,
-            _ => continue,
-        };
-        if matches!(op, BatchOp::RowInsert { .. }) && old_values.is_some() {
-            return BatchResult::Error("duplicate primary key".into());
-        }
-        if let Some(values) = new_values {
-            let table_released = released
-                .entry((db.to_string(), table.to_string()))
-                .or_default();
-            if let Err(err) =
-                block_on_io(e.row_put_check_with_released(db, table, pk, &values, table_released))
-            {
-                return BatchResult::Error(err.to_string());
-            }
-            for (iid, value) in row_unique_keys(&schema, &values) {
-                let key = (db.to_string(), table.to_string(), iid, value);
-                if let Some(previous) = claimed.insert(key, pk.to_vec())
-                    && previous != pk
-                {
-                    return BatchResult::Error(
-                        "duplicate key on unique column (within transaction)".into(),
-                    );
-                }
-            }
-            row_state.insert(row_key, Some(values));
-        } else {
-            row_state.insert(row_key, None);
+    };
+    // --- 先确保所有涉及表存在 (惰性建表) ---
+    for op in &ops {
+        let (db, table, _) = op.locator();
+        if let Err(err) = block_on_io(e.ensure_table(db, table)) {
+            return BatchResult::Error(err.to_string());
         }
     }
-    // --- 应用 ---
-    let n = ops.len() as u64;
-    for op in ops {
-        if let BatchResult::Error(err) = exec_task_op(e, op) {
-            return BatchResult::Error(format!("txn partially applied (IO-level): {err}"));
-        }
+    match block_on_io(e.apply_segment_txn(&stage_ops)) {
+        Ok(Some(n)) => BatchResult::TxnApplied(n),
+        Ok(None) => BatchResult::Error("table does not support staged atomic transactions".into()),
+        Err(err) => BatchResult::Error(format!("txn apply failed: {err}")),
     }
-    // --- 事务持久化屏障 (独立于 wal_mode strict/periodic) ---
-    if let Err(err) = block_on_io(e.wal_barrier()) {
-        return BatchResult::Error(format!("txn applied but WAL sync failed: {err}"));
-    }
-    BatchResult::TxnApplied(n)
 }
 
-/// ⭐ 事务 v1 (F61): 单 op 执行 — ShardTask 热路径与 TxnApply 原子批共用.
-/// 从 shard_thread_main 的 ShardTask 臂原样提取, 行为零变化.
+/// ⭐ 单 op 执行 — ShardTask 热路径使用；TxnApply 仅走 staged 事务路径。
 pub(crate) fn exec_task_op(
     e: &mut StorageEngine,
     op: crate::request::BatchOp,

@@ -244,36 +244,10 @@ impl StorageEngine {
         values: &[ColValue],
         old_ivals: &Option<Vec<(u32, Option<Vec<u8>>)>>,
     ) -> Result<(), RegistryError> {
-        self.check_unique_with_released(
-            db,
-            table,
-            schema,
-            pk,
-            values,
-            old_ivals,
-            &std::collections::HashSet::new(),
-        )
-        .await
-    }
-
-    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
-    async fn check_unique_with_released(
-        &mut self,
-        db: &str,
-        table: &str,
-        schema: &crate::schema::TableSchema,
-        pk: &[u8],
-        values: &[ColValue],
-        old_ivals: &Option<Vec<(u32, Option<Vec<u8>>)>>,
-        released: &std::collections::HashSet<(u32, Vec<u8>)>,
-    ) -> Result<(), RegistryError> {
         for idx in schema.indexes.iter().filter(|i| i.unique) {
             let Some(nv) = index_vals_bytes(schema, idx, values) else {
                 continue;
             };
-            if released.contains(&(idx.iid, nv.clone())) {
-                continue;
-            }
             // 值未变 (同 pk 覆盖) 不必探测
             let unchanged = old_ivals
                 .as_ref()
@@ -313,57 +287,6 @@ impl StorageEngine {
             }
         }
         Ok(())
-    }
-
-    /// ⭐ 事务 v1 (F61): row_put 预检 (不写) — TxnApply 先验后写用.
-    /// 检查: schema 存在 / 编码合法 / 旧行类型 / UNIQUE 冲突.
-    pub async fn row_put_check(
-        &mut self,
-        db: &str,
-        table: &str,
-        pk: &[u8],
-        values: &[ColValue],
-    ) -> Result<(), RegistryError> {
-        self.row_put_check_inner(db, table, pk, values, &std::collections::HashSet::new())
-            .await
-    }
-
-    pub async fn row_put_check_with_released(
-        &mut self,
-        db: &str,
-        table: &str,
-        pk: &[u8],
-        values: &[ColValue],
-        released: &std::collections::HashSet<(u32, Vec<u8>)>,
-    ) -> Result<(), RegistryError> {
-        self.row_put_check_inner(db, table, pk, values, released)
-            .await
-    }
-
-    async fn row_put_check_inner(
-        &mut self,
-        db: &str,
-        table: &str,
-        pk: &[u8],
-        values: &[ColValue],
-        released: &std::collections::HashSet<(u32, Vec<u8>)>,
-    ) -> Result<(), RegistryError> {
-        let schema = self
-            .get_schema(db, table)
-            .await?
-            .ok_or_else(|| se(format!("table {db}.{table} has no schema")))?;
-        let _ = row::encode_row(&schema, values).map_err(se)?;
-        let rk = ks::encode_string(pk);
-        let old = self.get_physical(db, table, &rk).await?;
-        let old_ivals = match &old {
-            Some(bytes) if bytes.first() == Some(&row::TAG_ROW) => {
-                Some(index_vals_of(&schema, bytes)?)
-            }
-            Some(_) => return Err(RegistryError::WrongType),
-            None => None,
-        };
-        self.check_unique_with_released(db, table, &schema, pk, values, &old_ivals, released)
-            .await
     }
 
     /// 插入/覆盖一行. `values` 与 schema.columns 一一对应.

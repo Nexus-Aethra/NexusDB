@@ -176,12 +176,12 @@ B+Tree 索引页（LCB-Tree，COW 页）
   - 事务内唯一约束/批内冲突检查、索引 bloom 喂养、行数近似统计维护。
   - 后台维护：`maybe_segment_maintenance`（1s 节流）在 tombstone 累计 ≥64 时批量 purge，segment 数 ≥3 时触发 compact；已接入 shard 主循环。
   - drop_db 清理 per-db segment 目录与 backend；drop_table 释放该表 handle。
-  - 说明：暂存式事务路径支持 Put/Delete/RowPut/RowDelete/RowUpdate；其他 BatchOp 回退既有顺序 TxnApply 路径（v1 语义不变）；跨 shard 事务仍沿用既有 best-effort 边界。
+  - 说明：暂存式事务路径支持 Put/Delete/RowPut/RowInsert/RowDelete/RowUpdate/RowUnset/RowSetNx/RowPatchUpsert/RowIncr；无法暂存的 BatchOp 在写盘前拒绝，不再使用非原子顺序 fallback；跨 shard 事务仍沿用既有 best-effort 边界。
 - **顶层接口对齐（已完成，Stage 1-3）**：
   - 固定格式：所有新表统一使用 `segment_v2`。SQL `CREATE TABLE` 只保留 `PAGE_SIZE`（以及既有 charset 兼容），不再接受 `STORAGE_FORMAT`/`FORMAT`/`TABLE_FORMAT`/`ENGINE`；Embedded `Database::create_table_with_options` 与 `ShardManager::create_table_with_options`（含异步版本）只接收页大小；`SetSchemaOp` 与 2PC 建表请求只携带可选页大小。
   - 元数据暴露：`SHOW CREATE TABLE` 只输出 `PAGE_SIZE=<n>`；`information_schema.tables` 保留常量 `engine=segment_v2` 与 `page_size`，不再提供 `table_format` 列。
   - 可观测性：`information_schema.segment_stats` 与 `SHOW SEGMENT STATUS/STATS` 广播聚合各 shard 的 `db/segments/committed_bytes/records/alive_handles/tombstone_handles/free_handles/pending_tombstones/clean`。
-  - 暂存式事务增强：`TxnWriteOp` 新增 `RowUnset`、`RowSetNx`、`RowPatchUpsert`、`RowIncr`；唯一约束校验基于暂存视图（同一事务内删除后复用唯一值可通过、跨行提交冲突仍拒绝），`exec_txn_apply` 对可暂存的事务先执行暂存式应用，无法暂存时回退预检+顺序路径。
+  - 暂存式事务增强：`TxnWriteOp` 新增 `RowUnset`、`RowSetNx`、`RowPatchUpsert`、`RowIncr`；唯一约束校验基于暂存视图（同一事务内删除后复用唯一值可通过、跨行提交冲突仍拒绝），`exec_txn_apply` 只接受可暂存事务，无法暂存时在写盘前拒绝。
   - 页大小接口：`storage.page_size` / `ShardManagerOptions.page_size` / `EmbeddedOptions.page_size` / `StorageEngine::default_page_size` / SQL `PAGE_SIZE=` 已打通；`SUPPORTED_PAGE_SIZES = [4096, 8192, 16384, 32768]`。
 - **顶层配置与离线工具链（已完成）**：
   - 配置只保留 `storage.page_size`；不再有 `storage.table_format`、`Config::table_format()`、`ShardManagerOptions.table_format` 或 `EmbeddedOptions.table_format`。`create_table` / `ensure_table` 固定创建 `segment_v2` 表，并继承所属 DB 的页大小。
