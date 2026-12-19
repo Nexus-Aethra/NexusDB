@@ -5,6 +5,26 @@ use std::process::Command;
 mod common;
 
 fn build_root() -> PathBuf {
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    let mut candidates = Vec::new();
+    if let Some(target_dir) = std::env::var_os("CARGO_TARGET_DIR") {
+        candidates.push(PathBuf::from(target_dir).join(profile));
+    }
+    candidates.push(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(profile),
+    );
+    for candidate in candidates {
+        if candidate.join("deps").is_dir() {
+            return candidate;
+        }
+    }
+
     let executable = std::env::current_exe().expect("current test executable");
     let mut current = executable.parent();
     while let Some(dir) = current {
@@ -14,7 +34,7 @@ fn build_root() -> PathBuf {
         current = dir.parent();
     }
     panic!(
-        "cannot locate Cargo debug output directory from {}",
+        "cannot locate Cargo output directory from {}",
         executable.display()
     )
 }
