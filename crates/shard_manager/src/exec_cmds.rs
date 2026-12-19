@@ -602,6 +602,20 @@ pub(crate) fn exec_txn_apply(
     let mut claimed: std::collections::HashMap<UniqueKey, Vec<u8>> =
         std::collections::HashMap::new();
     for op in &ops {
+        let is_row_op = matches!(
+            op,
+            BatchOp::RowPut { .. }
+                | BatchOp::RowInsert { .. }
+                | BatchOp::RowDelete { .. }
+                | BatchOp::RowUpdate { .. }
+                | BatchOp::RowUnset { .. }
+                | BatchOp::RowSetNx { .. }
+                | BatchOp::RowPatchUpsert { .. }
+                | BatchOp::RowIncr { .. }
+        );
+        if !is_row_op {
+            continue;
+        }
         let (db, table, pk) = op.locator();
         let row_key = (db.to_string(), table.to_string(), pk.to_vec());
         let schema = match block_on_io(e.get_schema(db, table)) {
@@ -609,6 +623,20 @@ pub(crate) fn exec_txn_apply(
             Ok(None) => return BatchResult::Error(format!("table {db}.{table} has no schema")),
             Err(err) => return BatchResult::Error(err.to_string()),
         };
+        if matches!(
+            op,
+            BatchOp::RowUnset { .. }
+                | BatchOp::RowSetNx { .. }
+                | BatchOp::RowPatchUpsert { .. }
+                | BatchOp::RowIncr { .. }
+        ) {
+            if schema.indexes.iter().any(|index| index.unique) {
+                return BatchResult::Error(
+                    "fallback transaction with complex row mutation on a UNIQUE table is not supported".into(),
+                );
+            }
+            continue;
+        }
         let old_values = match row_state.get(&row_key) {
             Some(values) => values.clone(),
             None => {
@@ -624,8 +652,15 @@ pub(crate) fn exec_txn_apply(
             let table_released = released
                 .entry((db.to_string(), table.to_string()))
                 .or_default();
-            for key in row_unique_keys(&schema, values) {
-                table_released.insert(key);
+            for (iid, value) in row_unique_keys(&schema, values) {
+                table_released.insert((iid, value.clone()));
+                let key = (db.to_string(), table.to_string(), iid, value);
+                if claimed
+                    .get(&key)
+                    .is_some_and(|owner| owner.as_slice() == pk)
+                {
+                    claimed.remove(&key);
+                }
             }
         }
         let new_values = match op {
