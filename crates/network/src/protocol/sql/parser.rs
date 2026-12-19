@@ -904,11 +904,16 @@ pub fn bind_params(stmt: &SqlStmt, params: &[SqlValue]) -> Result<SqlStmt, Strin
         }
     };
     let bind_cond = |c: &Cond| -> Result<Cond, String> {
+        let mut set = c.set.iter().map(&subst).collect::<Result<Vec<_>, _>>()?;
+        if c.op == CmpOp::In {
+            sort_in_set(&mut set);
+        }
         Ok(Cond {
             col: c.col.clone(),
             op: c.op,
             val: subst(&c.val)?,
-            set: c.set.iter().map(&subst).collect::<Result<_, _>>()?,
+            set,
+            is_null_check: c.is_null_check,
         })
     };
     let bind_conds = |pred: &Pred<Cond>| -> Result<Pred<Cond>, String> { pred.try_map(&bind_cond) };
@@ -979,11 +984,16 @@ pub fn bind_params(stmt: &SqlStmt, params: &[SqlValue]) -> Result<SqlStmt, Strin
                 joins: joins.clone(),
                 items: items.clone(),
                 conds: conds.try_map(&|c: &JoinCond| {
+                    let mut set = c.set.iter().map(&subst).collect::<Result<Vec<_>, _>>()?;
+                    if c.op == CmpOp::In {
+                        sort_in_set(&mut set);
+                    }
                     Ok::<_, String>(JoinCond {
                         col: c.col.clone(),
                         op: c.op,
                         val: subst(&c.val)?,
-                        set: c.set.iter().map(&subst).collect::<Result<_, _>>()?,
+                        set,
+                        is_null_check: c.is_null_check,
                     })
                 })?,
                 order: order.clone(),

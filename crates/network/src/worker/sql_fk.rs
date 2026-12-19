@@ -30,12 +30,18 @@ pub fn sql_fk_start(
     // 本表 fks: (col, ref_table, ref_col). 每个 RowPut 的 fk 列值 → 父主键.
     let mut checks: Vec<(String, Vec<u8>)> = Vec::new();
     for op in ops {
-        let BatchOp::RowPut {
+        let (BatchOp::RowPut {
             db: _,
             table: _,
             pk: _,
             values,
-        } = op
+        }
+        | BatchOp::RowInsert {
+            db: _,
+            table: _,
+            pk: _,
+            values,
+        }) = op
         else {
             continue;
         };

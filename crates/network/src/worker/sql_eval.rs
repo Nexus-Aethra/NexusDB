@@ -382,126 +382,172 @@ pub(crate) fn sql_pk_bytes(ty: ColType, v: &ColValue) -> Result<Vec<u8>, String>
 
 /// 行值 vs 全部 WHERE 条件 (AND; NULL 列比较恒 false — SQL 语义).
 /// ⭐ F69: 单条 Cond 判定 (NULL 列恒 false).
-pub(crate) fn eval_cond_leaf(schema: &TableSchema, values: &[ColValue], c: &Cond) -> bool {
+fn eval_cond_leaf_nullable(schema: &TableSchema, values: &[ColValue], c: &Cond) -> Option<bool> {
     use std::cmp::Ordering;
     let Some(i) = schema.col_by_name(&c.col) else {
-        return false; // plan 已校验, 防御
+        return Some(false); // plan 已校验, 防御
     };
     let cv = &values[i as usize];
-    let colty = schema.columns[i as usize].ty; // ⭐ F80: 用于时间/布尔字面量强转
-    // ⭐ S2: IN — 集合任一相等 (NULL 列恒 false)
+    let colty = schema.columns[i as usize].ty;
+    if c.is_null_check {
+        return Some(match c.op {
+            CmpOp::Eq => *cv == ColValue::Null,
+            CmpOp::Ne => *cv != ColValue::Null,
+            _ => false,
+        });
+    }
     if c.op == CmpOp::In {
-        // ⭐ F73: 大同型集合 → 二分 (解析/折叠期已 sort_in_set 排序去重);
-        // 混型/跨型 coercion 保守回退线性
+        if *cv == ColValue::Null {
+            return None;
+        }
+        let mut has_null = false;
         if c.set.len() > 64 {
             match cv {
                 ColValue::I64(x) if c.set.iter().all(|v| matches!(v, SqlValue::Int(_))) => {
-                    return c
-                        .set
-                        .binary_search_by(|v| match v {
-                            SqlValue::Int(b) => b.cmp(x),
-                            _ => std::cmp::Ordering::Less,
-                        })
-                        .is_ok();
+                    return Some(
+                        c.set
+                            .binary_search_by(|v| match v {
+                                SqlValue::Int(b) => b.cmp(x),
+                                _ => std::cmp::Ordering::Less,
+                            })
+                            .is_ok(),
+                    );
                 }
                 ColValue::Bytes(x) if c.set.iter().all(|v| matches!(v, SqlValue::Str(_))) => {
-                    // ⭐ 2026-10-17 (审计 P2): UUID 列的集合元素是 36 字符
-                    // 文本而存储是 16B — 二分前必须逐元素 coercion. 旧实现
-                    // 直接拿文本与 16B 比较, >64 元素的 IN **恒空集**
-                    // (与 ≤64 的线性路径语义不一致).
                     if colty == ColType::Uuid {
                         let mut coerced: Vec<Vec<u8>> = Vec::with_capacity(c.set.len());
-                        let mut all_valid = true;
                         for v in &c.set {
-                            match v {
-                                SqlValue::Str(t) => {
-                                    match std::str::from_utf8(t).ok().and_then(parse_uuid) {
-                                        Some(b) => coerced.push(b),
-                                        None => {
-                                            all_valid = false;
-                                            break;
-                                        }
-                                    }
-                                }
-                                _ => {
-                                    all_valid = false;
-                                    break;
-                                }
-                            }
+                            let SqlValue::Str(s) = v else { unreachable!() };
+                            let uuid = std::str::from_utf8(s).ok().and_then(parse_uuid)?;
+                            coerced.push(uuid);
                         }
-                        if all_valid {
-                            // 文本序与二进制序在大小写混用等情形下可能不同,
-                            // 重排保证二分正确.
-                            coerced.sort_unstable();
-                            return coerced
-                                .binary_search_by(|b| b.as_slice().cmp(x.as_slice()))
-                                .is_ok();
-                        }
-                        // 含非法 UUID 文本 → 落到下方线性路径 (保守正确)
-                    } else {
-                        return c
-                            .set
+                        coerced.sort();
+                        return Some(coerced.binary_search(x).is_ok());
+                    }
+                    return Some(
+                        c.set
                             .binary_search_by(|v| match v {
                                 SqlValue::Str(b) => b.as_slice().cmp(x.as_slice()),
                                 _ => std::cmp::Ordering::Less,
                             })
-                            .is_ok();
-                    }
+                            .is_ok(),
+                    );
                 }
                 _ => {}
             }
         }
-        return c.set.iter().any(|v| {
-            let cvt = coerce_cmp_lit_uuid(colty, v);
-            sql_cmp(cv, cvt.as_ref().unwrap_or(v)) == Some(Ordering::Equal)
-        });
-    }
-    // ⭐ PG 兼容: UUID 列的字面量/参数 (36 字符文本) → 16B (SqlValue::Str 字节载体)
-    // 再比较; 否则 16B 存储值 vs 36 字符文本直接字节比较恒不等.
-    let cval = coerce_cmp_lit_uuid(colty, &c.val);
-    match sql_cmp(cv, cval.as_ref().unwrap_or(&c.val)) {
-        None => false,
-        Some(o) => match c.op {
-            CmpOp::Eq => o == Ordering::Equal,
-            CmpOp::Gt => o == Ordering::Greater,
-            CmpOp::Ge => o != Ordering::Less,
-            CmpOp::Lt => o == Ordering::Less,
-            CmpOp::Le => o != Ordering::Greater,
-            CmpOp::Ne => o != Ordering::Equal, // ⭐ S2
-            CmpOp::In => unreachable!(),
-            CmpOp::JsonExists => {
-                let key = sql_to_col(ColType::Str, &c.val).unwrap_or(ColValue::Null);
-                eval_json_exists(cv, &key)
+        for v in &c.set {
+            if matches!(v, SqlValue::Null) {
+                has_null = true;
+                continue;
             }
-        },
+            let cvt = coerce_cmp_lit_uuid(colty, v);
+            if sql_cmp(cv, cvt.as_ref().unwrap_or(v)) == Some(Ordering::Equal) {
+                return Some(true);
+            }
+        }
+        return if has_null { None } else { Some(false) };
     }
+    if matches!(c.val, SqlValue::Null) {
+        return None;
+    }
+    let cval = coerce_cmp_lit_uuid(colty, &c.val);
+    sql_cmp(cv, cval.as_ref().unwrap_or(&c.val)).map(|o| match c.op {
+        CmpOp::Eq => o == Ordering::Equal,
+        CmpOp::Ne => o != Ordering::Equal,
+        CmpOp::Gt => o == Ordering::Greater,
+        CmpOp::Ge => o != Ordering::Less,
+        CmpOp::Lt => o == Ordering::Less,
+        CmpOp::Le => o != Ordering::Greater,
+        CmpOp::In => unreachable!(),
+        CmpOp::JsonExists => {
+            let key = sql_to_col(ColType::Str, &c.val).unwrap_or(ColValue::Null);
+            eval_json_exists(cv, &key)
+        }
+    })
 }
 
-/// ⭐ F69: WHERE 谓词树递归求值 (And=全真, Or=任一真, Not=取反; NULL 叶子为 false).
+/// ⭐ F69: WHERE 谓词树递归求值 (SQL 三值逻辑).
 pub(crate) fn eval_pred(schema: &TableSchema, values: &[ColValue], pred: &Pred<Cond>) -> bool {
+    eval_pred_nullable(schema, values, pred) == Some(true)
+}
+
+fn eval_pred_nullable(
+    schema: &TableSchema,
+    values: &[ColValue],
+    pred: &Pred<Cond>,
+) -> Option<bool> {
     match pred {
-        Pred::Leaf(c) => eval_cond_leaf(schema, values, c),
-        Pred::And(v) => v.iter().all(|p| eval_pred(schema, values, p)),
-        Pred::Or(v) => v.iter().any(|p| eval_pred(schema, values, p)),
-        Pred::Not(b) => !eval_pred(schema, values, b),
+        Pred::Leaf(c) => eval_cond_leaf_nullable(schema, values, c),
+        Pred::And(v) => {
+            let mut unknown = false;
+            for child in v {
+                match eval_pred_nullable(schema, values, child) {
+                    Some(false) => return Some(false),
+                    None => unknown = true,
+                    Some(true) => {}
+                }
+            }
+            if unknown { None } else { Some(true) }
+        }
+        Pred::Or(v) => {
+            let mut unknown = false;
+            for child in v {
+                match eval_pred_nullable(schema, values, child) {
+                    Some(true) => return Some(true),
+                    None => unknown = true,
+                    Some(false) => {}
+                }
+            }
+            if unknown { None } else { Some(false) }
+        }
+        Pred::Not(inner) => eval_pred_nullable(schema, values, inner).map(|value| !value),
     }
 }
 
 /// ⭐ F69: 系统表专用 eval — `__` 前缀内部标记叶子视为真 (已在生成器处理).
 pub(crate) fn eval_pred_sysq(schema: &TableSchema, values: &[ColValue], pred: &Pred<Cond>) -> bool {
+    eval_pred_sysq_nullable(schema, values, pred) == Some(true)
+}
+
+fn eval_pred_sysq_nullable(
+    schema: &TableSchema,
+    values: &[ColValue],
+    pred: &Pred<Cond>,
+) -> Option<bool> {
     match pred {
-        Pred::Leaf(c) if c.col.starts_with("__") => true,
+        Pred::Leaf(c) if c.col.starts_with("__") => Some(true),
         Pred::Leaf(c) => eval_cond_leaf_sysq(schema, values, c),
-        Pred::And(v) => v.iter().all(|p| eval_pred_sysq(schema, values, p)),
-        Pred::Or(v) => v.iter().any(|p| eval_pred_sysq(schema, values, p)),
-        Pred::Not(b) => !eval_pred_sysq(schema, values, b),
+        Pred::And(v) => {
+            let mut unknown = false;
+            for child in v {
+                match eval_pred_sysq_nullable(schema, values, child) {
+                    Some(false) => return Some(false),
+                    None => unknown = true,
+                    Some(true) => {}
+                }
+            }
+            if unknown { None } else { Some(true) }
+        }
+        Pred::Or(v) => {
+            let mut unknown = false;
+            for child in v {
+                match eval_pred_sysq_nullable(schema, values, child) {
+                    Some(true) => return Some(true),
+                    None => unknown = true,
+                    Some(false) => {}
+                }
+            }
+            if unknown { None } else { Some(false) }
+        }
+        Pred::Not(inner) => eval_pred_sysq_nullable(schema, values, inner).map(|value| !value),
     }
 }
 
 /// ⭐ 2026-10-17 (审计 P2): 系统表虚拟列**全为 Str schema** — 数值字面量
-/// 比较 (如 `ordinal_position > 5`) 会退化成字典序 ("10" < "5").
+/// 比较 (如 `ordinal_position > 5`) 会退化成字典序 ("10" < "5")。
 /// 数值字面量 vs 可解析为数值的文本列值 → 按数值比较; 否则回退通用路径.
-fn eval_cond_leaf_sysq(schema: &TableSchema, values: &[ColValue], c: &Cond) -> bool {
+fn eval_cond_leaf_sysq(schema: &TableSchema, values: &[ColValue], c: &Cond) -> Option<bool> {
     use std::cmp::Ordering;
     if !matches!(c.op, CmpOp::In | CmpOp::JsonExists)
         && matches!(c.val, SqlValue::Int(_) | SqlValue::Float(_))
@@ -509,7 +555,7 @@ fn eval_cond_leaf_sysq(schema: &TableSchema, values: &[ColValue], c: &Cond) -> b
         && let Some((a, b)) = sysq_numeric_pair(&values[i as usize], &c.val)
         && let Some(o) = a.partial_cmp(&b)
     {
-        return match c.op {
+        return Some(match c.op {
             CmpOp::Eq => o == Ordering::Equal,
             CmpOp::Ne => o != Ordering::Equal,
             CmpOp::Gt => o == Ordering::Greater,
@@ -517,9 +563,9 @@ fn eval_cond_leaf_sysq(schema: &TableSchema, values: &[ColValue], c: &Cond) -> b
             CmpOp::Lt => o == Ordering::Less,
             CmpOp::Le => o != Ordering::Greater,
             _ => unreachable!("上方已排除 In/JsonExists"),
-        };
+        });
     }
-    eval_cond_leaf(schema, values, c)
+    eval_cond_leaf_nullable(schema, values, c)
 }
 
 /// 文本/数值列值 vs 数值字面量 → (f64, f64); 任一不可按数值解析 → None.
@@ -578,14 +624,8 @@ fn coerce_cmp_lit_uuid(colty: ColType, v: &SqlValue) -> Option<SqlValue> {
 /// ⭐ P1: 数值列 vs 文本 → 按文本数字解析比较 (PG 文本参数弱类型, 与 sql_to_col 一致).
 pub(crate) fn sql_cmp(cv: &ColValue, sv: &SqlValue) -> Option<std::cmp::Ordering> {
     match (cv, sv) {
-        // ⭐ IS [NOT] NULL (desugar 为 `col = NULL` / `col <> NULL`): NULL 列值 vs NULL
-        // 字面量 → Equal (Eq 匹配 / Ne 不匹配); 非 NULL 值 vs NULL → Greater (Eq false / Ne true).
-        // 标准 SQL 的 `x = NULL` 恒 unknown, 但此处只由 IS [NOT] NULL desugar 产生,
-        // 是专有语义 (需先于 `(Null, _)` 分支匹配).
-        (cv, SqlValue::Null) => Some(match cv {
-            ColValue::Null => std::cmp::Ordering::Equal,
-            _ => std::cmp::Ordering::Greater,
-        }),
+        // 普通比较的任一操作数为 NULL → UNKNOWN；IS [NOT] NULL 由显式标记处理。
+        (_, SqlValue::Null) => None,
         (ColValue::Null, _) => None,
         (ColValue::I64(a), SqlValue::Int(b)) => Some(a.cmp(b)),
         (ColValue::I64(a), SqlValue::Float(b)) => (*a as f64).partial_cmp(b),

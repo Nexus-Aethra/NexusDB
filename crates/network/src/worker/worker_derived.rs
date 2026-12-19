@@ -395,6 +395,7 @@ pub(crate) fn derived_render(
             op: c.op,
             val: c.val.clone(),
             set: c.set.clone(),
+            is_null_check: c.is_null_check,
         })
     }) {
         Ok(p) => p,

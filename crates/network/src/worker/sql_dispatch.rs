@@ -919,9 +919,9 @@ pub(crate) fn conds_to_scan_preds(
         if matches!(ty, ColType::Decimal { .. }) {
             continue;
         }
-        // ⭐ IS [NOT] NULL (desugar 为 =/<> NULL): shard 端有序编码比较不支持 NULL 语义
-        // → 留 worker 残余过滤 (eval 用 sql_cmp 专有分支).
-        if matches!(cond.val, SqlValue::Null) {
+        // ⭐ IS [NOT] NULL 与普通 NULL 比较：shard 端有序编码不支持 NULL 语义，
+        // 留 worker 残余三值过滤。IN 的 val=Null 只是集合哨兵，不能在此跳过。
+        if cond.is_null_check || (cond.op != CmpOp::In && matches!(cond.val, SqlValue::Null)) {
             continue;
         }
         // ⭐ compat: JSONB '?' 无 shard 下推语义 → 纯残余过滤
@@ -942,6 +942,9 @@ pub(crate) fn conds_to_scan_preds(
             let mut set = Vec::with_capacity(cond.set.len());
             let mut all_ok = true;
             for v in &cond.set {
+                if matches!(v, SqlValue::Null) {
+                    continue;
+                }
                 match sql_to_col(ty, v) {
                     Ok(cv) => set.push(cv),
                     Err(_) => {
@@ -989,6 +992,17 @@ pub(crate) fn sql_plan_select(schema: &TableSchema, pred: &Pred<Cond>) -> Result
             let mut bounds: Vec<(Option<ColValue>, Option<ColValue>)> =
                 Vec::with_capacity(branches.len());
             for c in &branches {
+                if c.is_null_check || (c.op != CmpOp::In && matches!(c.val, SqlValue::Null)) {
+                    ok = false;
+                    break;
+                }
+                if c.op == CmpOp::In
+                    && (c.set.len() >= IN_INDEX_MAX_SET
+                        || c.set.iter().any(|v| matches!(v, SqlValue::Null)))
+                {
+                    ok = false;
+                    break;
+                }
                 if !matches!(
                     c.op,
                     CmpOp::Eq | CmpOp::Ge | CmpOp::Le | CmpOp::Gt | CmpOp::Lt | CmpOp::In
@@ -1089,10 +1103,12 @@ pub(crate) fn sql_plan_select(schema: &TableSchema, pred: &Pred<Cond>) -> Result
     };
     // 1. pk 等值点查
     let pk_col = &schema.columns[schema.pk_col as usize];
-    if let Some(c) = conds
-        .iter()
-        .find(|c| c.op == CmpOp::Eq && c.col == pk_col.name)
-    {
+    if let Some(c) = conds.iter().find(|c| {
+        c.op == CmpOp::Eq
+            && c.col == pk_col.name
+            && !c.is_null_check
+            && !matches!(c.val, SqlValue::Null)
+    }) {
         let cv = sql_to_col(pk_col.ty, &c.val)?;
         return Ok(SqlPlan::PkGet {
             pk: sql_pk_bytes(pk_col.ty, &cv)?,
@@ -1105,6 +1121,9 @@ pub(crate) fn sql_plan_select(schema: &TableSchema, pred: &Pred<Cond>) -> Result
         let mut hi: Option<ColValue> = None;
         let mut hit = false;
         for c in conds.iter().filter(|c| c.col == pk_col.name) {
+            if c.is_null_check || matches!(c.val, SqlValue::Null) {
+                continue;
+            }
             match c.op {
                 CmpOp::Ge | CmpOp::Gt => {
                     hit = true;
@@ -1147,6 +1166,9 @@ pub(crate) fn sql_plan_select(schema: &TableSchema, pred: &Pred<Cond>) -> Result
         let mut score: u32 = 0;
         let mut hits: Vec<&Cond> = Vec::new();
         for c in conds.iter().filter(|c| c.col == col.name) {
+            if c.is_null_check || (c.op != CmpOp::In && matches!(c.val, SqlValue::Null)) {
+                continue;
+            }
             let cv_of = |v: &SqlValue| sql_to_col(col.ty, v);
             match c.op {
                 CmpOp::Eq => {
@@ -1184,30 +1206,38 @@ pub(crate) fn sql_plan_select(schema: &TableSchema, pred: &Pred<Cond>) -> Result
                     if c.set.len() >= IN_INDEX_MAX_SET || composite {
                         continue;
                     }
+                    let mut min: Option<ColValue> = None;
+                    let mut max: Option<ColValue> = None;
+                    let mut saw_non_null = false;
+                    for v in &c.set {
+                        if matches!(v, SqlValue::Null) {
+                            continue;
+                        }
+                        let cv = cv_of(v)?;
+                        let enc = storage::sql_rows::index_val_bytes(col.ty, &cv)
+                            .ok_or("bad IN value")?;
+                        saw_non_null = true;
+                        let replace_min = min
+                            .as_ref()
+                            .and_then(|m| storage::sql_rows::index_val_bytes(col.ty, m))
+                            .is_none_or(|me| enc < me);
+                        if replace_min {
+                            min = Some(cv.clone());
+                        }
+                        let replace_max = max
+                            .as_ref()
+                            .and_then(|m| storage::sql_rows::index_val_bytes(col.ty, m))
+                            .is_none_or(|me| enc > me);
+                        if replace_max {
+                            max = Some(cv);
+                        }
+                    }
+                    if !saw_non_null {
+                        continue;
+                    }
                     score += 1;
                     hits.push(c);
                     if lo.is_none() && hi.is_none() {
-                        let mut min: Option<ColValue> = None;
-                        let mut max: Option<ColValue> = None;
-                        for v in &c.set {
-                            let cv = cv_of(v)?;
-                            let enc = storage::sql_rows::index_val_bytes(col.ty, &cv)
-                                .ok_or("bad IN value")?;
-                            let replace_min = min
-                                .as_ref()
-                                .and_then(|m| storage::sql_rows::index_val_bytes(col.ty, m))
-                                .is_none_or(|me| enc < me);
-                            if replace_min {
-                                min = Some(cv.clone());
-                            }
-                            let replace_max = max
-                                .as_ref()
-                                .and_then(|m| storage::sql_rows::index_val_bytes(col.ty, m))
-                                .is_none_or(|me| enc > me);
-                            if replace_max {
-                                max = Some(cv);
-                            }
-                        }
                         lo = min;
                         hi = max;
                     }
@@ -1353,6 +1383,7 @@ mod tests {
             op,
             val,
             set: vec![],
+            is_null_check: false,
         })
     }
 
@@ -1402,6 +1433,7 @@ mod tests {
             op: CmpOp::In,
             val: SqlValue::Null,
             set: (1..=100).map(SqlValue::Int).collect(),
+            is_null_check: false,
         });
         let (np, _) = sql::normalize_pred_cond(&p);
         let plan = sql_plan_select(&schema, &np).unwrap();
@@ -1435,6 +1467,51 @@ mod tests {
             matches!(plan, SqlPlan::PkGet { .. }),
             "pk eq must be PkGet, got {plan:?}"
         );
+    }
+
+    #[test]
+    fn pk_null_comparison_falls_back_to_fullscan() {
+        let schema = test_schema();
+        let plan = sql_plan_select(&schema, &c("id", CmpOp::Eq, SqlValue::Null)).unwrap();
+        assert!(
+            matches!(plan, SqlPlan::FullScan),
+            "NULL 点查应残余过滤: {plan:?}"
+        );
+    }
+
+    #[test]
+    fn in_with_null_uses_only_non_null_index_bounds() {
+        let schema = test_schema();
+        let p = Pred::Leaf(Cond {
+            col: "name".into(),
+            op: CmpOp::In,
+            val: SqlValue::Null,
+            set: vec![SqlValue::Str(b"x".to_vec()), SqlValue::Null],
+            is_null_check: false,
+        });
+        let plan = sql_plan_select(&schema, &p).unwrap();
+        match plan {
+            SqlPlan::Index { lo, hi, .. } => {
+                assert_eq!(lo, Some(ColValue::Bytes(b"x".to_vec())));
+                assert_eq!(hi, Some(ColValue::Bytes(b"x".to_vec())));
+            }
+            other => panic!("IN(NULL,'x') 应使用非空索引界: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn in_scan_predicate_skips_null_members() {
+        let schema = test_schema();
+        let pred = Pred::Leaf(Cond {
+            col: "score".into(),
+            op: CmpOp::In,
+            val: SqlValue::Null,
+            set: vec![SqlValue::Null, SqlValue::Int(1)],
+            is_null_check: false,
+        });
+        let preds = conds_to_scan_preds(&schema, &pred);
+        assert_eq!(preds.len(), 1);
+        assert_eq!(preds[0].set, vec![ColValue::I64(1)]);
     }
 
     #[test]

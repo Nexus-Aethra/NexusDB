@@ -289,33 +289,6 @@ impl StorageEngine {
         Ok(())
     }
 
-    /// ⭐ 事务 v1 (F61): row_put 预检 (不写) — TxnApply 先验后写用.
-    /// 检查: schema 存在 / 编码合法 / 旧行类型 / UNIQUE 冲突.
-    pub async fn row_put_check(
-        &mut self,
-        db: &str,
-        table: &str,
-        pk: &[u8],
-        values: &[ColValue],
-    ) -> Result<(), RegistryError> {
-        let schema = self
-            .get_schema(db, table)
-            .await?
-            .ok_or_else(|| se(format!("table {db}.{table} has no schema")))?;
-        let _ = row::encode_row(&schema, values).map_err(se)?;
-        let rk = ks::encode_string(pk);
-        let old = self.get_physical(db, table, &rk).await?;
-        let old_ivals = match &old {
-            Some(bytes) if bytes.first() == Some(&row::TAG_ROW) => {
-                Some(index_vals_of(&schema, bytes)?)
-            }
-            Some(_) => return Err(RegistryError::WrongType),
-            None => None,
-        };
-        self.check_unique(db, table, &schema, pk, values, &old_ivals)
-            .await
-    }
-
     /// 插入/覆盖一行. `values` 与 schema.columns 一一对应.
     /// 覆盖时先按旧 row 算旧索引值, 变化的索引行删旧写新.
     pub async fn row_put(

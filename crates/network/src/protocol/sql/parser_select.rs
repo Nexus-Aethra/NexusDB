@@ -121,6 +121,7 @@ pub(crate) fn parse_show(p: &mut P) -> Result<SqlStmt, String> {
             op: CmpOp::Eq,
             val: SqlValue::Str(table.into_bytes()),
             set: Vec::new(),
+            is_null_check: false,
         })
     };
     if p.try_kw("TABLES") {
@@ -413,6 +414,7 @@ pub(crate) fn parse_join_from(
         op: c.op,
         val: c.val.clone(),
         set: c.set.clone(),
+        is_null_check: c.is_null_check,
     });
     let order = order_raw
         .into_iter()
@@ -488,6 +490,7 @@ pub(crate) fn parse_having_not(p: &mut P) -> Result<Pred<Cond>, String> {
             op,
             val,
             set: Vec::new(),
+            is_null_check: false,
         }))
     }
 }

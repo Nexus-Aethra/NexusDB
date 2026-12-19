@@ -921,7 +921,7 @@ pub(crate) fn feed_route_bloom(
     if !rlock(&sh.created_here).contains(&ckey) {
         return;
     }
-    let BatchOp::RowPut { values, .. } = op else {
+    let (BatchOp::RowPut { values, .. } | BatchOp::RowInsert { values, .. }) = op else {
         return;
     };
     for idx in schema.indexes.iter() {
@@ -980,7 +980,7 @@ fn resolve_ryow(txn: &TxnState, tkey: &(String, String, Vec<u8>)) -> Option<Ryow
     let mut based_on_disk = false;
     for op in ops {
         match op {
-            BatchOp::RowPut { values, .. } => {
+            BatchOp::RowPut { values, .. } | BatchOp::RowInsert { values, .. } => {
                 cur = Some(values.clone());
                 pending_sets.clear();
                 based_on_disk = false;

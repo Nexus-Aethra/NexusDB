@@ -513,6 +513,7 @@ pub(crate) fn dispatch_resp_command(
                     op,
                     val: SqlValue::Str(val),
                     set: Vec::new(),
+                    is_null_check: false,
                 }));
             }
             let mut items = Vec::with_capacity(fields.len());

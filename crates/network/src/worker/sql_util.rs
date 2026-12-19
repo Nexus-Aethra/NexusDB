@@ -200,6 +200,7 @@ pub(crate) fn decorrelate_exists(outer_table: &str, inner: &SqlStmt) -> Result<P
         op: CmpOp::In,
         val: SqlValue::Subquery(Box::new(new_inner)),
         set: vec![],
+        is_null_check: false,
     }))
 }
 
@@ -289,6 +290,7 @@ pub(crate) fn fold_one_subq(c: &Cond, rows: &[Vec<ColValue>]) -> Result<Pred<Con
             op: CmpOp::In,
             val: SqlValue::Null,
             set,
+            is_null_check: false,
         }));
     }
     // 标量子查询: 0 行→假, 1 行→常量, >1→错
@@ -307,6 +309,7 @@ pub(crate) fn fold_one_subq(c: &Cond, rows: &[Vec<ColValue>]) -> Result<Pred<Con
                 op: c.op,
                 val: sv,
                 set: vec![],
+                is_null_check: c.is_null_check,
             }))
         }
         _ => Err("subquery returns more than one row".into()),

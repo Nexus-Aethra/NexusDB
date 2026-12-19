@@ -757,6 +757,53 @@ impl ShardManager {
         results
     }
 
+    /// Broadcast one batch operation to every shard and return results in
+    /// shard order. Used by the headless SQL executor for schema/table scans.
+    pub fn broadcast_batch(&self, op: BatchOp) -> Vec<BatchResult> {
+        let mut futures = Vec::with_capacity(self.shards.len());
+        for shard in &self.shards {
+            let (reply, future) = PendingReply::new();
+            shard.inbox.push_spin(ShardRequest::Batch {
+                ops: vec![op.clone()],
+                req_id: 0,
+                reply,
+            });
+            futures.push(future);
+        }
+        let mut out = Vec::new();
+        for future in futures {
+            match block_on_v2(future) {
+                Ok(ShardReply::BatchResults(mut results)) => out.append(&mut results),
+                Ok(_) => out.push(BatchResult::Error("unexpected broadcast reply".into())),
+                Err(kind) => out.push(BatchResult::Error(format!("{kind:?}"))),
+            }
+        }
+        out
+    }
+
+    /// Async variant of [`Self::broadcast_batch`].
+    pub async fn broadcast_batch_async(&self, op: BatchOp) -> Vec<BatchResult> {
+        let mut futures = Vec::with_capacity(self.shards.len());
+        for shard in &self.shards {
+            let (reply, future) = PendingReply::new();
+            shard.inbox.push_spin(ShardRequest::Batch {
+                ops: vec![op.clone()],
+                req_id: 0,
+                reply,
+            });
+            futures.push(future);
+        }
+        let mut out = Vec::new();
+        for future in futures {
+            match future.await {
+                Ok(ShardReply::BatchResults(mut results)) => out.append(&mut results),
+                Ok(_) => out.push(BatchResult::Error("unexpected broadcast reply".into())),
+                Err(kind) => out.push(BatchResult::Error(format!("{kind:?}"))),
+            }
+        }
+        out
+    }
+
     /// 获取指定 shard 的 task inbox (供网络层直接 push).
     pub fn task_inbox(&self, shard_id: usize) -> &crate::task_inbox::SharedTaskInbox {
         &self.shards[shard_id].task_inbox

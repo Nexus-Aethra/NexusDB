@@ -487,7 +487,8 @@ mod tests {
                 col: "a".into(),
                 op: CmpOp::Eq,
                 val: SqlValue::Int(1),
-                set: vec![]
+                set: vec![],
+                is_null_check: false,
             }
         );
         assert_eq!(cj[1].op, CmpOp::Ge);
@@ -497,7 +498,8 @@ mod tests {
                 col: "c".into(),
                 op: CmpOp::Lt,
                 val: SqlValue::Str(b"x".to_vec()),
-                set: vec![]
+                set: vec![],
+                is_null_check: false,
             }
         );
         // 无 WHERE / 无 LIMIT
@@ -591,11 +593,19 @@ mod tests {
             parse(b"DROP TABLE t").unwrap(),
             SqlStmt::DropTable { table: "t".into() }
         );
-        assert!(
-            parse(b"SELECT * FROM t WHERE a = NULL")
-                .unwrap_err()
-                .contains("NULL")
-        );
+        let SqlStmt::Select { conds, .. } = parse(b"SELECT * FROM t WHERE a = NULL").unwrap()
+        else {
+            panic!()
+        };
+        let conjuncts = conds.as_conjuncts().unwrap();
+        let cond = &conjuncts[0];
+        assert_eq!(cond.val, SqlValue::Null);
+        assert!(!cond.is_null_check);
+        let SqlStmt::Select { conds, .. } = parse(b"SELECT * FROM t WHERE a IS NULL").unwrap()
+        else {
+            panic!()
+        };
+        assert!(conds.as_conjuncts().unwrap()[0].is_null_check);
         assert!(parse(b"SELECT * FROM t WHERE a ! 1").is_err());
         assert!(parse(b"SELECT * FROM t LIMIT x").is_err());
         assert!(
@@ -647,6 +657,16 @@ mod tests {
         assert_eq!(
             conds.as_conjuncts().unwrap()[0].set,
             vec![SqlValue::Int(2), SqlValue::Int(3)]
+        );
+        let (s, _) = parse_prepared(b"SELECT * FROM t WHERE a IN (?, ?, ?)").unwrap();
+        let bound =
+            bind_params(&s, &[SqlValue::Int(3), SqlValue::Int(1), SqlValue::Int(2)]).unwrap();
+        let SqlStmt::Select { conds, .. } = bound else {
+            panic!()
+        };
+        assert_eq!(
+            conds.as_conjuncts().unwrap()[0].set,
+            vec![SqlValue::Int(1), SqlValue::Int(2), SqlValue::Int(3)]
         );
         // 个数不符 / 混用 / simple query 拒绝 / LIMIT 位置拒绝
         assert!(

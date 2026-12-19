@@ -256,6 +256,22 @@ pub(crate) fn exec_row_put(
     }
 }
 
+/// shard 内原子地检查主键不存在并写入。
+pub(crate) fn exec_row_insert(
+    e: &mut storage::StorageEngine,
+    db: &str,
+    table: &str,
+    pk: &[u8],
+    values: &[storage::row::ColValue],
+) -> crate::request::BatchResult {
+    use crate::request::BatchResult;
+    match block_on_io(e.row_get(db, table, pk)) {
+        Ok(None) => exec_row_put(e, db, table, pk, values),
+        Ok(Some(_)) => BatchResult::Error("duplicate primary key".into()),
+        Err(err) => BatchResult::Error(err.to_string()),
+    }
+}
+
 /// ⭐ Phase Scan: 列出表内 String 类型 user keys (BTree 有序, 跨 leaf 游标).
 ///
 /// 行为契约:
@@ -394,8 +410,7 @@ pub(crate) fn exec_index_scan(
 /// 1. 全部 op 的表 ensure_table (惰性建表)
 /// 2. segment 表事务走暂存式 `apply_segment_txn` (WAL v2 + TxnCommit 先落盘,
 ///    验证/唯一约束在该路径内基于暂存视图完成)
-/// 3. 无法暂存的操作回退顺序路径: 先 RowPut 预检 + 批内 UNIQUE 冲突检查,
-///    再逐 op 执行 + wal_barrier
+/// 3. 无法暂存的操作在写盘前拒绝，不使用非原子 fallback。
 pub(crate) fn exec_txn_apply(
     e: &mut StorageEngine,
     ops: Vec<crate::request::BatchOp>,
@@ -412,13 +427,6 @@ pub(crate) fn exec_txn_apply(
             return BatchResult::Error(
                 "serialization failure: concurrent update detected (retry transaction)".into(),
             );
-        }
-    }
-    // --- 先确保所有涉及表存在 (惰性建表) ---
-    for op in &ops {
-        let (db, table, _) = op.locator();
-        if let Err(err) = block_on_io(e.ensure_table(db, table)) {
-            return BatchResult::Error(err.to_string());
         }
     }
     // --- ⭐ Phase 2/3: segment-format tables use staged transactional apply
@@ -448,6 +456,17 @@ pub(crate) fn exec_txn_apply(
                 pk,
                 values,
             } => Some(storage::segment_txn::TxnWriteOp::RowPut {
+                db: db.to_string(),
+                table: table.to_string(),
+                pk: pk.clone(),
+                values: values.clone(),
+            }),
+            BatchOp::RowInsert {
+                db,
+                table,
+                pk,
+                values,
+            } => Some(storage::segment_txn::TxnWriteOp::RowInsert {
                 db: db.to_string(),
                 table: table.to_string(),
                 pk: pk.clone(),
@@ -524,61 +543,26 @@ pub(crate) fn exec_txn_apply(
             _ => None,
         })
         .collect();
-    if let Some(stage_ops) = stage_ops {
-        match block_on_io(e.apply_segment_txn(&stage_ops)) {
-            Ok(Some(n)) => return BatchResult::TxnApplied(n),
-            Ok(None) => {} // 无法暂存 → 回退顺序应用
-            Err(err) => return BatchResult::Error(format!("txn apply failed: {err}")),
-        }
-    }
-    // --- 顺序应用前预检 ---
-    let mut batch_uniques: std::collections::HashMap<(String, u32, Vec<u8>), Vec<u8>> =
-        std::collections::HashMap::new();
+    let Some(stage_ops) = stage_ops else {
+        return BatchResult::Error(
+            "transaction contains operations that cannot be staged atomically".into(),
+        );
+    };
+    // --- 先确保所有涉及表存在 (惰性建表) ---
     for op in &ops {
-        if let BatchOp::RowPut {
-            db,
-            table,
-            pk,
-            values,
-        } = op
-        {
-            if let Err(err) = block_on_io(e.row_put_check(db, table, pk, values)) {
-                return BatchResult::Error(err.to_string());
-            }
-            // 批内自冲突 (盘上探测看不见未应用的同批写)
-            if let Ok(Some(schema)) = block_on_io(e.get_schema(db, table)) {
-                for idx in schema.indexes.iter().filter(|i| i.unique) {
-                    if let Some(nv) = storage::sql_rows::index_vals_bytes(&schema, idx, values) {
-                        let key = (format!("{db}\u{0}{table}"), idx.iid, nv);
-                        if let Some(prev) = batch_uniques.insert(key, pk.clone())
-                            && &prev != pk
-                        {
-                            return BatchResult::Error(format!(
-                                "duplicate key on unique column '{}' (within transaction)",
-                                schema.columns[idx.col as usize].name
-                            ));
-                        }
-                    }
-                }
-            }
+        let (db, table, _) = op.locator();
+        if let Err(err) = block_on_io(e.ensure_table(db, table)) {
+            return BatchResult::Error(err.to_string());
         }
     }
-    // --- 应用 ---
-    let n = ops.len() as u64;
-    for op in ops {
-        if let BatchResult::Error(err) = exec_task_op(e, op) {
-            return BatchResult::Error(format!("txn partially applied (IO-level): {err}"));
-        }
+    match block_on_io(e.apply_segment_txn(&stage_ops)) {
+        Ok(Some(n)) => BatchResult::TxnApplied(n),
+        Ok(None) => BatchResult::Error("table does not support staged atomic transactions".into()),
+        Err(err) => BatchResult::Error(format!("txn apply failed: {err}")),
     }
-    // --- 事务持久化屏障 (独立于 wal_mode strict/periodic) ---
-    if let Err(err) = block_on_io(e.wal_barrier()) {
-        return BatchResult::Error(format!("txn applied but WAL sync failed: {err}"));
-    }
-    BatchResult::TxnApplied(n)
 }
 
-/// ⭐ 事务 v1 (F61): 单 op 执行 — ShardTask 热路径与 TxnApply 原子批共用.
-/// 从 shard_thread_main 的 ShardTask 臂原样提取, 行为零变化.
+/// ⭐ 单 op 执行 — ShardTask 热路径使用；TxnApply 仅走 staged 事务路径。
 pub(crate) fn exec_task_op(
     e: &mut StorageEngine,
     op: crate::request::BatchOp,
@@ -1105,6 +1089,12 @@ pub(crate) fn exec_task_op(
             ref pk,
             ref values,
         } => exec_row_put(e, db, table, pk, values),
+        crate::request::BatchOp::RowInsert {
+            ref db,
+            ref table,
+            ref pk,
+            ref values,
+        } => exec_row_insert(e, db, table, pk, values),
         crate::request::BatchOp::RowGet {
             ref db,
             ref table,

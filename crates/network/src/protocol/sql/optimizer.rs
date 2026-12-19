@@ -142,6 +142,7 @@ pub fn negate_cond(cond: &Cond) -> Option<Cond> {
         op,
         val: cond.val.clone(),
         set: vec![],
+        is_null_check: cond.is_null_check,
     })
 }
 
@@ -150,7 +151,8 @@ pub trait OrEqInLeaf {
     fn op(&self) -> CmpOp;
     fn val(&self) -> &SqlValue;
     fn set(&self) -> &Vec<SqlValue>;
-    fn col_key(&self) -> &str;
+    fn is_null_check(&self) -> bool;
+    fn col_key(&self) -> String;
     fn build_in(col: &Self, set: Vec<SqlValue>) -> Self;
 }
 
@@ -164,8 +166,11 @@ impl OrEqInLeaf for Cond {
     fn set(&self) -> &Vec<SqlValue> {
         &self.set
     }
-    fn col_key(&self) -> &str {
-        &self.col
+    fn is_null_check(&self) -> bool {
+        self.is_null_check
+    }
+    fn col_key(&self) -> String {
+        self.col.clone()
     }
     fn build_in(col: &Self, set: Vec<SqlValue>) -> Self {
         Cond {
@@ -173,6 +178,7 @@ impl OrEqInLeaf for Cond {
             op: CmpOp::In,
             val: SqlValue::Null,
             set,
+            is_null_check: false,
         }
     }
 }
@@ -187,8 +193,14 @@ impl OrEqInLeaf for JoinCond {
     fn set(&self) -> &Vec<SqlValue> {
         &self.set
     }
-    fn col_key(&self) -> &str {
-        &self.col.col
+    fn is_null_check(&self) -> bool {
+        self.is_null_check
+    }
+    fn col_key(&self) -> String {
+        match &self.col.qualifier {
+            Some(qualifier) => format!("{qualifier}.{}", self.col.col),
+            None => self.col.col.clone(),
+        }
     }
     fn build_in(col: &Self, set: Vec<SqlValue>) -> Self {
         JoinCond {
@@ -196,6 +208,7 @@ impl OrEqInLeaf for JoinCond {
             op: CmpOp::In,
             val: SqlValue::Null,
             set,
+            is_null_check: false,
         }
     }
 }
@@ -212,19 +225,24 @@ where
 {
     match pred {
         Pred::Or(v) => {
-            let mut col: Option<&str> = None;
+            let mut col: Option<String> = None;
             let mut vals: Vec<SqlValue> = Vec::with_capacity(v.len());
             let mut ok = true;
             for b in v {
                 match b {
-                    Pred::Leaf(c) if c.op() == CmpOp::Eq && c.set().is_empty() => match col {
-                        None => col = Some(c.col_key()),
-                        Some(ex) if ex != c.col_key() => {
-                            ok = false;
-                            break;
+                    Pred::Leaf(c)
+                        if c.op() == CmpOp::Eq && c.set().is_empty() && !c.is_null_check() =>
+                    {
+                        let key = c.col_key();
+                        match col {
+                            None => col = Some(key),
+                            Some(ex) if ex != key => {
+                                ok = false;
+                                break;
+                            }
+                            _ => {}
                         }
-                        _ => {}
-                    },
+                    }
                     _ => {
                         ok = false;
                         break;
@@ -303,6 +321,7 @@ mod tests {
             op,
             val: SqlValue::Int(val),
             set: vec![],
+            is_null_check: false,
         }
     }
 
@@ -413,6 +432,44 @@ mod tests {
             }
             other => panic!("expected In leaf, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn or_eq_in_keeps_is_null_check_separate() {
+        let null_check = Cond {
+            col: "a".into(),
+            op: CmpOp::Eq,
+            val: SqlValue::Null,
+            set: vec![],
+            is_null_check: true,
+        };
+        let p = Pred::Or(vec![Pred::Leaf(null_check), eq("a", 1)]);
+        let (np, _) = normalize_pred_cond(&p);
+        assert!(matches!(np, Pred::Or(_)), "IS NULL 不得并入 IN: {np:?}");
+    }
+
+    #[test]
+    fn or_eq_in_join_keeps_table_qualifiers_separate() {
+        let left = JoinCond {
+            col: super::super::ast::QualCol::parse("a.x"),
+            op: CmpOp::Eq,
+            val: SqlValue::Int(1),
+            set: vec![],
+            is_null_check: false,
+        };
+        let right = JoinCond {
+            col: super::super::ast::QualCol::parse("b.x"),
+            op: CmpOp::Eq,
+            val: SqlValue::Int(2),
+            set: vec![],
+            is_null_check: false,
+        };
+        let p = Pred::Or(vec![Pred::Leaf(left), Pred::Leaf(right)]);
+        let merged = or_eq_to_in(&p);
+        assert!(
+            matches!(merged, Pred::Or(_)),
+            "跨表同名列不得合并: {merged:?}"
+        );
     }
 
     #[test]

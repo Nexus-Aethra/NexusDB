@@ -1392,6 +1392,12 @@ pub(crate) fn shard_thread_main(
                                     pk,
                                     values,
                                 } => exec_row_put(e, &db, &table, &pk, &values),
+                                BatchOp::RowInsert {
+                                    db,
+                                    table,
+                                    pk,
+                                    values,
+                                } => exec_row_insert(e, &db, &table, &pk, &values),
                                 BatchOp::RowGet { db, table, pk } => {
                                     match block_on_io(e.row_get(&db, &table, &pk)) {
                                         Ok(v) => BatchResult::GetValue(v),

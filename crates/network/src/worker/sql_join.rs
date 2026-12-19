@@ -546,33 +546,49 @@ pub(crate) fn join_key(cv: &ColValue) -> Option<Vec<u8>> {
     }
 }
 
-/// ⭐ F67 (JOIN): 单条 WHERE 残余判定 (NULL 列恒 false, 与 sql_eval_conds 同义).
-pub(crate) fn join_cond_pass(cv: &ColValue, cond: &JoinCond) -> bool {
+/// ⭐ F67 (JOIN): 单条 WHERE 残余判定 (SQL 三值逻辑).
+fn join_cond_pass_nullable(cv: &ColValue, cond: &JoinCond) -> Option<bool> {
     use std::cmp::Ordering;
-    if cond.op == CmpOp::In {
-        return cond
-            .set
-            .iter()
-            .any(|v| sql_cmp(cv, v) == Some(Ordering::Equal));
+    if cond.is_null_check {
+        return Some(match cond.op {
+            CmpOp::Eq => *cv == ColValue::Null,
+            CmpOp::Ne => *cv != ColValue::Null,
+            _ => false,
+        });
     }
-    // ⭐ compat: JSONB '?' — 列含顶层键
+    if cond.op == CmpOp::In {
+        if *cv == ColValue::Null {
+            return None;
+        }
+        let mut has_null = false;
+        for v in &cond.set {
+            if matches!(v, SqlValue::Null) {
+                has_null = true;
+                continue;
+            }
+            if sql_cmp(cv, v) == Some(Ordering::Equal) {
+                return Some(true);
+            }
+        }
+        return if has_null { None } else { Some(false) };
+    }
+    if matches!(cond.val, SqlValue::Null) {
+        return None;
+    }
     if cond.op == CmpOp::JsonExists {
         let key = sql_to_col(ColType::Str, &cond.val).unwrap_or(ColValue::Null);
-        return eval_json_exists(cv, &key);
+        return Some(eval_json_exists(cv, &key));
     }
-    match sql_cmp(cv, &cond.val) {
-        None => false,
-        Some(o) => match cond.op {
-            CmpOp::Eq => o == Ordering::Equal,
-            CmpOp::Ne => o != Ordering::Equal,
-            CmpOp::Gt => o == Ordering::Greater,
-            CmpOp::Ge => o != Ordering::Less,
-            CmpOp::Lt => o == Ordering::Less,
-            CmpOp::Le => o != Ordering::Greater,
-            CmpOp::In => unreachable!(),
-            CmpOp::JsonExists => unreachable!(),
-        },
-    }
+    sql_cmp(cv, &cond.val).map(|o| match cond.op {
+        CmpOp::Eq => o == Ordering::Equal,
+        CmpOp::Ne => o != Ordering::Equal,
+        CmpOp::Gt => o == Ordering::Greater,
+        CmpOp::Ge => o != Ordering::Less,
+        CmpOp::Lt => o == Ordering::Less,
+        CmpOp::Le => o != Ordering::Greater,
+        CmpOp::In => unreachable!(),
+        CmpOp::JsonExists => unreachable!(),
+    })
 }
 
 /// ⭐ F69: JOIN WHERE 谓词树递归求值 (叶子 resolve 限定列 → 宽行取值判定).
@@ -582,14 +598,43 @@ pub(crate) fn eval_join_pred(
     wide_pos: &impl Fn(usize, u16) -> usize,
     pred: &Pred<JoinCond>,
 ) -> bool {
+    eval_join_pred_nullable(ctx, row, wide_pos, pred) == Some(true)
+}
+
+fn eval_join_pred_nullable(
+    ctx: &SqlJoinCtx,
+    row: &[ColValue],
+    wide_pos: &impl Fn(usize, u16) -> usize,
+    pred: &Pred<JoinCond>,
+) -> Option<bool> {
     match pred {
         Pred::Leaf(cond) => match sql_join_resolve(ctx, &cond.col) {
-            Ok((t, idx)) => join_cond_pass(&row[wide_pos(t, idx)], cond),
-            Err(_) => false,
+            Ok((t, idx)) => join_cond_pass_nullable(&row[wide_pos(t, idx)], cond),
+            Err(_) => Some(false),
         },
-        Pred::And(v) => v.iter().all(|p| eval_join_pred(ctx, row, wide_pos, p)),
-        Pred::Or(v) => v.iter().any(|p| eval_join_pred(ctx, row, wide_pos, p)),
-        Pred::Not(b) => !eval_join_pred(ctx, row, wide_pos, b),
+        Pred::And(v) => {
+            let mut unknown = false;
+            for child in v {
+                match eval_join_pred_nullable(ctx, row, wide_pos, child) {
+                    Some(false) => return Some(false),
+                    None => unknown = true,
+                    Some(true) => {}
+                }
+            }
+            if unknown { None } else { Some(true) }
+        }
+        Pred::Or(v) => {
+            let mut unknown = false;
+            for child in v {
+                match eval_join_pred_nullable(ctx, row, wide_pos, child) {
+                    Some(true) => return Some(true),
+                    None => unknown = true,
+                    Some(false) => {}
+                }
+            }
+            if unknown { None } else { Some(false) }
+        }
+        Pred::Not(inner) => eval_join_pred_nullable(ctx, row, wide_pos, inner).map(|value| !value),
     }
 }
 
@@ -904,11 +949,17 @@ pub(crate) fn sql_join_broadcast(
             if ti != idx {
                 continue;
             }
+            if cond.is_null_check || (cond.op != CmpOp::In && matches!(cond.val, SqlValue::Null)) {
+                continue;
+            }
             // ⭐ compat: JSONB '?' 无 shard 下推语义 → 纯残余过滤
             if cond.op == CmpOp::JsonExists {
                 continue;
             }
             let ty = schema.columns[cidx as usize].ty;
+            if matches!(ty, ColType::Decimal { .. }) {
+                continue;
+            }
             let op = match cond.op {
                 CmpOp::Eq => shard_manager::PredOp::Eq,
                 CmpOp::Ne => shard_manager::PredOp::Ne,
@@ -920,12 +971,18 @@ pub(crate) fn sql_join_broadcast(
                 CmpOp::JsonExists => unreachable!("上续 continue"),
             };
             if cond.op == CmpOp::In {
+                let non_null = cond
+                    .set
+                    .iter()
+                    .filter(|v| !matches!(v, SqlValue::Null))
+                    .count();
                 let set: Vec<ColValue> = cond
                     .set
                     .iter()
+                    .filter(|v| !matches!(v, SqlValue::Null))
                     .filter_map(|v| sql_to_col(ty, v).ok())
                     .collect();
-                if set.len() == cond.set.len() {
+                if !set.is_empty() && set.len() == non_null {
                     preds.push(shard_manager::ScanPred {
                         col: cidx,
                         op,
@@ -1162,6 +1219,9 @@ pub(crate) fn sql_join_index_hint(
         if ti != idx {
             continue;
         }
+        if cond.is_null_check || (cond.op != CmpOp::In && matches!(cond.val, SqlValue::Null)) {
+            continue;
+        }
         let Some(iid) = iid_of(cidx) else { continue };
         let ty = schema.columns[cidx as usize].ty;
         let Ok(v) = sql_to_col(ty, &cond.val) else {
@@ -1220,4 +1280,45 @@ pub(crate) fn sql_join_index_hint(
         }
     }
     best_eq.map(|(_, h)| h).or(best_range.map(|(_, h)| h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_in_with_null_uses_three_valued_logic() {
+        let cond = JoinCond {
+            col: QualCol::parse("v"),
+            op: CmpOp::In,
+            val: SqlValue::Null,
+            set: vec![SqlValue::Str(b"x".to_vec()), SqlValue::Null],
+            is_null_check: false,
+        };
+        assert_eq!(join_cond_pass_nullable(&ColValue::Null, &cond), None);
+        assert_eq!(
+            join_cond_pass_nullable(&ColValue::Bytes(b"x".to_vec()), &cond),
+            Some(true)
+        );
+        assert_eq!(
+            join_cond_pass_nullable(&ColValue::Bytes(b"y".to_vec()), &cond),
+            None
+        );
+    }
+
+    #[test]
+    fn join_is_null_check_is_distinct_from_equality() {
+        let cond = JoinCond {
+            col: QualCol::parse("v"),
+            op: CmpOp::Eq,
+            val: SqlValue::Null,
+            set: vec![],
+            is_null_check: true,
+        };
+        assert_eq!(join_cond_pass_nullable(&ColValue::Null, &cond), Some(true));
+        assert_eq!(
+            join_cond_pass_nullable(&ColValue::I64(1), &cond),
+            Some(false)
+        );
+    }
 }

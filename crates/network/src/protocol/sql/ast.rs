@@ -260,6 +260,8 @@ pub struct Cond {
     pub val: SqlValue,
     /// ⭐ S2: 仅 In 使用 (非空); 其它算子恒空.
     pub set: Vec<SqlValue>,
+    /// `IS [NOT] NULL` 的显式标记；普通 `= NULL` / `<> NULL` 必须保持 UNKNOWN。
+    pub is_null_check: bool,
 }
 
 /// ⭐ F71 (子查询): EXISTS 哨兵列名 — 真实列名不可为空, 以此区分 EXISTS(无列)
@@ -404,6 +406,7 @@ pub struct JoinCond {
     pub op: CmpOp,
     pub val: SqlValue,
     pub set: Vec<SqlValue>,
+    pub is_null_check: bool,
 }
 
 /// 解析结果 AST.

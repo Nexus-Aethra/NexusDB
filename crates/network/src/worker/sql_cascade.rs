@@ -219,6 +219,7 @@ fn spawn_job(
         op: CmpOp::In,
         val: SqlValue::Null,
         set: sql_vals,
+        is_null_check: false,
     });
     let stmt = match incoming.action {
         FkAction::Cascade => SqlStmt::Delete {
