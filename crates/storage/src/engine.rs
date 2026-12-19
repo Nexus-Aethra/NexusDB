@@ -994,7 +994,7 @@ mod tests {
         let rt = scheduler::SchedHandle::new(scheduler::Scheduler::new());
         rt.set_current();
         let h = scheduler::spawn_on(&rt, f);
-        let _ = rt.drive_until_idle(10_000);
+        let _ = rt.clone().drive_blocking(100_000);
         pollster::block_on(h).unwrap()
     }
 

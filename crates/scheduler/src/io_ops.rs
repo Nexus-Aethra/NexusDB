@@ -18,28 +18,42 @@ use std::os::unix::io::RawFd;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use crate::scheduler::with_current;
-use crate::scheduler::with_current_slot;
+use crate::scheduler::{SubmittedOp, with_current, with_current_slot};
 
 /// 取消被 future drop 遗留的内核请求.
 ///
-/// ⭐ 2026-10-17 (审计新 P1-16): 取消是**异步**的 — 内核在 cancel 生效前
-/// 可能仍在 DMA 读写调用方的 buffer. 旧实现只发 cancel 就返回: future 一
-/// drop, 调用方即可复用/释放 buffer, 与在途 DMA 构成数据竞争 (UB).
-/// 现在: 发 cancel 后**有界等待**该 ud 的 CQE (正常结果或 -ECANCELED
-/// 均可), 确保 DMA 结束后 buffer 才交还调用方.
+/// - **异步路径** (`wait_for_cqe = false`, 仅 PollFd / SelectRead): 从 registry
+///   注销并把 `IORING_OP_ASYNC_CANCEL` 放入 SQ 后立即返回, 不等待 CQE.
+///   PollFd 不持有调用方 buffer, 迟到 CQE 通过 tombstone 静默吸收, 不会唤醒
+///   或污染复用后的 slot; AsyncCancel 自身的 CQE (user_data=0) 同样被忽略.
+/// - **有界等待路径** (`wait_for_cqe = true`, Read/Write/Fsync/Close 及 Fixed
+///   变体): 提交 AsyncCancel 后最多等待 `CANCEL_WAIT_TIMEOUT` 让原请求 CQE
+///   到达, 确保内核 DMA 已结束, 调用方才可安全复用/释放借出的 buffer
+///   (审计 P1-16). 超时则尽力而为返回, 迟到 CQE 仍由 tombstone 吸收.
 ///
-/// Drop 可能发生在 scheduler 已销毁之后 (io_uring 已随 scheduler 回收,
-/// 无在途 DMA, 无需等待) 或 borrow 冲突时 — 两种情况 with_current 返回
-/// None, 直接返回 (尽力而为, 不退化为死锁).
-fn cancel_submitted(user_data: &Cell<Option<u64>>) {
-    let Some(ud) = user_data.take() else {
+/// 若 drop 发生时 scheduler 不可借用 (borrow 冲突/尚未安装 CURRENT), 把
+/// (scheduler_id, user_data, wait_for_cqe) 放入全局 deferred cancel 队列,
+/// 由调度器下一次驱动入口按原 wait 语义执行 (Read/Write 仍做有界同步等待,
+/// 不降级为异步); scheduler 销毁后对应条目会被丢弃.
+fn cancel_submitted(user_data: &Cell<Option<SubmittedOp>>, wait_for_cqe: bool) {
+    let Some(op) = user_data.take() else {
         return;
     };
-    let _ = with_current(|s| {
-        s.cancel_submitted_io(ud);
-        s.drain_cqe_until(ud, std::time::Duration::from_millis(50));
-    });
+    let handled = with_current(|s| {
+        if s.id() != op.scheduler_id {
+            return false;
+        }
+        if wait_for_cqe {
+            s.cancel_submitted_io_sync(op.user_data);
+        } else {
+            s.cancel_submitted_io(op.user_data);
+        }
+        true
+    })
+    .unwrap_or(false);
+    if !handled {
+        crate::scheduler::defer_cancel(op.scheduler_id, op.user_data, wait_for_cqe);
+    }
 }
 
 /// 公共逻辑: 已提交过 → 扫 CQE
@@ -55,10 +69,18 @@ macro_rules! poll_cqe {
             cq.sync();
             // 也扫 CQ, 把任何还没 mark 的 CQE 都 mark 进 registry (drain_completions 可能还没跑).
             // 然后用 take_result 拿结果.
-            while let Some(cqe) = cq.next() {
+            let mut wake_seen = false;
+            for cqe in cq {
                 let ud = cqe.user_data();
                 let result = cqe.result();
                 crate::trace!("io_ops CQE ud={} result={}", ud, result);
+                if ud == crate::scheduler::WAKE_CQE_USER_DATA {
+                    wake_seen = true;
+                    continue;
+                }
+                if ud == crate::scheduler::CANCEL_CQE_USER_DATA {
+                    continue;
+                }
                 // ⭐ 2026-10-17 (审计新 P1-15): 批量 CQ 扫描会 mark **其他**
                 // task 的 CQE (drive_once 先 poll 后 drain: 两轮之间到达的
                 // CQE 都会被下一个被 poll 任务的扫描消费). 旧实现只 mark 不
@@ -67,13 +89,17 @@ macro_rules! poll_cqe {
                 // 与 drain_completions 对齐: mark 后把 owner slot 入 ready
                 // (借用规则: cq 持有 s.ring 的借用, 先收集 slot_id,
                 //  drop(cq) 后统一入队).
-                if s.registry.mark_completed(ud, result)
-                    && let Some(st) = s.registry.inner_peek(ud)
-                {
-                    cross_woke.push(st.slot_id);
+                if s.registry.mark_completed(ud, result) {
+                    if let Some(st) = s.registry.inner_peek(ud) {
+                        cross_woke.push(st.slot_id);
+                    }
+                } else if !s.registry.consume_cancelled_cqe(ud) {
+                    s.registry.record_unknown_cqe();
                 }
             }
-            drop(cq);
+            if wake_seen {
+                s.on_wake_cqe();
+            }
             for slot_id in cross_woke {
                 s.wake_slot(slot_id);
             }
@@ -103,32 +129,17 @@ macro_rules! poll_cqe {
 /// SQ 满时 push 失败 → 立即 sync + submit 腾空间重试.
 macro_rules! submit_sqe {
     ($entry:expr, $slot_id:expr, $cx:expr) => {{
-        let ud = with_current(|s| {
+        with_current(|s| {
             let ud = s.registry.register($slot_id, $cx.waker().clone());
             let e = $entry.user_data(ud);
-            let mut pushed = false;
-            while !pushed {
-                let mut sq = s.ring.submission();
-                match unsafe { sq.push(&e) } {
-                    Ok(()) => {
-                        drop(sq);
-                        pushed = true;
-                    }
-                    Err(_) => {
-                        // SQ 满: sync tail + submit 腾空间后重试 (io_uring 0.6:
-                        // push 失败不会更新 tail, 需显式 sync).
-                        sq.sync();
-                        drop(sq);
-                        s.ring.submit().expect("io_uring submit (sq full flush)");
-                    }
-                }
-            }
-            s.mark_sq_pending();
+            s.push_sqe_entry(&e);
             crate::trace!("io_ops submit_sqe(batch) ud={} slot={}", ud, $slot_id);
-            ud
+            SubmittedOp {
+                user_data: ud,
+                scheduler_id: s.id(),
+            }
         })
-        .expect("no current scheduler");
-        ud
+        .expect("no current scheduler")
     }};
 }
 
@@ -264,7 +275,7 @@ struct Read<'a> {
     fd: RawFd,
     buf: &'a mut [u8],
     offset: u64,
-    user_data: Cell<Option<u64>>,
+    user_data: Cell<Option<SubmittedOp>>,
 }
 
 impl<'a> Future for Read<'a> {
@@ -273,7 +284,8 @@ impl<'a> Future for Read<'a> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
 
-        if let Some(ud) = this.user_data.get() {
+        if let Some(op) = this.user_data.get() {
+            let ud = op.user_data;
             if let Some(code) = poll_cqe!(ud, cx, map_result_usize) {
                 this.user_data.set(None);
                 return Poll::Ready(code);
@@ -289,15 +301,15 @@ impl<'a> Future for Read<'a> {
         )
         .offset(this.offset)
         .build();
-        let ud = submit_sqe!(entry, slot_id, cx);
-        this.user_data.set(Some(ud));
+        let op = submit_sqe!(entry, slot_id, cx);
+        this.user_data.set(Some(op));
         Poll::Pending
     }
 }
 
 impl Drop for Read<'_> {
     fn drop(&mut self) {
-        cancel_submitted(&self.user_data);
+        cancel_submitted(&self.user_data, true);
     }
 }
 
@@ -307,7 +319,7 @@ struct Write<'a> {
     fd: RawFd,
     buf: &'a [u8],
     offset: u64,
-    user_data: Cell<Option<u64>>,
+    user_data: Cell<Option<SubmittedOp>>,
 }
 
 impl<'a> Future for Write<'a> {
@@ -316,7 +328,8 @@ impl<'a> Future for Write<'a> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
 
-        if let Some(ud) = this.user_data.get() {
+        if let Some(op) = this.user_data.get() {
+            let ud = op.user_data;
             if let Some(code) = poll_cqe!(ud, cx, map_result_usize) {
                 this.user_data.set(None);
                 return Poll::Ready(code);
@@ -332,15 +345,15 @@ impl<'a> Future for Write<'a> {
         )
         .offset(this.offset)
         .build();
-        let ud = submit_sqe!(entry, slot_id, cx);
-        this.user_data.set(Some(ud));
+        let op = submit_sqe!(entry, slot_id, cx);
+        this.user_data.set(Some(op));
         Poll::Pending
     }
 }
 
 impl Drop for Write<'_> {
     fn drop(&mut self) {
-        cancel_submitted(&self.user_data);
+        cancel_submitted(&self.user_data, true);
     }
 }
 
@@ -348,7 +361,7 @@ impl Drop for Write<'_> {
 
 struct Fsync {
     fd: RawFd,
-    user_data: Cell<Option<u64>>,
+    user_data: Cell<Option<SubmittedOp>>,
 }
 
 impl Future for Fsync {
@@ -357,7 +370,8 @@ impl Future for Fsync {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
 
-        if let Some(ud) = this.user_data.get() {
+        if let Some(op) = this.user_data.get() {
+            let ud = op.user_data;
             if let Some(code) = poll_cqe!(ud, cx, map_result_unit) {
                 this.user_data.set(None);
                 return Poll::Ready(code);
@@ -367,15 +381,15 @@ impl Future for Fsync {
 
         let slot_id = with_current_slot(|id| id).unwrap_or(0);
         let entry = io_uring::opcode::Fsync::new(io_uring::types::Fd(this.fd)).build();
-        let ud = submit_sqe!(entry, slot_id, cx);
-        this.user_data.set(Some(ud));
+        let op = submit_sqe!(entry, slot_id, cx);
+        this.user_data.set(Some(op));
         Poll::Pending
     }
 }
 
 impl Drop for Fsync {
     fn drop(&mut self) {
-        cancel_submitted(&self.user_data);
+        cancel_submitted(&self.user_data, true);
     }
 }
 
@@ -383,7 +397,7 @@ impl Drop for Fsync {
 
 struct Close {
     fd: RawFd,
-    user_data: Cell<Option<u64>>,
+    user_data: Cell<Option<SubmittedOp>>,
 }
 
 impl Future for Close {
@@ -392,7 +406,8 @@ impl Future for Close {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
 
-        if let Some(ud) = this.user_data.get() {
+        if let Some(op) = this.user_data.get() {
+            let ud = op.user_data;
             if let Some(code) = poll_cqe!(ud, cx, map_result_unit) {
                 this.user_data.set(None);
                 return Poll::Ready(code);
@@ -402,15 +417,15 @@ impl Future for Close {
 
         let slot_id = with_current_slot(|id| id).unwrap_or(0);
         let entry = io_uring::opcode::Close::new(io_uring::types::Fd(this.fd)).build();
-        let ud = submit_sqe!(entry, slot_id, cx);
-        this.user_data.set(Some(ud));
+        let op = submit_sqe!(entry, slot_id, cx);
+        this.user_data.set(Some(op));
         Poll::Pending
     }
 }
 
 impl Drop for Close {
     fn drop(&mut self) {
-        cancel_submitted(&self.user_data);
+        cancel_submitted(&self.user_data, true);
     }
 }
 
@@ -419,7 +434,7 @@ impl Drop for Close {
 struct PollFd {
     fd: RawFd,
     events: libc::c_short,
-    user_data: Cell<Option<u64>>,
+    user_data: Cell<Option<SubmittedOp>>,
 }
 
 impl PollFd {
@@ -447,7 +462,8 @@ impl Future for PollFd {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
 
-        if let Some(ud) = this.user_data.get() {
+        if let Some(op) = this.user_data.get() {
+            let ud = op.user_data;
             if let Some(code) = poll_cqe!(ud, cx, map_result_poll) {
                 this.user_data.set(None);
                 return Poll::Ready(code);
@@ -460,15 +476,16 @@ impl Future for PollFd {
         let entry =
             io_uring::opcode::PollAdd::new(io_uring::types::Fd(this.fd), this.events as u32)
                 .build();
-        let ud = submit_sqe!(entry, slot_id, cx);
-        this.user_data.set(Some(ud));
+        let op = submit_sqe!(entry, slot_id, cx);
+        this.user_data.set(Some(op));
         Poll::Pending
     }
 }
 
 impl Drop for PollFd {
     fn drop(&mut self) {
-        cancel_submitted(&self.user_data);
+        // PollFd 不借出调用方 buffer, 可异步取消立即返回 (SelectRead/ConnWait 热路径).
+        cancel_submitted(&self.user_data, false);
     }
 }
 
@@ -601,7 +618,7 @@ struct ReadFixed<'a> {
     slot: u16,
     buf: &'a mut [u8],
     offset: u64,
-    user_data: Cell<Option<u64>>,
+    user_data: Cell<Option<SubmittedOp>>,
 }
 
 impl<'a> Future for ReadFixed<'a> {
@@ -610,7 +627,8 @@ impl<'a> Future for ReadFixed<'a> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
 
-        if let Some(ud) = this.user_data.get() {
+        if let Some(op) = this.user_data.get() {
+            let ud = op.user_data;
             if let Some(code) = poll_cqe!(ud, cx, map_result_usize) {
                 this.user_data.set(None);
                 return Poll::Ready(code);
@@ -626,15 +644,15 @@ impl<'a> Future for ReadFixed<'a> {
         )
         .offset(this.offset)
         .build();
-        let ud = submit_sqe!(entry, slot_id, cx);
-        this.user_data.set(Some(ud));
+        let op = submit_sqe!(entry, slot_id, cx);
+        this.user_data.set(Some(op));
         Poll::Pending
     }
 }
 
 impl Drop for ReadFixed<'_> {
     fn drop(&mut self) {
-        cancel_submitted(&self.user_data);
+        cancel_submitted(&self.user_data, true);
     }
 }
 
@@ -644,7 +662,7 @@ struct WriteFixed<'a> {
     slot: u16,
     buf: &'a [u8],
     offset: u64,
-    user_data: Cell<Option<u64>>,
+    user_data: Cell<Option<SubmittedOp>>,
 }
 
 impl<'a> Future for WriteFixed<'a> {
@@ -653,7 +671,8 @@ impl<'a> Future for WriteFixed<'a> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
 
-        if let Some(ud) = this.user_data.get() {
+        if let Some(op) = this.user_data.get() {
+            let ud = op.user_data;
             if let Some(code) = poll_cqe!(ud, cx, map_result_usize) {
                 this.user_data.set(None);
                 return Poll::Ready(code);
@@ -669,15 +688,15 @@ impl<'a> Future for WriteFixed<'a> {
         )
         .offset(this.offset)
         .build();
-        let ud = submit_sqe!(entry, slot_id, cx);
-        this.user_data.set(Some(ud));
+        let op = submit_sqe!(entry, slot_id, cx);
+        this.user_data.set(Some(op));
         Poll::Pending
     }
 }
 
 impl Drop for WriteFixed<'_> {
     fn drop(&mut self) {
-        cancel_submitted(&self.user_data);
+        cancel_submitted(&self.user_data, true);
     }
 }
 
@@ -685,7 +704,7 @@ impl Drop for WriteFixed<'_> {
 
 struct FsyncFixed {
     slot: u16,
-    user_data: Cell<Option<u64>>,
+    user_data: Cell<Option<SubmittedOp>>,
 }
 
 impl Future for FsyncFixed {
@@ -694,7 +713,8 @@ impl Future for FsyncFixed {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
 
-        if let Some(ud) = this.user_data.get() {
+        if let Some(op) = this.user_data.get() {
+            let ud = op.user_data;
             if let Some(code) = poll_cqe!(ud, cx, map_result_unit) {
                 this.user_data.set(None);
                 return Poll::Ready(code);
@@ -704,15 +724,15 @@ impl Future for FsyncFixed {
 
         let slot_id = with_current_slot(|id| id).unwrap_or(0);
         let entry = io_uring::opcode::Fsync::new(io_uring::types::Fixed(this.slot as u32)).build();
-        let ud = submit_sqe!(entry, slot_id, cx);
-        this.user_data.set(Some(ud));
+        let op = submit_sqe!(entry, slot_id, cx);
+        this.user_data.set(Some(op));
         Poll::Pending
     }
 }
 
 impl Drop for FsyncFixed {
     fn drop(&mut self) {
-        cancel_submitted(&self.user_data);
+        cancel_submitted(&self.user_data, true);
     }
 }
 
@@ -724,7 +744,7 @@ struct ReadFixedBuf {
     buf_ptr: *mut u8,
     len: u32,
     offset: u64,
-    user_data: Cell<Option<u64>>,
+    user_data: Cell<Option<SubmittedOp>>,
 }
 
 impl Future for ReadFixedBuf {
@@ -733,7 +753,8 @@ impl Future for ReadFixedBuf {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
 
-        if let Some(ud) = this.user_data.get() {
+        if let Some(op) = this.user_data.get() {
+            let ud = op.user_data;
             if let Some(code) = poll_cqe!(ud, cx, map_result_usize) {
                 this.user_data.set(None);
                 return Poll::Ready(code);
@@ -750,15 +771,15 @@ impl Future for ReadFixedBuf {
         )
         .offset(this.offset)
         .build();
-        let ud = submit_sqe!(entry, slot_id, cx);
-        this.user_data.set(Some(ud));
+        let op = submit_sqe!(entry, slot_id, cx);
+        this.user_data.set(Some(op));
         Poll::Pending
     }
 }
 
 impl Drop for ReadFixedBuf {
     fn drop(&mut self) {
-        cancel_submitted(&self.user_data);
+        cancel_submitted(&self.user_data, true);
     }
 }
 
@@ -770,7 +791,7 @@ struct WriteFixedBuf {
     buf_ptr: *const u8,
     len: u32,
     offset: u64,
-    user_data: Cell<Option<u64>>,
+    user_data: Cell<Option<SubmittedOp>>,
 }
 
 impl Future for WriteFixedBuf {
@@ -779,7 +800,8 @@ impl Future for WriteFixedBuf {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
 
-        if let Some(ud) = this.user_data.get() {
+        if let Some(op) = this.user_data.get() {
+            let ud = op.user_data;
             if let Some(code) = poll_cqe!(ud, cx, map_result_usize) {
                 this.user_data.set(None);
                 return Poll::Ready(code);
@@ -796,15 +818,15 @@ impl Future for WriteFixedBuf {
         )
         .offset(this.offset)
         .build();
-        let ud = submit_sqe!(entry, slot_id, cx);
-        this.user_data.set(Some(ud));
+        let op = submit_sqe!(entry, slot_id, cx);
+        this.user_data.set(Some(op));
         Poll::Pending
     }
 }
 
 impl Drop for WriteFixedBuf {
     fn drop(&mut self) {
-        cancel_submitted(&self.user_data);
+        cancel_submitted(&self.user_data, true);
     }
 }
 

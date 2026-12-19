@@ -290,6 +290,11 @@ pub(crate) fn worker_main_epoll(cfg: WorkerConfig) {
                     if !should_remove && flags & libc::EPOLLOUT != 0 {
                         should_remove = !conn.flush_pending_output();
                     }
+                    // flush 完成后才满足 close_after_flush 的连接在这里回收
+                    // (dispatch 时因仍有待写缓冲而返回 false 的情况)。
+                    if !should_remove && conn.resp_should_close() {
+                        should_remove = true;
+                    }
                     if !should_remove && flags & libc::EPOLLIN != 0 {
                         match conn.recv() {
                             Ok(true) => {

@@ -6,6 +6,14 @@ use super::parser_ddl::*;
 use super::parser_select::*;
 use super::parser_where::*;
 
+/// 单条 SQL 文本最大字节数 (防止超长输入占用过多内存/解析时间).
+const MAX_SQL_LEN: usize = 1024 * 1024;
+/// 单条 SQL 最大 token 数 (现有大 SQL 测试约 16k tokens; 需容纳
+/// 50k 层括号回归用例的 100k 括号 token, 131Ki 留有余量).
+const MAX_SQL_TOKENS: usize = 131_072;
+/// 单条 SQL 最多提取的系统变量数 (SELECT @@a, @@b, ... 早返回路径).
+const MAX_SYSTEM_VARS: usize = 1024;
+
 // tokenizer
 // =====================================================================
 
@@ -44,62 +52,79 @@ pub(crate) enum Tok {
     /// ⭐ compat: JSONB 操作符 `->` (取字段) / `->>` (取文本).
     Arrow,
     ArrowText,
+    /// 已消费占位 (P::next 用 mem::replace 移出 token, 避免 clone).
+    Consumed,
 }
 
 fn tokenize(input: &str) -> Result<Vec<Tok>, String> {
+    if input.len() > MAX_SQL_LEN {
+        return Err(format!("SQL statement too long (max {MAX_SQL_LEN} bytes)"));
+    }
     let b = input.as_bytes();
     let mut toks = Vec::new();
     let mut i = 0usize;
+    // ⭐ 输入规模上限: 限制单条语句 token 数, 避免大量单字符 token 造成
+    // token 向量内存放大 (合法 2000 行多行 VALUES 约 16k tokens, 64Ki 余量充足).
+    macro_rules! push_tok {
+        ($tok:expr) => {{
+            if toks.len() >= MAX_SQL_TOKENS {
+                return Err(format!(
+                    "SQL statement has too many tokens (max {MAX_SQL_TOKENS})"
+                ));
+            }
+            toks.push($tok);
+        }};
+    }
     while i < b.len() {
         let c = b[i];
         match c {
             b' ' | b'\t' | b'\r' | b'\n' => i += 1,
             b'(' => {
-                toks.push(Tok::LParen);
+                push_tok!(Tok::LParen);
                 i += 1;
             }
             b')' => {
-                toks.push(Tok::RParen);
+                push_tok!(Tok::RParen);
                 i += 1;
             }
             b',' => {
-                toks.push(Tok::Comma);
+                push_tok!(Tok::Comma);
                 i += 1;
             }
             b'*' => {
-                toks.push(Tok::Star);
+                push_tok!(Tok::Star);
                 i += 1;
             }
             b'=' => {
-                toks.push(Tok::Eq);
+                push_tok!(Tok::Eq);
                 i += 1;
             }
             b'>' => {
                 if b.get(i + 1) == Some(&b'=') {
-                    toks.push(Tok::Ge);
+                    push_tok!(Tok::Ge);
                     i += 2;
                 } else {
-                    toks.push(Tok::Gt);
+                    push_tok!(Tok::Gt);
                     i += 1;
                 }
             }
             b'<' => {
                 if b.get(i + 1) == Some(&b'=') {
-                    toks.push(Tok::Le);
+                    push_tok!(Tok::Le);
                     i += 2;
                 } else if b.get(i + 1) == Some(&b'>') {
                     // ⭐ S2: `<>` = 不等
-                    toks.push(Tok::Ne);
+                    push_tok!(Tok::Ne);
                     i += 2;
                 } else {
-                    toks.push(Tok::Lt);
+                    push_tok!(Tok::Lt);
                     i += 1;
                 }
             }
             b'!' => {
                 // ⭐ S2: `!=`
                 if b.get(i + 1) == Some(&b'=') {
-                    toks.push(Tok::Ne);
+                    push_tok!(Tok::Ne);
                     i += 2;
                 } else {
                     return Err("unexpected '!'".into());
@@ -127,20 +152,20 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, String> {
                         }
                     }
                 }
-                toks.push(Tok::Ident(String::from_utf8_lossy(&s).into_owned()));
+                push_tok!(Tok::Ident(String::from_utf8_lossy(&s).into_owned()));
             }
             b'[' => {
-                toks.push(Tok::LBracket);
+                push_tok!(Tok::LBracket);
                 i += 1;
             }
             b']' => {
-                toks.push(Tok::RBracket);
+                push_tok!(Tok::RBracket);
                 i += 1;
             }
             b':' => {
                 // ⭐ compat: `::` 类型转换 (`'{}'::jsonb`) — 双冒号合成单 token
                 if b.get(i + 1) == Some(&b':') {
-                    toks.push(Tok::Colon);
+                    push_tok!(Tok::Colon);
                     i += 2;
                 } else {
                     return Err("unexpected ':'".into());
@@ -148,7 +173,7 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, String> {
             }
             b'?' => {
                 // ⭐ P1: 预处理占位符
-                toks.push(Tok::Question);
+                push_tok!(Tok::Question);
                 i += 1;
             }
             b'$' => {
@@ -173,7 +198,7 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, String> {
                     let Some(end) = end else {
                         return Err("unterminated dollar-quoted string".into());
                     };
-                    toks.push(Tok::Str(b[i..end + tag.len()].to_vec()));
+                    push_tok!(Tok::Str(b[i..end + tag.len()].to_vec()));
                     i = end + tag.len();
                     continue;
                 }
@@ -191,7 +216,7 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, String> {
                     .and_then(|s| s.parse().ok())
                     .filter(|&n| n >= 1)
                     .ok_or("bad $n placeholder")?;
-                toks.push(Tok::Dollar(n));
+                push_tok!(Tok::Dollar(n));
                 i = j;
             }
             b'\'' => {
@@ -216,14 +241,32 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, String> {
                         }
                     }
                 }
-                toks.push(Tok::Str(s));
+                push_tok!(Tok::Str(s));
             }
             b'+' => {
-                toks.push(Tok::Plus);
+                push_tok!(Tok::Plus);
                 i += 1;
             }
             b'/' => {
-                toks.push(Tok::Slash);
+                // ⭐ 规范性: 跳过 `/* ... */` 块注释 (字符串/引号标识符/反引号
+                // 分支各自整段吞掉内容, 不会误入这里). 未闭合显式报错.
+                if b.get(i + 1) == Some(&b'*') {
+                    i += 2;
+                    let mut closed = false;
+                    while i + 1 < b.len() {
+                        if b[i] == b'*' && b[i + 1] == b'/' {
+                            i += 2;
+                            closed = true;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if !closed {
+                        return Err("unterminated block comment".into());
+                    }
+                    continue;
+                }
+                push_tok!(Tok::Slash);
                 i += 1;
             }
             b'-' => {
@@ -239,10 +282,10 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, String> {
                 // ⭐ compat: JSONB 操作符 -> / ->> (优先于减号)
                 if b.get(i + 1) == Some(&b'>') {
                     if b.get(i + 2) == Some(&b'>') {
-                        toks.push(Tok::ArrowText);
+                        push_tok!(Tok::ArrowText);
                         i += 3;
                     } else {
-                        toks.push(Tok::Arrow);
+                        push_tok!(Tok::Arrow);
                         i += 2;
                     }
                     continue;
@@ -254,7 +297,7 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, String> {
                     Some(Tok::Ident(_) | Tok::Num(_) | Tok::Str(_) | Tok::RParen)
                 );
                 if prev_is_value {
-                    toks.push(Tok::Minus);
+                    push_tok!(Tok::Minus);
                     i += 1;
                 } else {
                     let start = i;
@@ -266,7 +309,7 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, String> {
                     if t == "-" {
                         return Err("bare '-' is not a number".into());
                     }
-                    toks.push(Tok::Num(t.to_string()));
+                    push_tok!(Tok::Num(t.to_string()));
                 }
             }
             b'0'..=b'9' => {
@@ -276,7 +319,7 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, String> {
                 while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') {
                     i += 1;
                 }
-                toks.push(Tok::Num(input[start..i].to_string()));
+                push_tok!(Tok::Num(input[start..i].to_string()));
             }
             _ if c.is_ascii_alphabetic() || c == b'_' => {
                 let start = i;
@@ -284,7 +327,7 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, String> {
                 {
                     i += 1;
                 }
-                toks.push(Tok::Ident(input[start..i].to_string()));
+                push_tok!(Tok::Ident(input[start..i].to_string()));
             }
             // ⭐ F66: 反引号标识符 `name` (MySQL 引用; SQLAlchemy SHOW ... FROM `db`)
             b'`' => {
@@ -318,7 +361,7 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, String> {
                         break;
                     }
                 }
-                toks.push(Tok::Ident(name));
+                push_tok!(Tok::Ident(name));
             }
             _ => return Err(format!("unexpected character '{}'", c as char)),
         }
@@ -399,12 +442,14 @@ impl P {
     }
 
     pub(crate) fn next(&mut self) -> Result<Tok, String> {
-        let t = self
+        let idx = self.i;
+        let slot = self
             .toks
-            .get(self.i)
-            .cloned()
+            .get_mut(idx)
             .ok_or("unexpected end of statement")?;
-        self.i += 1;
+        // 移出 token 而非 clone; 已消费位置填 Consumed 占位 (不会再次被读取).
+        let t = std::mem::replace(slot, Tok::Consumed);
+        self.i = idx + 1;
         Ok(t)
     }
 
@@ -690,13 +735,21 @@ fn parse_txn_attrs(p: &mut P) -> Result<(Option<TxnIso>, Option<bool>), String> 
 }
 
 pub fn parse_prepared(input: &[u8]) -> Result<(SqlStmt, u16), String> {
+    // 统一入口长度校验: SELECT @@ / SET 等早返回路径不经过 tokenize(), 不能只在
+    // tokenize() 内检查, 否则超长输入可绕过 MAX_SQL_LEN.
+    if input.len() > MAX_SQL_LEN {
+        return Err(format!("SQL statement too long (max {MAX_SQL_LEN} bytes)"));
+    }
     let text = std::str::from_utf8(input).map_err(|_| "statement is not valid UTF-8")?;
     let head = text.trim_start();
     // ⭐ F66: `SELECT @@var...` 系统变量探测 (SQLAlchemy 方言初始化发;
     // '@' 不过 tokenizer, tokenize 前拦). 提取 @@ 变量名, 其余忽略.
     {
-        let hu = head.to_ascii_uppercase();
-        if hu.starts_with("SELECT") && head.contains("@@") {
+        if head
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case("SELECT"))
+            && head.contains("@@")
+        {
             let mut vars = Vec::new();
             let bytes = head.as_bytes();
             let mut i = 0;
@@ -709,6 +762,9 @@ pub fn parse_prepared(input: &[u8]) -> Result<(SqlStmt, u16), String> {
                             || bytes[j] == b'.')
                     {
                         j += 1;
+                    }
+                    if vars.len() >= MAX_SYSTEM_VARS {
+                        return Err(format!("too many system variables (max {MAX_SYSTEM_VARS})"));
                     }
                     vars.push(head[i + 2..j].to_string());
                     i = j;
@@ -724,18 +780,23 @@ pub fn parse_prepared(input: &[u8]) -> Result<(SqlStmt, u16), String> {
     // ⭐ P4: SET 语句在 tokenize 前整吞 (驱动噪声如 `SET @@session.autocommit=1`
     // 含 tokenizer 不认识的 '@'; 语义本就忽略)
     // ⭐ v2 (F62): 例外 — SET [SESSION] TRANSACTION ... 剔出解析 (隔离级别标准)
-    if head.len() >= 3
-        && head[..3].eq_ignore_ascii_case("SET")
+    if head.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("SET"))
         && head[3..].starts_with([' ', '\t', '\n'])
     {
         let rest = head[3..].trim_start();
-        let rest_upper = rest.to_ascii_uppercase();
-        let (session, body) = if let Some(b) = rest_upper.strip_prefix("SESSION ") {
-            (true, b.trim_start().to_string())
+        let session = rest
+            .as_bytes()
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"SESSION "));
+        let body = if session {
+            rest[8..].trim_start()
         } else {
-            (false, rest_upper.clone())
+            rest
         };
-        if body.starts_with("TRANSACTION") {
+        if body
+            .get(..11)
+            .is_some_and(|p| p.eq_ignore_ascii_case("TRANSACTION"))
+        {
             let toks = tokenize(rest)?;
             let mut p = P {
                 toks,
@@ -1157,9 +1218,11 @@ fn parse_scalar_term(p: &mut P) -> Result<ScalarExpr, String> {
 fn parse_scalar_factor(p: &mut P) -> Result<ScalarExpr, String> {
     match p.peek() {
         Some(Tok::LParen) => {
+            p.enter_rec()?;
             p.next()?;
             let e = parse_scalar_expr(p)?;
             p.expect(&Tok::RParen, ")")?;
+            p.leave_rec();
             Ok(e)
         }
         Some(Tok::Num(_)) | Some(Tok::Str(_)) => Ok(ScalarExpr::Lit(p.value()?)),

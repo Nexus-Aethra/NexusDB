@@ -925,10 +925,12 @@ pub(crate) fn handle_resp_shard_result(
                                 }
                             }
                         }
+                        agg.rows.reserve(rows.len());
                         agg.rows.extend(rows.iter().cloned());
                     }
                     // ⭐ P0-2: 投影下推路径 — shard 回 row_cols 列, 收进 plain_rows
                     BatchResult::ProjRows(rows) if !agg.down_proj.is_empty() => {
+                        agg.plain_rows.reserve(rows.len());
                         agg.plain_rows.extend(rows.iter().cloned());
                     }
                     BatchResult::Error(e) => agg.error = Some(e.clone()),

@@ -247,7 +247,7 @@ pub(crate) fn sql_join_drive(
 /// ⭐ F68 (JOIN): 各表 gather 完成 → 左深迭代 hash join (右建表、左探测) +
 /// 各 kind (Inner/Left/Right/Full/Cross) + ON 残余 + 残余 WHERE + 输出列 + ORDER/OFFSET/LIMIT.
 pub(crate) fn sql_join_finish(conn: &mut ConnState, seq: u64) {
-    let ctx = conn.sql_join.remove(&seq).expect("join ctx");
+    let mut ctx = conn.sql_join.remove(&seq).expect("join ctx");
     let bin = conn.mysql_binary.remove(&seq);
     let n = ctx.tables.len();
     // 宽行列偏移: col_offset[t] = 表 t 列在宽行的起始; 表宽 = proj.len()
@@ -255,6 +255,8 @@ pub(crate) fn sql_join_finish(conn: &mut ConnState, seq: u64) {
     for t in 0..n {
         col_offset[t + 1] = col_offset[t] + ctx.tables[t].proj.len();
     }
+    // ctx 已整体取走 → 提前 move 首表行 (两条路径共享; 避免整表 clone).
+    let table0_rows = std::mem::take(&mut ctx.tables[0].rows);
     let pos_in = |t: usize, cidx: u16| -> usize {
         ctx.tables[t].proj.iter().position(|&c| c == cidx).unwrap()
     };
@@ -268,7 +270,7 @@ pub(crate) fn sql_join_finish(conn: &mut ConnState, seq: u64) {
         // (col_offset 固定, 保 SELECT * 列序与通用路径一致).
         acc = {
             let jc = &ctx.joins[0];
-            let (d_rows, p_rows) = (&ctx.tables[1].rows, &ctx.tables[0].rows);
+            let (d_rows, p_rows) = (&ctx.tables[1].rows, &table0_rows);
             // ON 等值键: (tables[1] proj 位, tables[0] proj 位)
             let mut eq_keys: Vec<(usize, usize)> = Vec::new();
             for on in &jc.on {
@@ -290,9 +292,11 @@ pub(crate) fn sql_join_finish(conn: &mut ConnState, seq: u64) {
                 }
             }
             let mut out: Vec<Vec<ColValue>> = Vec::new();
+            // 探测侧复用 key 缓冲: 每行不再分配 Vec<u8>.
+            let mut probe_key = Vec::new();
             for d_row in d_rows {
-                if let Some(k) = join_key_multi(d_row, eq_keys.iter().map(|&(p1, _)| p1))
-                    && let Some(cands) = hash.get(&k)
+                if join_key_multi_into(&mut probe_key, d_row, eq_keys.iter().map(|&(p1, _)| p1))
+                    && let Some(cands) = hash.get(&probe_key)
                 {
                     for &ri in cands {
                         // ⭐ 审计 P2 (2026-10-17): 逐行护栏 — 旧实现只在整块
@@ -318,7 +322,7 @@ pub(crate) fn sql_join_finish(conn: &mut ConnState, seq: u64) {
         }
     } else {
         // 原左深迭代 hash join (tables[0] 驱动, tables[1..] key_set/全量)
-        acc = ctx.tables[0].rows.clone();
+        acc = table0_rows;
         for (ji, jc) in ctx.joins.iter().enumerate() {
             let rt = ji + 1;
             let acc_w = col_offset[rt];
@@ -383,6 +387,8 @@ pub(crate) fn sql_join_finish(conn: &mut ConnState, seq: u64) {
                 };
             let mut new_acc: Vec<Vec<ColValue>> = Vec::new();
             let mut matched_right = vec![false; right_rows.len()];
+            // 探测侧复用 key 缓冲: 每条 acc 行不再分配 Vec<u8>.
+            let mut probe_key = Vec::new();
             for acc_row in &acc {
                 if jc.kind == JoinKind::Cross {
                     for right_row in right_rows.iter() {
@@ -395,10 +401,9 @@ pub(crate) fn sql_join_finish(conn: &mut ConnState, seq: u64) {
                     }
                     continue;
                 }
-                let key = join_key_multi(acc_row, eq_keys.iter().map(|&(ap, _)| ap));
                 let mut any = false;
-                if let Some(k) = key
-                    && let Some(cands) = hash.get(&k)
+                if join_key_multi_into(&mut probe_key, acc_row, eq_keys.iter().map(|&(ap, _)| ap))
+                    && let Some(cands) = hash.get(&probe_key)
                 {
                     for &ri in cands {
                         if on_cmp_pass(acc_row, &right_rows[ri]) {
@@ -500,18 +505,60 @@ pub(crate) fn sql_join_finish(conn: &mut ConnState, seq: u64) {
     conn.resp_complete(seq, sql_rows_bytes(conn.proto, bin, &cols, &rows));
 }
 
+/// 追加单个 join key 段 (u32 长度前缀 + 类型 tag + 值); NULL → false.
+/// 与 join_key 编码字节完全一致, 但直接写入目标缓冲, 省去逐段临时 Vec.
+fn join_key_append(key: &mut Vec<u8>, cv: &ColValue) -> bool {
+    match cv {
+        ColValue::Null => return false,
+        ColValue::I64(i) => {
+            key.extend_from_slice(&9u32.to_le_bytes());
+            key.push(0);
+            key.extend_from_slice(&i.to_le_bytes());
+        }
+        ColValue::F64(f) => {
+            key.extend_from_slice(&9u32.to_le_bytes());
+            key.push(1);
+            key.extend_from_slice(&f.to_bits().to_le_bytes());
+        }
+        ColValue::Bytes(b) => {
+            key.extend_from_slice(&((1 + b.len()) as u32).to_le_bytes());
+            key.push(2);
+            key.extend_from_slice(b);
+        }
+        // ⭐ F81: Decimal join key (tag 3 + 16B i128 LE)
+        ColValue::Decimal(x, _) => {
+            key.extend_from_slice(&17u32.to_le_bytes());
+            key.push(3);
+            key.extend_from_slice(&x.to_le_bytes());
+        }
+    }
+    true
+}
+
+/// ⭐ F68 (JOIN): 复用缓冲构建组合键 — 清空 key 后按给定位置序追加各列;
+/// 任一 NULL → false (key 清空, 不匹配). 供探测循环避免逐行分配.
+pub(crate) fn join_key_multi_into(
+    key: &mut Vec<u8>,
+    row: &[ColValue],
+    positions: impl Iterator<Item = usize>,
+) -> bool {
+    key.clear();
+    for p in positions {
+        if !join_key_append(key, &row[p]) {
+            key.clear();
+            return false;
+        }
+    }
+    true
+}
+
 /// ⭐ F68 (JOIN): 组合键 — 按给定位置序拼接各列 join_key; 任一 NULL → None (不匹配).
 pub(crate) fn join_key_multi(
     row: &[ColValue],
     positions: impl Iterator<Item = usize>,
 ) -> Option<Vec<u8>> {
     let mut key = Vec::new();
-    for p in positions {
-        let part = join_key(&row[p])?;
-        key.extend_from_slice(&(part.len() as u32).to_le_bytes());
-        key.extend_from_slice(&part);
-    }
-    Some(key)
+    join_key_multi_into(&mut key, row, positions).then_some(key)
 }
 
 /// ⭐ F67 (JOIN): join key 规范化字节 (类型 tag + 值; NULL → None 不匹配).
@@ -1320,5 +1367,47 @@ mod tests {
             join_cond_pass_nullable(&ColValue::I64(1), &cond),
             Some(false)
         );
+    }
+
+    #[test]
+    fn join_key_multi_into_matches_owned_key() {
+        let row = vec![
+            ColValue::I64(7),
+            ColValue::Bytes(b"ab".to_vec()),
+            ColValue::Null,
+            ColValue::F64(1.5),
+            ColValue::Decimal(-42, 2),
+        ];
+        // 旧格式 = 逐段 join_key(tag+值) 前缀 u32 长度; 直接对照独立实现 join_key,
+        // 避免 join_key_multi 已委托 join_key_multi_into 导致的自证.
+        let legacy = |ps: &[usize]| -> Option<Vec<u8>> {
+            let mut key = Vec::new();
+            for &p in ps {
+                let part = join_key(&row[p])?;
+                key.extend_from_slice(&(part.len() as u32).to_le_bytes());
+                key.extend_from_slice(&part);
+            }
+            Some(key)
+        };
+        let positions = [0usize, 1, 3, 4];
+        let owned = legacy(&positions).expect("non-null");
+        let mut buf = Vec::new();
+        assert!(join_key_multi_into(&mut buf, &row, positions.into_iter()));
+        assert_eq!(buf, owned);
+        assert_eq!(
+            join_key_multi(&row, positions.into_iter()),
+            Some(owned),
+            "组合键必须与旧编码逐字节一致"
+        );
+        // 复用缓冲: 第二次构建覆盖旧内容
+        assert!(join_key_multi_into(&mut buf, &row, [0usize].into_iter()));
+        assert_eq!(buf, legacy(&[0usize]).unwrap());
+        // 任一 NULL → false 且缓冲清空
+        assert!(!join_key_multi_into(
+            &mut buf,
+            &row,
+            [0usize, 2].into_iter()
+        ));
+        assert!(buf.is_empty());
     }
 }

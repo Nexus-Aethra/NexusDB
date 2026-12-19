@@ -2,6 +2,8 @@
 fn fresh_pool_starts_empty() {
     let pool = scheduler::Pool::new();
     assert_eq!(pool.in_use(), 0);
+    assert_eq!(pool.available(), scheduler::POOL_SIZE);
+    assert_eq!(pool.active_len(), 0);
 }
 
 #[test]
@@ -22,16 +24,10 @@ fn capacity_exhaustion_never_reuses_live_slot() {
         got.push(pool.acquire().expect("capacity not exhausted yet"));
     }
     let mut seen = std::collections::HashSet::new();
-    let mut first_pass_unique = 0;
-    for &s in &got[..1024] {
-        if seen.insert(s) {
-            first_pass_unique += 1;
-        }
+    for &s in &got {
+        assert!(seen.insert(s), "active slot reused: {s}");
     }
-    assert_eq!(
-        first_pass_unique, 1024,
-        "first 1024 acquires must all be distinct"
-    );
+    assert_eq!(seen.len(), scheduler::POOL_SIZE);
     assert_eq!(
         pool.acquire(),
         None,
@@ -39,7 +35,28 @@ fn capacity_exhaustion_never_reuses_live_slot() {
     );
     assert_eq!(pool.in_use(), scheduler::POOL_SIZE);
     assert_eq!(pool.available(), 0);
+    assert_eq!(pool.active_len(), scheduler::POOL_SIZE);
 
     pool.release(got[0]);
     assert_eq!(pool.acquire(), Some(got[0]));
+    assert_eq!(pool.in_use(), scheduler::POOL_SIZE);
+    assert_eq!(pool.active_len(), scheduler::POOL_SIZE);
+}
+
+#[test]
+fn active_slots_only_contains_in_use_slots() {
+    let mut pool = scheduler::Pool::new();
+    let a = pool.acquire().unwrap();
+    let b = pool.acquire().unwrap();
+    let c = pool.acquire().unwrap();
+    assert_eq!(pool.active_len(), 3);
+    assert_eq!(pool.active_slots().len(), 3);
+    for &s in pool.active_slots() {
+        assert!(s == a || s == b || s == c);
+    }
+    pool.release(b);
+    assert_eq!(pool.active_len(), 2);
+    assert!(!pool.active_slots().contains(&b));
+    assert!(pool.active_slots().contains(&a));
+    assert!(pool.active_slots().contains(&c));
 }

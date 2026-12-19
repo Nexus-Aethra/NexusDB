@@ -5,7 +5,9 @@
 //!
 //! 架构: N 个 worker, 每个 worker 一个 bus. Shard → bus[worker_id] → Worker.
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crossbeam_queue::ArrayQueue;
@@ -33,6 +35,14 @@ pub struct TaskReplyBus {
     /// ⭐ 2026-10-17 (审计新 P1-12): bus 满导致 push 等待的累计次数
     /// (消费端阻塞/过慢的可观测信号).
     full_waits: AtomicU64,
+    /// `drain_for_conn` 取走本连接回包时, 其他连接的回包按 conn_id 暂存在这里,
+    /// 等下一次 `drain_into`/`try_drain` 按原顺序交付, 不再被丢弃。
+    /// 仅在消费端访问; Mutex 保护极端并发 drain 调用。
+    stash: Mutex<HashMap<u64, VecDeque<QueuedResult>>>,
+    /// 串行化所有消费者 (drain_into/try_drain/drain_for_conn): 避免
+    /// drain_into 清空 stash 后、pop ring 前被 drain_for_conn 插入 stash
+    /// 造成回包滞留且无 eventfd 唤醒; 也避免并发消费者之间的顺序竞态。
+    drain_lock: Mutex<()>,
 }
 
 impl TaskReplyBus {
@@ -52,6 +62,8 @@ impl TaskReplyBus {
             eventfd: fd,
             pending: AtomicU64::new(0),
             full_waits: AtomicU64::new(0),
+            stash: Mutex::new(HashMap::new()),
+            drain_lock: Mutex::new(()),
         }
     }
 
@@ -104,8 +116,40 @@ impl TaskReplyBus {
         results
     }
 
+    /// ⭐ 修复 drain_replies 丢回包: 只取指定连接的回包, 其他连接的回包
+    /// 暂存在 stash 中, 由后续 `drain_into`/`try_drain` 按原 FIFO 顺序交付.
+    ///
+    /// 不读取/重置 eventfd 与 pending: 原始 push 写入的唤醒信号保持有效,
+    /// 即使本次把其他连接的回包移入 stash, worker 也会再次被唤醒并取走它们;
+    /// 同时避免与并发 shard push 的 pending 合并通知产生丢唤醒.
+    pub fn drain_for_conn(&self, conn_id: u64) -> Vec<TaskResult> {
+        let _drain = self.drain_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stash = self.stash.lock().expect("reply stash lock");
+        // 先处理早先暂存的本连接回包 (更老), 保持同一连接 FIFO.
+        let mut matched = Vec::new();
+        if let Some(old) = stash.remove(&conn_id) {
+            for queued in old {
+                record_queue_ns(&queued);
+                matched.push(queued.result);
+            }
+        }
+        while let Some(queued) = self.ring.pop() {
+            if queued.result.conn_id == conn_id {
+                record_queue_ns(&queued);
+                matched.push(queued.result);
+            } else {
+                stash
+                    .entry(queued.result.conn_id)
+                    .or_default()
+                    .push_back(queued);
+            }
+        }
+        matched
+    }
+
     /// Worker 端: drain 到调用方复用的缓冲，避免每次 eventfd 唤醒分配 Vec。
     pub fn drain_into(&self, results: &mut Vec<TaskResult>) {
+        let _drain = self.drain_lock.lock().unwrap_or_else(|e| e.into_inner());
         // 先 read eventfd (消耗通知计数)
         #[cfg(target_os = "linux")]
         {
@@ -116,25 +160,36 @@ impl TaskReplyBus {
         }
         self.pending.store(0, Ordering::Release);
         results.clear();
-        while let Some(queued) = self.ring.pop() {
-            if let Some(enqueued_at) = queued.enqueued_at {
-                crate::PROBE
-                    .reply_bus_queue_ns
-                    .record(enqueued_at.elapsed().as_nanos() as u64);
+        {
+            let mut stash = self.stash.lock().expect("reply stash lock");
+            for (_, mut queued_list) in stash.drain() {
+                while let Some(queued) = queued_list.pop_front() {
+                    record_queue_ns(&queued);
+                    results.push(queued.result);
+                }
             }
+        }
+        while let Some(queued) = self.ring.pop() {
+            record_queue_ns(&queued);
             results.push(queued.result);
         }
     }
 
     /// 非阻塞 drain (不 read eventfd, 用于 poll 模式).
     pub fn try_drain(&self) -> Vec<TaskResult> {
+        let _drain = self.drain_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut results = Vec::with_capacity(64);
-        while let Some(queued) = self.ring.pop() {
-            if let Some(enqueued_at) = queued.enqueued_at {
-                crate::PROBE
-                    .reply_bus_queue_ns
-                    .record(enqueued_at.elapsed().as_nanos() as u64);
+        {
+            let mut stash = self.stash.lock().expect("reply stash lock");
+            for (_, mut queued_list) in stash.drain() {
+                while let Some(queued) = queued_list.pop_front() {
+                    record_queue_ns(&queued);
+                    results.push(queued.result);
+                }
             }
+        }
+        while let Some(queued) = self.ring.pop() {
+            record_queue_ns(&queued);
             results.push(queued.result);
         }
         results
@@ -146,9 +201,16 @@ impl TaskReplyBus {
         self.eventfd
     }
 
-    /// 队列中待处理的 result 数.
+    /// 队列中待处理的 result 数 (含 drain_for_conn 暂存的其他连接回包).
     pub fn len(&self) -> usize {
-        self.ring.len()
+        let stashed: usize = self
+            .stash
+            .lock()
+            .expect("reply stash lock")
+            .values()
+            .map(VecDeque::len)
+            .sum();
+        self.ring.len() + stashed
     }
 
     /// ⭐ bus 满导致 push 退避等待的累计次数 (审计新 P1-12 观测).
@@ -157,7 +219,15 @@ impl TaskReplyBus {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.ring.is_empty()
+        self.len() == 0
+    }
+}
+
+fn record_queue_ns(queued: &QueuedResult) {
+    if let Some(enqueued_at) = queued.enqueued_at {
+        crate::PROBE
+            .reply_bus_queue_ns
+            .record(enqueued_at.elapsed().as_nanos() as u64);
     }
 }
 

@@ -919,13 +919,14 @@ pub(crate) fn sql_run_dml(
                             row_cols.push(schema.pk_col);
                         }
                     }
-                    // ⭐ 审计 P2 (2026-10-17): 事务内禁用投影下推 — 下推行只回
+                    // ⭐ 审计 P2 (2026-10-17): 事务内禁用下推 — 下推行只回
                     // 投影列值 (无 pk / row 字节), OCC 读集无从登记. 事务内走完整
                     // Rows 路径 (正确性优先于省带宽).
-                    let downable = !count
-                        && order_empty
-                        && row_cols.len() < schema.columns.len()
-                        && conn.txn.is_none();
+                    // ⭐ 性能 (2026-12): 谓词下推与投影子集解耦 — 全列投影
+                    // (SELECT * WHERE 非索引列谓词) 也走 ScanFiltered 下推谓词;
+                    // worker 端 down_proj 展开/全列直通后仍做全条件残余过滤,
+                    // DECIMAL/IS NULL/JSON 等不可下推谓词由 worker 兜底.
+                    let downable = !count && order_empty && conn.txn.is_none();
                     // 下推 preds: 仅纯 AND 合取可转 ScanPred (值转换失败跳过该谓词)
                     let down_preds = if downable {
                         conds_to_scan_preds(&schema, &conds)
@@ -1016,40 +1017,37 @@ pub(crate) fn sql_run_dml(
                     let pk_col = schema.pk_col;
                     // ⭐ 审计 P2 (2026-10-17): 事务内禁用覆盖索引 — 免回表路径
                     // 只有 (索引值, pk), 没有 row 字节, OCC 读集无法登记指纹.
-                    let cover = (count || proj.iter().all(|&c| c == pk_col))
+                    let cover = (count
+                        || (proj.iter().all(|&c| c == pk_col)
+                            && order_cols.iter().all(|&(c, _)| c == pk_col)))
                         && conn.txn.is_none()
                         && conds
                             .leaves()
                             .iter()
                             .all(|c| schema.col_by_name(&c.col).is_some_and(|i| i == pk_col));
-                    let shard_limit = if limit_push && !count {
+                    // 主键区间扫描天然按 pk 升序; 只有无 ORDER BY 或 ORDER BY pk ASC
+                    // 才能把 LIMIT 下推到 shard/early_cut, 否则必须先全量收集再排序.
+                    // (ORDER BY 非 pk / DESC 时提前截断会返回错误行集.)
+                    let pk_sorted = !count
+                        && order_cols.len() == 1
+                        && !order_cols[0].1
+                        && order_cols[0].0 == pk_col;
+                    // 与 FullScan 共用同一套安全下推规则: 仅纯 AND 合取可转
+                    // ScanPred; IS NULL/普通 NULL/Decimal/JSON/? 等跳过留 worker
+                    // 残余过滤. 只有全部条件都已完整下推时才允许 shard_limit 截断.
+                    let scan_preds = conds_to_scan_preds(&schema, &conds);
+                    let all_conds_pushed = conds
+                        .as_conjuncts()
+                        .is_some_and(|cs| scan_preds.len() == cs.len());
+                    let shard_limit = if limit_push
+                        && all_conds_pushed
+                        && !count
+                        && (order_cols.is_empty() || pk_sorted)
+                    {
                         limit.map(|l| l + offset).unwrap_or(0)
                     } else {
                         0
                     };
-                    let scan_preds: Vec<shard_manager::ScanPred> = conds
-                        .leaves()
-                        .iter()
-                        .filter_map(|c| {
-                            let ci = schema.col_by_name(&c.col)?;
-                            let sop = match c.op {
-                                CmpOp::Eq => shard_manager::PredOp::Eq,
-                                CmpOp::Gt => shard_manager::PredOp::Gt,
-                                CmpOp::Ge => shard_manager::PredOp::Ge,
-                                CmpOp::Lt => shard_manager::PredOp::Lt,
-                                CmpOp::Le => shard_manager::PredOp::Le,
-                                _ => return None,
-                            };
-                            let ty = schema.columns[ci as usize].ty;
-                            let v = sql_to_col(ty, &c.val).ok()?;
-                            Some(shard_manager::ScanPred {
-                                col: ci,
-                                op: sop,
-                                val: v,
-                                set: Vec::new(),
-                            })
-                        })
-                        .collect();
                     // 投影: 覆盖时投影列; 否则全列 (worker 端再按 proj 取)
                     // ⭐ 审计 P2 (2026-10-17): 事务内改用 ScanFilteredRows (回包带
                     // pk + row 字节) 才能登记 OCC 读集; 此时清空 down_proj, 回包走
@@ -1079,7 +1077,7 @@ pub(crate) fn sql_run_dml(
                             dml: None,
                             dml_target: None,
                             order: order_cols,
-                            sorted: false,
+                            sorted: pk_sorted,
                             offset,
                             count,
                             agg_spec: None,

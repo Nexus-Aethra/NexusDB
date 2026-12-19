@@ -10,6 +10,27 @@
 
 ---
 
+## 2026-12-19 SQL 解析/执行与协程框架加固优化
+
+### 解析器
+- 块注释 `/* ... */` 进入 tokenizer (含未闭合报错), 修复 MySQL 直连 parse 路径内联块注释报错;
+- HAVING NOT/括号与标量表达式括号补齐递归深度保护; 单条 SQL 1 MiB / 131072 tokens / 系统变量 1024 个上限在 `parse_prepared` 统一入口生效;
+- `P::next` 改为移出 token 避免 clone, 去掉 `parse_prepared` 的整串大写拷贝, 修复非 ASCII 开头 SQL 的 UTF-8 切片 panic.
+
+### SQL 执行
+- 全列 `SELECT * WHERE ...` 与谓词下推解耦, 事务内仍走完整行 OCC 路径; 聚合/投影重建与 JOIN key 减少 clone/全宽重建;
+- OR→IndexUnion 合并重叠区间并在残余过滤/分页前去重;
+- 修复主键区间在 `ORDER BY 非 pk/DESC` 时提前下推 LIMIT/early-cut 返回错误行集.
+
+### 调度器 / 协程 worker
+- `PollFd`/`SelectRead` drop 异步取消 + tombstone 吸收迟到 CQE; Read/Write/Fsync/Close (含 deferred cancel) 保留有界同步等待保证 DMA 安全;
+- `extract_pending` 仅遍历活跃 slot, `drive_blocking` 支持 stop eventfd 唤醒; 任务池容量提升至 4096+64, 任务队列有界并提供 try_submit/容量查询;
+- 协程 worker 主循环改阻塞驱动 (无 2048 忙转 + 50µs sleep); 协程发送改 4 MiB 有界缓冲 + 异步 flush (已写前缀压缩);
+- 修复 `drain_replies`/TaskReplyBus 丢弃或滞留其他连接回包 (按连接 stash + drain_lock 串行化);
+- 协程 shutdown 覆盖 io_uring read 等待中的连接 (RecvOrStop).
+
+---
+
 ## 2026-10-24 P0 修复: 批量写未进 WAL (MSET strict 档 crash 全丢)
 
 ### 问题
