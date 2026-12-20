@@ -1426,11 +1426,18 @@ fn map_shard_error(error: ShardError) -> SqlError {
 }
 
 fn map_batch_error(message: String) -> SqlError {
-    SqlError::Storage(message)
+    if message.contains("duplicate key on unique") || message.contains("duplicate primary key") {
+        SqlError::Constraint(message)
+    } else {
+        SqlError::Storage(message)
+    }
 }
 
 fn row_storage_error(error: storage::row::RowError) -> SqlError {
-    SqlError::Storage(error.to_string())
+    match error {
+        storage::row::RowError::NullViolation(_) => SqlError::Constraint(error.to_string()),
+        _ => SqlError::Storage(error.to_string()),
+    }
 }
 
 fn check_batch_results(results: &[BatchResult], operation: &str) -> Result<(), SqlError> {
@@ -1445,7 +1452,8 @@ fn check_batch_results(results: &[BatchResult], operation: &str) -> Result<(), S
 fn ensure_insert_results(results: &[BatchResult], expected: usize) -> Result<(), SqlError> {
     for result in results {
         if let BatchResult::Error(message) = result
-            && message.contains("duplicate primary key")
+            && (message.contains("duplicate primary key")
+                || message.contains("duplicate key on unique"))
         {
             return Err(SqlError::Constraint(message.clone()));
         }
@@ -2295,7 +2303,7 @@ fn parse_uuid(value: &str) -> Option<Vec<u8>> {
         .chars()
         .filter(|character| *character != '-')
         .collect();
-    if hex.len() != 32 || !hex.bytes().all(|byte| byte.is_ascii_digit()) {
+    if hex.len() != 32 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
     let mut output = Vec::with_capacity(16);
