@@ -5,9 +5,10 @@
 
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::io::{FromRawFd, IntoRawFd, RawFd};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
-use crossbeam_channel::Sender;
+use crate::worker::WorkerManager;
 
 /// 待处理的新连接 (含 fd + peer addr + 协议门面 + per-conn server 配置).
 ///
@@ -31,20 +32,40 @@ pub struct NewConn {
     pub tls_config: Option<std::sync::Arc<rustls::ServerConfig>>,
 }
 
+impl NewConn {
+    /// 转移 fd 所有权 (之后 NewConn::drop 不再 close).
+    pub fn take_fd(&mut self) -> RawFd {
+        let fd = self.fd;
+        self.fd = -1;
+        fd
+    }
+}
+
+impl Drop for NewConn {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            // SAFETY: fd 为 acceptor accept 得到的 owned socket fd, 未被转移.
+            unsafe {
+                libc::close(self.fd);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LbStrategy {
     RoundRobin,
     Random,
     Sticky,
+    /// 自适应: 优先投递到 active_conns 最少的 worker, 同负载按轮询起点打破平局.
+    LeastLoaded,
 }
 
 #[derive(Debug)]
 pub struct AcceptorConfig {
     pub listen_addr: SocketAddr,
-    pub worker_queues: Vec<Sender<NewConn>>,
-    /// ⭐ 方向 1: per-worker 新连接通知 eventfd. send 后写对应 fd
-    /// 精确唤醒 worker 的 epoll (空 = 不通知, 兼容旧行为).
-    pub worker_wakeups: Vec<RawFd>,
+    /// 动态 worker 目录/管理器 (负责选路、send 与 wakeup).
+    pub workers: Arc<WorkerManager>,
     pub lb_strategy: LbStrategy,
     /// ⭐ 解耦 (Phase 3): 本 acceptor 服务的协议门面 (端口即协议), 投递连接时打标.
     pub protocol: crate::worker::ProtocolKind,
@@ -63,19 +84,17 @@ pub struct AcceptorConfig {
 pub struct Acceptor;
 
 impl Acceptor {
-    /// 阻塞 accept loop. 直到 listener 出错或所有 worker inbox 都断开.
+    /// 阻塞 accept loop. 直到 listener 出错或 worker manager 全部不可用.
     pub fn run(config: AcceptorConfig) -> std::io::Result<()> {
-        let listener = TcpListener::bind(config.listen_addr)?;
-        let worker_count = config.worker_queues.len();
-        if worker_count == 0 {
+        if config.workers.max_workers() == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "AcceptorConfig::worker_queues is empty",
+                "AcceptorConfig::workers has no worker slots",
             ));
         }
-        let next_worker = AtomicUsize::new(0);
-
+        let listener = TcpListener::bind(config.listen_addr)?;
         listener.set_nonblocking(false)?;
+        let never_stop = AtomicBool::new(false);
         loop {
             let (stream, peer) = match listener.accept() {
                 Ok(pair) => pair,
@@ -87,26 +106,6 @@ impl Acceptor {
             // 转 raw fd 后 ownership 进 NewConn; worker 拿 fd 重建 TcpStream.
             let fd = stream.into_raw_fd();
 
-            let idx = match config.lb_strategy {
-                LbStrategy::RoundRobin => {
-                    next_worker.fetch_add(1, Ordering::Relaxed) % worker_count
-                }
-                LbStrategy::Random => {
-                    use std::collections::hash_map::DefaultHasher;
-                    use std::hash::{Hash, Hasher};
-                    let mut h = DefaultHasher::new();
-                    peer.hash(&mut h);
-                    (h.finish() as usize) % worker_count
-                }
-                LbStrategy::Sticky => {
-                    use std::collections::hash_map::DefaultHasher;
-                    use std::hash::{Hash, Hasher};
-                    let mut h = DefaultHasher::new();
-                    peer.ip().hash(&mut h);
-                    (h.finish() as usize) % worker_count
-                }
-            };
-
             let new_conn = NewConn {
                 fd,
                 peer,
@@ -117,28 +116,17 @@ impl Acceptor {
                 auth_password: config.auth_password.clone(),
                 tls_config: config.tls_config.clone(),
             };
-            if config.worker_queues[idx].send(new_conn).is_err() {
-                // 关闭 fd (没人会重建这个连接)
-                // SAFETY: fd 是合法 owned fd, drop 时 close.
-                let _ = unsafe { TcpStream::from_raw_fd(fd) };
+            if config
+                .workers
+                .deliver_new_conn(config.lb_strategy, peer, new_conn, &never_stop)
+                .is_err()
+            {
                 nlog::warn!(
                     "acceptor",
-                    "worker {idx} inbox closed; dropping conn from {peer} (shutdown?)"
+                    "no worker available; dropping conn from {peer} (shutdown?)"
                 );
-                return Ok(()); // graceful exit
+                return Ok(());
             }
-            // ⭐ 通知 worker 有新连接
-            notify_worker(&config.worker_wakeups, idx);
-        }
-    }
-}
-
-/// send 新连接后写 worker 的 wakeup eventfd (如果配置了).
-pub(crate) fn notify_worker(wakeups: &[RawFd], idx: usize) {
-    if let Some(&fd) = wakeups.get(idx) {
-        let val: u64 = 1;
-        unsafe {
-            libc::write(fd, &val as *const u64 as *const libc::c_void, 8);
         }
     }
 }

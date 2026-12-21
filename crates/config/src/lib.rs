@@ -33,6 +33,108 @@ fn default_sql_worker_count() -> usize {
     1
 }
 
+/// worker_scale.max_workers 硬上限 (防止配置错误导致槽位/线程巨量分配).
+pub const MAX_WORKERS_LIMIT: usize = 1024;
+
+/// `[server.worker_scale]` worker 自动扩缩容配置.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct WorkerScaleConfig {
+    /// 是否自动扩缩容. false 时 worker 数固定为 min (默认使用 worker_count).
+    /// 兼容旧键名 enabled.
+    #[serde(default = "default_auto", alias = "enabled")]
+    pub auto: bool,
+    /// 最小 worker 数; 0 = 使用 server.worker_count.
+    pub min_workers: usize,
+    /// 最大 worker 数; 0 = auto 时 min*4 (上限 1024), auto=false 时等于 min_workers.
+    pub max_workers: usize,
+    /// 每 worker 平均活跃连接高水位.
+    pub high_watermark: usize,
+    /// 每 worker 平均活跃连接低水位.
+    pub low_watermark: usize,
+    /// 每 worker 平均待回复队列高水位; 0 = 关闭该信号.
+    pub pending_high_watermark: usize,
+    pub scale_up_window_ms: u64,
+    pub scale_down_idle_ms: u64,
+    pub cooldown_ms: u64,
+    pub tick_ms: u64,
+    /// 新连接是否用 least-loaded 自适应分发.
+    pub adaptive_lb: bool,
+}
+
+fn default_auto() -> bool {
+    true
+}
+
+impl Default for WorkerScaleConfig {
+    fn default() -> Self {
+        Self {
+            auto: true,
+            min_workers: 0,
+            max_workers: 0,
+            high_watermark: 64,
+            low_watermark: 16,
+            pending_high_watermark: 1024,
+            scale_up_window_ms: 1000,
+            scale_down_idle_ms: 30_000,
+            cooldown_ms: 1000,
+            tick_ms: 200,
+            adaptive_lb: true,
+        }
+    }
+}
+
+impl WorkerScaleConfig {
+    /// 有效最小/最大 worker 数与合法性校验.
+    pub fn effective_min(&self, worker_count: usize) -> usize {
+        if self.min_workers == 0 {
+            worker_count.max(1)
+        } else {
+            self.min_workers.max(1)
+        }
+    }
+
+    pub fn effective_max(&self, worker_count: usize) -> usize {
+        let min = self.effective_min(worker_count);
+        if self.max_workers == 0 {
+            if self.auto {
+                min.saturating_mul(4).max(min).min(MAX_WORKERS_LIMIT)
+            } else {
+                min
+            }
+        } else {
+            self.max_workers.max(1)
+        }
+    }
+
+    pub fn validate(&self, worker_count: usize) -> Result<(), String> {
+        let min = self.effective_min(worker_count);
+        let max = self.effective_max(worker_count);
+        if min > MAX_WORKERS_LIMIT {
+            return Err(format!(
+                "server.worker_scale.min_workers ({min}) must be <= {MAX_WORKERS_LIMIT}"
+            ));
+        }
+        if self.max_workers > 0 && max < min {
+            return Err(format!(
+                "server.worker_scale.max_workers ({max}) must be >= min_workers ({min})"
+            ));
+        }
+        if max > MAX_WORKERS_LIMIT {
+            return Err(format!(
+                "server.worker_scale.max_workers ({max}) must be <= {MAX_WORKERS_LIMIT}"
+            ));
+        }
+        if self.tick_ms == 0 {
+            return Err("server.worker_scale.tick_ms must be >= 1".to_string());
+        }
+        if self.high_watermark == 0 {
+            return Err("server.worker_scale.high_watermark must be >= 1".to_string());
+        }
+        Ok(())
+    }
+}
+
 /// `[server]` 网络服务配置.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -40,7 +142,11 @@ pub struct ServerConfig {
     /// TCP 监听地址.
     pub listen_addr: String,
     /// epoll worker 线程数.
+    /// auto=false 时为固定 worker 数; auto=true 且 min_workers=0 时作为最小 worker 数.
     pub worker_count: usize,
+    /// worker 自动扩缩容配置 (缺省关闭, 固定 worker_count 个 worker).
+    #[serde(default)]
+    pub worker_scale: WorkerScaleConfig,
     /// RESP (Redis 兼容) 监听地址. 空字符串 = 禁用 RESP 门面.
     pub redis_addr: String,
     /// RESP AUTH 密码. 空字符串 = 不启用认证.
@@ -88,6 +194,7 @@ impl Default for ServerConfig {
         Self {
             listen_addr: "127.0.0.1:5433".to_string(),
             worker_count: 2,
+            worker_scale: WorkerScaleConfig::default(),
             redis_addr: "127.0.0.1:6379".to_string(),
             redis_password: String::new(),
             sql_addr: "127.0.0.1:5434".to_string(),
@@ -236,6 +343,9 @@ impl NexusConfig {
         if self.server.worker_count == 0 {
             return Err("server.worker_count must be >= 1".to_string());
         }
+        self.server
+            .worker_scale
+            .validate(self.server.worker_count)?;
         self.server
             .listen_addr
             .parse::<std::net::SocketAddr>()
@@ -414,6 +524,85 @@ level = "verbose"
 "#;
         let cfg: NexusConfig = toml::from_str(text).unwrap();
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn worker_scale_toml_and_validation() {
+        let text = r#"
+[server]
+worker_count = 2
+
+[server.worker_scale]
+auto = true
+min_workers = 2
+max_workers = 8
+high_watermark = 32
+low_watermark = 8
+pending_high_watermark = 512
+scale_up_window_ms = 500
+scale_down_idle_ms = 5000
+cooldown_ms = 250
+tick_ms = 50
+adaptive_lb = false
+"#;
+        let cfg: NexusConfig = toml::from_str(text).unwrap();
+        cfg.validate().unwrap();
+        let ws = &cfg.server.worker_scale;
+        assert!(ws.auto);
+        assert_eq!(ws.min_workers, 2);
+        assert_eq!(ws.max_workers, 8);
+        assert_eq!(ws.high_watermark, 32);
+        assert_eq!(ws.low_watermark, 8);
+        assert_eq!(ws.pending_high_watermark, 512);
+        assert_eq!(ws.scale_up_window_ms, 500);
+        assert_eq!(ws.scale_down_idle_ms, 5000);
+        assert_eq!(ws.cooldown_ms, 250);
+        assert_eq!(ws.tick_ms, 50);
+        assert!(!ws.adaptive_lb);
+
+        // 缺省: 自动扩缩容开启; min 回落 worker_count, max 自动推导为 min*4
+        let def = NexusConfig::default();
+        assert!(def.server.worker_scale.auto);
+        assert_eq!(
+            def.server
+                .worker_scale
+                .effective_min(def.server.worker_count),
+            2
+        );
+        assert_eq!(
+            def.server
+                .worker_scale
+                .effective_max(def.server.worker_count),
+            8
+        );
+        // 关闭 auto 时 max 回落到 min (固定池)
+        let mut fixed = def.clone();
+        fixed.server.worker_scale.auto = false;
+        assert_eq!(
+            fixed
+                .server
+                .worker_scale
+                .effective_max(fixed.server.worker_count),
+            2
+        );
+        // 旧键名 enabled 仍兼容解析
+        let legacy: NexusConfig =
+            toml::from_str("[server.worker_scale]\nenabled = false\n").unwrap();
+        assert!(!legacy.server.worker_scale.auto);
+
+        let mut bad = cfg.clone();
+        bad.server.worker_scale.max_workers = 1;
+        let err = bad.validate().unwrap_err();
+        assert!(err.contains("max_workers"), "{err}");
+
+        let mut bad_tick = cfg.clone();
+        bad_tick.server.worker_scale.tick_ms = 0;
+        assert!(bad_tick.validate().is_err());
+
+        let mut too_many = cfg.clone();
+        too_many.server.worker_scale.max_workers = 100_000;
+        let err = too_many.validate().unwrap_err();
+        assert!(err.contains("1024"), "{err}");
     }
 
     #[test]

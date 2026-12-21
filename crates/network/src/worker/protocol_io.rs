@@ -138,6 +138,14 @@ pub(crate) fn handle_http_request(
                  nexusdb_sql_join_est_rounds {}\n\
                  # TYPE nexusdb_sql_join_est_skipped counter\n\
                  nexusdb_sql_join_est_skipped {}\n\
+                 # TYPE nexusdb_workers_active gauge\n\
+                 nexusdb_workers_active {}\n\
+                 # TYPE nexusdb_worker_connections_active gauge\n\
+                 nexusdb_worker_connections_active {}\n\
+                 # TYPE nexusdb_worker_scale_ups_total counter\n\
+                 nexusdb_worker_scale_ups_total {}\n\
+                 # TYPE nexusdb_worker_scale_downs_total counter\n\
+                 nexusdb_worker_scale_downs_total {}\n\
                  # TYPE nexusdb_uptime_seconds gauge\n\
                  nexusdb_uptime_seconds {}\n",
                 crate::metrics::HTTP_REQUESTS.load(Relaxed),
@@ -146,6 +154,10 @@ pub(crate) fn handle_http_request(
                 crate::metrics::KV_OPS.load(Relaxed),
                 crate::metrics::SQL_JOIN_EST_ROUNDS.load(Relaxed),
                 crate::metrics::SQL_JOIN_EST_SKIPPED.load(Relaxed),
+                crate::metrics::WORKER_COUNT.load(Relaxed),
+                crate::metrics::WORKER_ACTIVE_CONNS.load(Relaxed),
+                crate::metrics::WORKER_SCALE_UPS.load(Relaxed),
+                crate::metrics::WORKER_SCALE_DOWNS.load(Relaxed),
                 crate::metrics::uptime_seconds(),
             );
             conn.resp_complete(seq, h::build_text_response(200, m.as_bytes(), ka));
@@ -156,6 +168,14 @@ pub(crate) fn handle_http_request(
                 "uptime_seconds": crate::metrics::uptime_seconds(),
                 "num_shards": num_shards_total,
                 "protocols": {"binary": 5433, "resp": 6379, "mysql": 5434, "pg": 5435, "http": 6778},
+                "workers": {
+                    "active": crate::metrics::WORKER_COUNT.load(Relaxed),
+                    "active_connections": crate::metrics::WORKER_ACTIVE_CONNS.load(Relaxed),
+                    "min": crate::metrics::WORKER_MIN_WORKERS.load(Relaxed),
+                    "max": crate::metrics::WORKER_MAX_WORKERS.load(Relaxed),
+                    "scale_ups": crate::metrics::WORKER_SCALE_UPS.load(Relaxed),
+                    "scale_downs": crate::metrics::WORKER_SCALE_DOWNS.load(Relaxed),
+                },
             });
             conn.resp_complete(
                 seq,

@@ -400,11 +400,28 @@ sql_worker_count = 1             # SQL/PG facade worker count (2-8 for concurren
 max_key_bytes = 1024             # key cap
 max_value_bytes = 1048576        # value cap (>4KB auto overflow pages)
 
+[server.worker_scale]
+auto = true                      # auto scaling (enabled by default)
+min_workers = 0                  # 0 = use worker_count
+max_workers = 0                  # 0 = min_workers*4 when auto (cap 1024); equals min_workers when auto=false
+high_watermark = 64              # average active connections per worker (scale up)
+low_watermark = 16               # average active connections per worker (allow scale down)
+scale_up_window_ms = 1000        # sustained high load before scale-up
+scale_down_idle_ms = 30000       # idle time before reclaiming an idle worker
+cooldown_ms = 1000               # minimum interval between scaling actions
+adaptive_lb = true               # least-loaded dispatch for new connections
+
 [storage]
 block_root = "./data"            # data directory
 default_db = "default"
 default_table = "default"
 ```
+
+> Worker autoscaling v1 only affects new connections: existing connections stay pinned to
+> the worker that accepted them. Scale-down only reclaims idle workers with zero active
+> connections; shard count is unchanged. Observability: `/metrics` exposes
+> `nexusdb_workers_active`, `nexusdb_worker_connections_active`,
+> `nexusdb_worker_scale_ups_total` and `nexusdb_worker_scale_downs_total`.
 
 ---
 

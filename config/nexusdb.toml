@@ -17,6 +17,22 @@ redis_password = ""             # RESP AUTH 密码, 空 = 不启用认证
 max_key_bytes = 1024            # key 长度上限 (协议层拦截)
 max_value_bytes = 1048576       # value 长度上限 (>~4000B 自动走溢出页, 上限 1MB)
 
+# Worker 自动扩缩容 (默认开启: 初始 min_workers 个 worker, 按连接水位扩容).
+# 新连接按 least-loaded 分发到活跃 worker; 连接水位高时扩容,
+# 缩容只回收 active_conns == 0 的空闲 worker (不会迁移已有连接).
+[server.worker_scale]
+auto = true
+min_workers = 0                 # 0 = 使用 server.worker_count
+max_workers = 0                 # 0 = auto 时 min_workers*4 (硬上限 1024); auto=false 时等于 min_workers
+high_watermark = 64             # 每 worker 平均活跃连接高水位
+low_watermark = 16              # 每 worker 平均活跃连接低水位
+pending_high_watermark = 1024   # 每 worker 平均待回复队列高水位 (0 = 关闭)
+scale_up_window_ms = 1000       # 高负载需持续时间
+scale_down_idle_ms = 30000      # 空闲 worker 需持续空闲时间
+cooldown_ms = 1000              # 扩缩容冷却时间
+tick_ms = 200                   # supervisor 检查周期
+adaptive_lb = true              # 新连接 least-loaded 分发
+
 [storage]
 block_root = "./data"
 num_shards = 6

@@ -9,7 +9,6 @@ use super::*;
 /// ⭐ 审计 P2 (2026-10-17): 连接数上限 — 超限时直接关闭新 fd (不建状态),
 /// 返回 true 表示已拒绝 (调用方 break/continue).
 fn reject_over_cap(
-    fd: RawFd,
     conn_map: &HashMap<u64, ConnState>,
     limits: &crate::protocol::KvLimits,
     worker_id: u32,
@@ -22,9 +21,7 @@ fn reject_over_cap(
         "worker-{worker_id} connection cap reached ({}), rejecting new conn",
         limits.max_connections_per_worker
     );
-    // 关 fd 即可 (TcpStream 由 worker 侧重建前 ownership 在 NewConn 里, 这里
-    // 只有 raw fd; close 后客户端看到连接被重置).
-    unsafe { libc::close(fd) };
+    // 调用方 drop NewConn 时自动 close fd, 消费端不再手动 close (避免 double close).
     true
 }
 
@@ -35,6 +32,7 @@ fn sweep_idle_conns(
     conn_map: &mut HashMap<u64, ConnState>,
     limits: &crate::protocol::KvLimits,
     worker_id: u32,
+    stats: &WorkerStats,
 ) {
     if limits.idle_timeout_secs == 0 {
         return;
@@ -52,7 +50,7 @@ fn sweep_idle_conns(
             "worker-{worker_id} conn {id} closed: idle > {}s",
             limits.idle_timeout_secs
         );
-        remove_conn(epoll_fd, conn_map, id, worker_id);
+        remove_conn(epoll_fd, conn_map, id, worker_id, stats);
     }
 }
 
@@ -65,7 +63,7 @@ fn sweep_idle_conns(
 fn accept_one_conn(
     epoll_fd: RawFd,
     conn_map: &mut HashMap<u64, ConnState>,
-    new_conn: NewConn,
+    mut new_conn: NewConn,
     id: u64,
     worker_id: u32,
     num_shards: usize,
@@ -74,11 +72,14 @@ fn accept_one_conn(
     reply_bus: &SharedTaskReplyBus,
     db_view: &std::sync::Arc<shard_manager::DbDirView>,
     shard_inboxes: &[SharedTaskInbox],
+    stats: &WorkerStats,
 ) {
     let proto = new_conn.protocol;
+    // fd ownership 转交 ConnState, 先 disarm 防 NewConn::drop double close.
+    let fd = new_conn.take_fd();
     // ⭐ 解耦 (T3.3): per-conn 配置 (limits/auth/tls) 从 NewConn 取.
     let mut state = ConnState::new(
-        new_conn.fd,
+        fd,
         proto,
         new_conn.auth_password.is_some(),
         new_conn.default_db.clone(),
@@ -113,6 +114,7 @@ fn accept_one_conn(
     }
     epoll_add(epoll_fd, state.fd, id);
     conn_map.insert(id, state);
+    stats.record_open();
     nlog::debug!(
         "worker",
         "worker-{worker_id} conn {id} from {}",
@@ -125,7 +127,6 @@ pub(crate) fn worker_main_epoll(cfg: WorkerConfig) {
     assert!(epoll_fd >= 0, "epoll_create1 failed");
 
     let mut conn_map: HashMap<u64, ConnState> = HashMap::new();
-    let mut next_conn_id: u64 = 0;
 
     // 注册 reply_bus eventfd + 新连接通知 eventfd
     epoll_add(epoll_fd, cfg.reply_bus.eventfd(), REPLY_TOKEN);
@@ -146,6 +147,9 @@ pub(crate) fn worker_main_epoll(cfg: WorkerConfig) {
     let db_view = cfg.db_view;
     let inbox = cfg.inbox;
     let conn_eventfd = cfg.conn_eventfd;
+    let stop = cfg.stop;
+    let stats = cfg.stats;
+    let conn_ids = cfg.conn_ids;
     // ⭐ 审计 P2 (2026-10-17): 连接数上限 + idle 回收阈值 (旧实现 limits 在此
     // 被丢弃, 连接可无限堆积且半死连接永不回收).
     let limits = cfg.limits;
@@ -162,18 +166,24 @@ pub(crate) fn worker_main_epoll(cfg: WorkerConfig) {
     let mut reply_results = Vec::with_capacity(256);
 
     loop {
+        stats.heartbeat();
+        if stop.load(std::sync::atomic::Ordering::Acquire) {
+            break;
+        }
         // 检查新连接 (非阻塞; eventfd 另有精确唤醒, 这里是兑底)
         // ⭐ 退出条件: acceptor 侧 sender 已 drop (shutdown) 且无存活连接
         let mut inbox_disconnected = false;
         loop {
             match inbox.try_recv() {
                 Ok(new_conn) => {
-                    // ⭐ 审计 P2 (2026-10-17): 连接数上限 (超限直接关 fd)
-                    if reject_over_cap(new_conn.fd, &conn_map, &limits, worker_id) {
+                    if stop.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    // ⭐ 审计 P2 (2026-10-17): 连接数上限 (超限 drop NewConn 关 fd)
+                    if reject_over_cap(&conn_map, &limits, worker_id) {
                         continue;
                     }
-                    let id = next_conn_id;
-                    next_conn_id += 1;
+                    let id = conn_ids.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     accept_one_conn(
                         epoll_fd,
                         &mut conn_map,
@@ -186,6 +196,7 @@ pub(crate) fn worker_main_epoll(cfg: WorkerConfig) {
                         &reply_bus,
                         &db_view,
                         &shard_inboxes,
+                        &stats,
                     );
                 }
                 Err(crossbeam_channel::TryRecvError::Empty) => break,
@@ -195,9 +206,9 @@ pub(crate) fn worker_main_epoll(cfg: WorkerConfig) {
                 }
             }
         }
-        if inbox_disconnected {
-            // acceptor 侧 sender 已全部 drop = server 正在 shutdown.
-            // 强制退出: 剩余连接随 conn_map drop 一并 close (TcpStream drop).
+        if stop.load(std::sync::atomic::Ordering::Acquire) || inbox_disconnected {
+            // stop 由 WorkerManager 置位 (缩容/关闭); inbox 断开表示连接源已释放.
+            // 剩余连接随 conn_map drop 一并 close (TcpStream drop), 计数在收尾统一扣减.
             break;
         }
 
@@ -205,7 +216,7 @@ pub(crate) fn worker_main_epoll(cfg: WorkerConfig) {
         // 100ms timeout 仅兑底.
         // ⭐ 审计 P2 (2026-10-17): idle 连接回收 (1s 节流; 主循环本就 ≤100ms 一轮)
         if last_idle_sweep.elapsed() >= std::time::Duration::from_secs(1) {
-            sweep_idle_conns(epoll_fd, &mut conn_map, &limits, worker_id);
+            sweep_idle_conns(epoll_fd, &mut conn_map, &limits, worker_id, &stats);
             last_idle_sweep = std::time::Instant::now();
         }
 
@@ -247,7 +258,7 @@ pub(crate) fn worker_main_epoll(cfg: WorkerConfig) {
                         }
                     }
                     if close_conn {
-                        remove_conn(epoll_fd, &mut conn_map, r.conn_id, worker_id);
+                        remove_conn(epoll_fd, &mut conn_map, r.conn_id, worker_id, &stats);
                     }
                 }
             } else if token == NEW_CONN_TOKEN {
@@ -257,12 +268,14 @@ pub(crate) fn worker_main_epoll(cfg: WorkerConfig) {
                     libc::read(conn_eventfd, &mut v as *mut u64 as *mut libc::c_void, 8);
                 }
                 while let Ok(new_conn) = inbox.try_recv() {
-                    // ⭐ 审计 P2 (2026-10-17): 连接数上限 (超限直接关 fd)
-                    if reject_over_cap(new_conn.fd, &conn_map, &limits, worker_id) {
+                    if stop.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    // ⭐ 审计 P2 (2026-10-17): 连接数上限 (超限 drop NewConn 关 fd)
+                    if reject_over_cap(&conn_map, &limits, worker_id) {
                         continue;
                     }
-                    let id = next_conn_id;
-                    next_conn_id += 1;
+                    let id = conn_ids.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     accept_one_conn(
                         epoll_fd,
                         &mut conn_map,
@@ -275,6 +288,7 @@ pub(crate) fn worker_main_epoll(cfg: WorkerConfig) {
                         &reply_bus,
                         &db_view,
                         &shard_inboxes,
+                        &stats,
                     );
                 }
             } else {
@@ -334,14 +348,17 @@ pub(crate) fn worker_main_epoll(cfg: WorkerConfig) {
                     }
                 }
                 if should_remove {
-                    remove_conn(epoll_fd, &mut conn_map, conn_id, worker_id);
+                    remove_conn(epoll_fd, &mut conn_map, conn_id, worker_id, &stats);
                 }
             }
         }
     }
 
+    let remaining = conn_map.len();
+    conn_map.clear();
+    stats.record_close_n(remaining);
+    // conn_eventfd 由 WorkerManager 的 OwnedFd 持有并统一关闭, 这里只关本地 epoll fd.
     unsafe {
-        libc::close(conn_eventfd);
         libc::close(epoll_fd);
     }
 }
@@ -351,9 +368,11 @@ pub(crate) fn remove_conn(
     conn_map: &mut HashMap<u64, ConnState>,
     conn_id: u64,
     worker_id: u32,
+    stats: &WorkerStats,
 ) {
     if let Some(conn) = conn_map.remove(&conn_id) {
         epoll_del(epoll_fd, conn.fd);
+        stats.record_close();
         nlog::debug!("worker", "worker-{worker_id} conn {conn_id} closed");
     }
 }
