@@ -1,0 +1,162 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420" role="img" aria-labelledby="ht hd">
+  <title id="ht">NexusDB</title>
+  <desc id="hd">Five protocol facades feed an autoscaling worker pool that routes to six share-nothing shards over one storage kernel.</desc>
+  <defs>
+    <mask id="lmA" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <rect width="512" height="512" fill="#fff"/>
+      <rect x="159" y="267" width="108" height="64" fill="#000"/>
+    </mask>
+    <mask id="lmB" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <rect width="512" height="512" fill="#fff"/>
+      <rect x="267" y="159" width="64" height="108" fill="#000"/>
+    </mask>
+    <pattern id="grid" width="30" height="30" patternUnits="userSpaceOnUse">
+      <path d="M30 0H0V30" fill="none" stroke="#1a1816" stroke-width="1"/>
+    </pattern>
+    <pattern id="grid2" width="150" height="150" patternUnits="userSpaceOnUse">
+      <path d="M150 0H0V150" fill="none" stroke="#25201c" stroke-width="1"/>
+    </pattern>
+  </defs>
+  <rect width="1200" height="420" rx="24" fill="#111113"/>
+  <rect width="1200" height="420" rx="24" fill="url(#grid)" opacity="0.75"/>
+  <rect width="1200" height="420" rx="24" fill="url(#grid2)" opacity="0.7"/>
+  <rect x="1.5" y="1.5" width="1197" height="417" rx="22.5" fill="none" stroke="#2e2924"/>
+  <g transform="translate(46 22) scale(0.084)">
+  <g mask="url(#lmA)">
+    <rect x="127" y="127" width="172" height="172" rx="48" fill="none" stroke="#f2ede3" stroke-width="64"/>
+  </g>
+  <g mask="url(#lmB)">
+    <rect x="213" y="213" width="172" height="172" rx="48" fill="none" stroke="#ff6a3d" stroke-width="64"/>
+  </g>
+  </g>
+  <text x="104" y="57" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12.5" font-weight="700" letter-spacing="1.8" fill="#f2ede3">NEXUSDB // DATA PLANE</text>
+  <text x="1136" y="57" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12.5" fill="#a59d92">io_uring · no async runtime · autoscaling workers</text>
+
+  <rect x="64" y="96" width="146" height="34" rx="10" fill="#181716" stroke="#2e2924"/>
+  <circle cx="82" cy="113" r="3.5" fill="#ff6a3d" opacity="0.62"/>
+  <text x="94" y="117.5" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12.5" fill="#e9e2d6">RESP <tspan fill="#a59d92">6379</tspan></text>
+  <path d="M210 113 C250 113 270 118 300 118" fill="none" stroke="#ff6a3d" stroke-width="1.4" opacity="0.42"/>
+  <circle cx="268.5" cy="116.4" r="2.4" fill="#ff6a3d" opacity="0.9"/>
+  <rect x="64" y="148" width="146" height="34" rx="10" fill="#181716" stroke="#2e2924"/>
+  <circle cx="82" cy="165" r="3.5" fill="#ff6a3d" opacity="0.78"/>
+  <text x="94" y="169.5" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12.5" fill="#e9e2d6">MySQL <tspan fill="#a59d92">5434</tspan></text>
+  <path d="M210 165 C250 165 270 170 300 170" fill="none" stroke="#ff6a3d" stroke-width="1.4" opacity="0.45"/>
+  <circle cx="268.5" cy="168.4" r="2.4" fill="#ff6a3d" opacity="0.9"/>
+  <rect x="64" y="200" width="146" height="34" rx="10" fill="#181716" stroke="#2e2924"/>
+  <circle cx="82" cy="217" r="3.5" fill="#ff6a3d" opacity="0.94"/>
+  <text x="94" y="221.5" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12.5" fill="#e9e2d6">PostgreSQL <tspan fill="#a59d92">5435</tspan></text>
+  <path d="M210 217 C250 217 270 222 300 222" fill="none" stroke="#ff6a3d" stroke-width="1.4" opacity="0.49"/>
+  <circle cx="268.5" cy="220.4" r="2.4" fill="#ff6a3d" opacity="0.9"/>
+  <rect x="64" y="252" width="146" height="34" rx="10" fill="#181716" stroke="#2e2924"/>
+  <circle cx="82" cy="269" r="3.5" fill="#ff6a3d" opacity="1.0"/>
+  <text x="94" y="273.5" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12.5" fill="#e9e2d6">HTTP <tspan fill="#a59d92">6778</tspan></text>
+  <path d="M210 269 C250 269 270 274 300 274" fill="none" stroke="#ff6a3d" stroke-width="1.4" opacity="0.50"/>
+  <circle cx="268.5" cy="272.4" r="2.4" fill="#ff6a3d" opacity="0.9"/>
+  <rect x="64" y="304" width="146" height="34" rx="10" fill="#181716" stroke="#2e2924"/>
+  <circle cx="82" cy="321" r="3.5" fill="#ff6a3d" opacity="0.46"/>
+  <text x="94" y="325.5" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12.5" fill="#e9e2d6">Binary <tspan fill="#a59d92">5433</tspan></text>
+  <path d="M210 321 C250 321 270 326 300 326" fill="none" stroke="#ff6a3d" stroke-width="1.4" opacity="0.38"/>
+  <circle cx="268.5" cy="324.4" r="2.4" fill="#ff6a3d" opacity="0.9"/>
+  <rect x="300" y="92" width="222" height="244" rx="16" fill="#181716" stroke="#3a332d"/>
+  <rect x="300" y="92" width="222" height="244" rx="16" fill="url(#grid)" opacity="0.45"/>
+  <text x="318" y="118" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12.5" font-weight="700" letter-spacing="1.4" fill="#f2ede3">WORKER POOL</text>
+  <text x="504" y="118" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" fill="#ff6a3d">auto 1→4</text>
+  <text x="318" y="326" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" fill="#a59d92">least-loaded · slot reuse</text>
+  <rect x="318" y="130" width="88" height="76" rx="10" fill="#1c1a18" stroke="#3a332d"/>
+  <text x="330" y="152" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" font-weight="700" fill="#f2ede3">W0</text>
+  <text x="394" y="152" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#a59d92">epoll</text>
+  <rect x="330" y="166" width="64" height="5" rx="2.5" fill="#2a2521"/>
+  <rect x="330" y="166" width="35.2" height="5" rx="2.5" fill="#ff6a3d" opacity="0.95"/>
+  <text x="330" y="192" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.5" fill="#a59d92">22 conns</text>
+  <rect x="422" y="130" width="88" height="76" rx="10" fill="#1c1a18" stroke="#3a332d"/>
+  <text x="434" y="152" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" font-weight="700" fill="#f2ede3">W1</text>
+  <text x="498" y="152" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#a59d92">epoll</text>
+  <rect x="434" y="166" width="64" height="5" rx="2.5" fill="#2a2521"/>
+  <rect x="434" y="166" width="49.9" height="5" rx="2.5" fill="#ff6a3d" opacity="0.95"/>
+  <text x="434" y="192" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.5" fill="#a59d92">31 conns</text>
+  <rect x="318" y="218" width="88" height="76" rx="10" fill="#1c1a18" stroke="#3a332d"/>
+  <text x="330" y="240" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" font-weight="700" fill="#f2ede3">W2</text>
+  <text x="394" y="240" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#a59d92">epoll</text>
+  <rect x="330" y="254" width="64" height="5" rx="2.5" fill="#2a2521"/>
+  <rect x="330" y="254" width="21.8" height="5" rx="2.5" fill="#ff6a3d" opacity="0.95"/>
+  <text x="330" y="280" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.5" fill="#a59d92">13 conns</text>
+  <rect x="422" y="218" width="88" height="76" rx="10" fill="#1c1a18" stroke="#3a332d"/>
+  <text x="434" y="240" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" font-weight="700" fill="#f2ede3">W3</text>
+  <text x="498" y="240" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10" fill="#a59d92">epoll</text>
+  <rect x="434" y="254" width="64" height="5" rx="2.5" fill="#2a2521"/>
+  <rect x="434" y="254" width="58.9" height="5" rx="2.5" fill="#ff6a3d" opacity="0.95"/>
+  <text x="434" y="280" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.5" fill="#a59d92">36 conns</text>
+  <path d="M522 214 H534 V126" fill="none" stroke="#ff6a3d" stroke-width="1.2" opacity="0.45"/>
+  <path d="M534 126 H1038.0" fill="none" stroke="#ff6a3d" stroke-width="1.2" opacity="0.3"/>
+  <path d="M578.0 126 V148" fill="none" stroke="#ff6a3d" stroke-width="1.1" opacity="0.32"/>
+  <circle cx="578.0" cy="126" r="2.2" fill="#ff6a3d" opacity="0.65"/>
+  <path d="M670.0 126 V148" fill="none" stroke="#ff6a3d" stroke-width="1.1" opacity="0.32"/>
+  <circle cx="670.0" cy="126" r="2.2" fill="#ff6a3d" opacity="0.65"/>
+  <path d="M762.0 126 V148" fill="none" stroke="#ff6a3d" stroke-width="1.1" opacity="0.32"/>
+  <circle cx="762.0" cy="126" r="2.2" fill="#ff6a3d" opacity="0.65"/>
+  <path d="M854.0 126 V148" fill="none" stroke="#ff6a3d" stroke-width="1.1" opacity="0.32"/>
+  <circle cx="854.0" cy="126" r="2.2" fill="#ff6a3d" opacity="0.65"/>
+  <path d="M946.0 126 V148" fill="none" stroke="#ff6a3d" stroke-width="1.1" opacity="0.32"/>
+  <circle cx="946.0" cy="126" r="2.2" fill="#ff6a3d" opacity="0.65"/>
+  <path d="M1038.0 126 V148" fill="none" stroke="#ff6a3d" stroke-width="1.1" opacity="0.32"/>
+  <circle cx="1038.0" cy="126" r="2.2" fill="#ff6a3d" opacity="0.65"/>
+  <text x="548" y="112" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12.5" font-weight="700" letter-spacing="1.4" fill="#f2ede3">6 SHARDS · SHARE-NOTHING</text>
+  <rect x="548" y="148" width="60" height="30" rx="5" fill="#c2411c" stroke="#3a332d" stroke-width="0.8"/>
+  <rect x="553" y="155" width="22" height="3" rx="1.5" fill="#ffd0bd" opacity="0.62"/>
+  <rect x="548" y="186" width="60" height="30" rx="5" fill="#181716" stroke="#2e2924" stroke-width="0.8"/>
+  <rect x="548" y="224" width="60" height="30" rx="5" fill="#c2411c" stroke="#3a332d" stroke-width="0.8"/>
+  <rect x="553" y="231" width="22" height="3" rx="1.5" fill="#ffd0bd" opacity="0.62"/>
+  <rect x="548" y="262" width="60" height="30" rx="5" fill="#181716" stroke="#2e2924" stroke-width="0.8"/>
+  <text x="578" y="312" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" fill="#a59d92">S0</text>
+  <rect x="640" y="148" width="60" height="30" rx="5" fill="#1c1a18" stroke="#2e2924" stroke-width="0.8"/>
+  <rect x="640" y="186" width="60" height="30" rx="5" fill="#c2411c" stroke="#3a332d" stroke-width="0.8"/>
+  <rect x="645" y="193" width="22" height="3" rx="1.5" fill="#ffd0bd" opacity="0.62"/>
+  <rect x="640" y="224" width="60" height="30" rx="5" fill="#1c1a18" stroke="#2e2924" stroke-width="0.8"/>
+  <rect x="640" y="262" width="60" height="30" rx="5" fill="#c2411c" stroke="#3a332d" stroke-width="0.8"/>
+  <rect x="645" y="269" width="22" height="3" rx="1.5" fill="#ffd0bd" opacity="0.62"/>
+  <text x="670" y="312" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" fill="#a59d92">S1</text>
+  <rect x="732" y="148" width="60" height="30" rx="5" fill="#c2411c" stroke="#3a332d" stroke-width="0.8"/>
+  <rect x="737" y="155" width="22" height="3" rx="1.5" fill="#ffd0bd" opacity="0.62"/>
+  <rect x="732" y="186" width="60" height="30" rx="5" fill="#c2411c" stroke="#3a332d" stroke-width="0.8"/>
+  <rect x="737" y="193" width="22" height="3" rx="1.5" fill="#ffd0bd" opacity="0.62"/>
+  <rect x="732" y="224" width="60" height="30" rx="5" fill="#1c1a18" stroke="#2e2924" stroke-width="0.8"/>
+  <rect x="732" y="262" width="60" height="30" rx="5" fill="#181716" stroke="#2e2924" stroke-width="0.8"/>
+  <text x="762" y="312" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" fill="#a59d92">S2</text>
+  <rect x="824" y="148" width="60" height="30" rx="5" fill="#1c1a18" stroke="#2e2924" stroke-width="0.8"/>
+  <rect x="824" y="186" width="60" height="30" rx="5" fill="#181716" stroke="#2e2924" stroke-width="0.8"/>
+  <rect x="824" y="224" width="60" height="30" rx="5" fill="#c2411c" stroke="#3a332d" stroke-width="0.8"/>
+  <rect x="829" y="231" width="22" height="3" rx="1.5" fill="#ffd0bd" opacity="0.62"/>
+  <rect x="824" y="262" width="60" height="30" rx="5" fill="#c2411c" stroke="#3a332d" stroke-width="0.8"/>
+  <rect x="829" y="269" width="22" height="3" rx="1.5" fill="#ffd0bd" opacity="0.62"/>
+  <text x="854" y="312" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" fill="#a59d92">S3</text>
+  <rect x="916" y="148" width="60" height="30" rx="5" fill="#1c1a18" stroke="#2e2924" stroke-width="0.8"/>
+  <rect x="916" y="186" width="60" height="30" rx="5" fill="#c2411c" stroke="#3a332d" stroke-width="0.8"/>
+  <rect x="921" y="193" width="22" height="3" rx="1.5" fill="#ffd0bd" opacity="0.62"/>
+  <rect x="916" y="224" width="60" height="30" rx="5" fill="#c2411c" stroke="#3a332d" stroke-width="0.8"/>
+  <rect x="921" y="231" width="22" height="3" rx="1.5" fill="#ffd0bd" opacity="0.62"/>
+  <rect x="916" y="262" width="60" height="30" rx="5" fill="#181716" stroke="#2e2924" stroke-width="0.8"/>
+  <text x="946" y="312" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" fill="#a59d92">S4</text>
+  <rect x="1008" y="148" width="60" height="30" rx="5" fill="#c2411c" stroke="#3a332d" stroke-width="0.8"/>
+  <rect x="1013" y="155" width="22" height="3" rx="1.5" fill="#ffd0bd" opacity="0.62"/>
+  <rect x="1008" y="186" width="60" height="30" rx="5" fill="#181716" stroke="#2e2924" stroke-width="0.8"/>
+  <rect x="1008" y="224" width="60" height="30" rx="5" fill="#1c1a18" stroke="#2e2924" stroke-width="0.8"/>
+  <rect x="1008" y="262" width="60" height="30" rx="5" fill="#c2411c" stroke="#3a332d" stroke-width="0.8"/>
+  <rect x="1013" y="269" width="22" height="3" rx="1.5" fill="#ffd0bd" opacity="0.62"/>
+  <text x="1038" y="312" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" fill="#a59d92">S5</text>
+  <rect x="540" y="336" width="576" height="52" rx="12" fill="#1a1816" stroke="#3a332d"/>
+  <rect x="540" y="336" width="576" height="52" rx="12" fill="url(#grid)" opacity="0.4"/>
+  <text x="558" y="359" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12.5" font-weight="700" letter-spacing="1.2" fill="#f2ede3">STORAGE KERNEL // one copy of bytes</text>
+  <text x="558" y="376" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" fill="#a59d92">16 KB pages · 1 MB chunks · WAL · GC · COW</text>
+  <g transform="translate(1064 346) scale(0.062)">
+  <g mask="url(#lmA)">
+    <rect x="127" y="127" width="172" height="172" rx="48" fill="none" stroke="#f2ede3" stroke-width="64"/>
+  </g>
+  <g mask="url(#lmB)">
+    <rect x="213" y="213" width="172" height="172" rx="48" fill="none" stroke="#ff6a3d" stroke-width="64"/>
+  </g>
+  </g>
+  <text x="64" y="372" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" letter-spacing="1.4" fill="#ffb08f">HOT PATH</text>
+  <text x="146" y="372" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#a59d92">conn → worker → shard inbox → COW page → io_uring</text>
+  <text x="64" y="392" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" letter-spacing="1.4" fill="#ffb08f">REPLY</text>
+  <text x="146" y="392" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#a59d92">shard → reply bus → worker → socket</text>
+</svg>

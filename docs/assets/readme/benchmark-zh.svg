@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 400" width="1200" height="400" role="img" aria-labelledby="benchTitle benchDesc">
+  <title id="benchTitle">Worker 扩缩容 RESP 吞吐基准</title>
+  <desc id="benchDesc">Fixed 1/2/4 workers and auto 1 to 4 workers throughput in thousands of operations per second.</desc>
+  <defs>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse"><path d="M32 0H0V32" fill="none" stroke="#1a1816" stroke-width="1"/></pattern>
+  </defs>
+  <rect width="1200" height="400" rx="24" fill="#111113"/>
+  <rect width="1200" height="400" rx="24" fill="url(#grid)" opacity="0.7"/>
+  <rect x="1" y="1" width="1198" height="398" rx="23" fill="none" stroke="#2e2924"/>
+  <rect x="56" y="42" width="3" height="13" rx="1.5" fill="#ff6a3d"/>
+  <text x="70" y="53" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12.5" font-weight="700" letter-spacing="1.6" fill="#f2ede3">WORKER 扩缩容 // RESP 吞吐</text>
+  <text x="1144" y="53" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#a59d92">4 轮中位数 · 6 shards · release · 20 核 Linux</text>
+  <text x="58" y="92" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#a59d92">ops/s</text>
+
+  <line x1="220" y1="112" x2="220" y2="306" stroke="#2a2521" stroke-width="1"/><text x="220" y="326" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#a59d92">0</text>
+  <line x1="410" y1="112" x2="410" y2="306" stroke="#2a2521" stroke-width="1"/><text x="410" y="326" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#a59d92">250K</text>
+  <line x1="600" y1="112" x2="600" y2="306" stroke="#2a2521" stroke-width="1"/><text x="600" y="326" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#a59d92">500K</text>
+  <line x1="790" y1="112" x2="790" y2="306" stroke="#2a2521" stroke-width="1"/><text x="790" y="326" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#a59d92">750K</text>
+  <line x1="980" y1="112" x2="980" y2="306" stroke="#2a2521" stroke-width="1"/><text x="980" y="326" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#a59d92">1.0M</text>
+  <text x="58" y="152" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#a59d92" font-weight="500">固定 1 worker</text>
+  <rect x="220" y="132" width="242.24" height="28" rx="6" fill="#3a332d"/>
+  <text x="474.24" y="151" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14.5" font-weight="700" fill="#d8cfc2">319K</text>
+  <text x="528.24" y="151" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#a59d92">+0%</text>
+  <text x="58" y="204" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#a59d92" font-weight="500">固定 2 worker</text>
+  <rect x="220" y="184" width="388.58" height="28" rx="6" fill="#5a5148"/>
+  <text x="620.58" y="203" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14.5" font-weight="700" fill="#e9e2d6">511K</text>
+  <text x="674.58" y="203" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#a59d92">+60%</text>
+  <text x="58" y="256" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#f2ede3" font-weight="700">auto 1 → 4</text>
+  <rect x="58" y="266" width="66" height="14" rx="7" fill="#ff6a3d"/>
+  <text x="91" y="276" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.5" fill="#111113">ELASTIC</text>
+  <rect x="220" y="236" width="651.55" height="28" rx="6" fill="#ff6a3d"/>
+  <text x="883.55" y="255" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14.5" font-weight="700" fill="#ffb08f">857K</text>
+  <text x="937.55" y="255" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#a59d92">+169%</text>
+  <text x="58" y="308" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#a59d92" font-weight="500">固定 4 worker</text>
+  <rect x="220" y="288" width="751.38" height="28" rx="6" fill="#8a7d70"/>
+  <text x="983.38" y="307" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14.5" font-weight="700" fill="#f2ede3">989K</text>
+  <text x="1037.38" y="307" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#a59d92">+210%</text>
+  <line x1="56" y1="344" x2="1144" y2="344" stroke="#2a2521"/>
+  <text x="58" y="365" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12.5" fill="#a59d92">RESP · 64 conns · pipeline 16 · SET:GET 1:9 · 6 shards · WAL off · loopback</text>
+  <text x="58" y="387" font-family="ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif" font-size="12.5" fill="#a59d92">自动扩缩容只加速扩容完成后新到达的连接 — v1 不迁移已有连接。</text>
+</svg>
