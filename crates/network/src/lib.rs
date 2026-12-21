@@ -58,6 +58,16 @@ pub mod metrics {
     pub static SQL_JOIN_EST_ROUNDS: AtomicU64 = AtomicU64::new(0);
     /// ⭐ 方案 A (调优): 小表阈值跳过统计收集次数 (行数批收齐直接决策).
     pub static SQL_JOIN_EST_SKIPPED: AtomicU64 = AtomicU64::new(0);
+    /// 当前活跃 worker 线程数 (WorkerManager 维护).
+    pub static WORKER_COUNT: AtomicU64 = AtomicU64::new(0);
+    /// 所有 worker 当前活跃连接总数.
+    pub static WORKER_ACTIVE_CONNS: AtomicU64 = AtomicU64::new(0);
+    /// 最近创建的 WorkerManager 的 min/max worker 配置.
+    pub static WORKER_MIN_WORKERS: AtomicU64 = AtomicU64::new(0);
+    pub static WORKER_MAX_WORKERS: AtomicU64 = AtomicU64::new(0);
+    /// worker 扩缩容累计次数.
+    pub static WORKER_SCALE_UPS: AtomicU64 = AtomicU64::new(0);
+    pub static WORKER_SCALE_DOWNS: AtomicU64 = AtomicU64::new(0);
     /// 进程启动 unix 秒 (uptime 计算).
     pub static START_UNIX: OnceLock<u64> = OnceLock::new();
 
@@ -115,4 +125,7 @@ pub use runtime_iocp::{NetworkServer, NetworkServerConfig, ProtocolKind};
 #[cfg(target_os = "linux")]
 pub use server::{NetworkServer, NetworkServerConfig, ProtocolKind, SharedWorkerPool};
 #[cfg(target_os = "linux")]
-pub use worker::{WorkerConfig, WorkerPool};
+pub use worker::{
+    WorkerConfig, WorkerManager, WorkerManagerMetrics, WorkerPool, WorkerScaleConfig,
+    WorkerSnapshot, WorkerState, WorkerStats,
+};

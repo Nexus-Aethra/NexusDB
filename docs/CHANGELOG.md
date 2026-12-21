@@ -10,6 +10,26 @@
 
 ---
 
+## 2026-12-20 WorkerManager 动态 worker 扩缩容
+
+### 管理器与生命周期
+- 新增 `network::WorkerManager` (替代固定线程集): 有界槽位池 (按 max_workers 预建槽位, worker_id 复用但 generation 递增), `scale_up` / `scale_down_idle` / 自动 `WorkerScaler` supervisor;
+- worker 事件循环支持外部 stop 标志 + 精确唤醒 (epoll/coro 双路径), `conn_eventfd` 所有权收归 `WorkerHandle` 的 `OwnedFd`, 消除 worker 与 server 双重 close / 悬空 fd 写; `NewConn` 增加 RAII drop 关 fd;
+- 连接 id 由 manager 共享原子分配器全局唯一, 槽位复用后旧 worker 的迟到 shard 回包到同一 reply bus 也不会误匹配新连接.
+
+### 分发、回包总线与观测
+- `ReplyBusSet` 去掉固定 Vec + 取模别名: 按 worker_id 懒创建独立 bus (OnceLock 快速路径 + overflow map), 动态 worker 不再共享错误 bus;
+- 停用/关闭/异常退出的 worker 会 retire 其 reply bus (清空队列并让迟到 shard push 直接丢弃, 避免无消费者满队列永久阻塞 shard 线程), 槽位复用时 activate 重新打开; `max_workers` 校验硬上限 1024 防止配置导致槽位/线程巨量分配;
+- acceptor 改为从 manager 目录快照选路, 新增 `LbStrategy::LeastLoaded` (新连接按 active_conns 最少 worker 分发, 轮询破平局), 发送失败/满载自动尝试其他 worker;
+- `/metrics` 与 `/v1/status` 增加 worker 数/活跃连接数/扩缩容计数; `WorkerManager::metrics()` 提供 per-worker active_conns/accepted_total/closed_total/pending_replies/full_waits/idle_ms.
+
+### 配置与边界
+- 新增 `[server.worker_scale]` 配置 (默认 `auto=true`; `max_workers=0` 时自动推导为 `min_workers*4`, 硬上限 1024; `auto=false` 时为固定 `worker_count` 池; 兼容旧键名 `enabled`): min/max_workers、高/低水位、pending 队列水位、扩容窗口、空闲缩容时长、冷却、tick、adaptive_lb; 主程序通过 `SharedWorkerPool::new_with_scale` 注入;
+- v1 只影响新连接 (不迁移已有连接); 缩容只回收 `active_conns == 0` 的空闲 worker; shard 数不自动调节;
+- 测试: `crates/network/tests/worker_autoscaling.rs` (epoll/coro 双模式手动与自动扩缩容), `ReplyBusSet` 独立 bus 单测, `config` worker_scale 解析/校验单测; 全量 fmt/test/clippy 通过.
+
+---
+
 ## 2026-12-19 SQL 解析/执行与协程框架加固优化
 
 ### 解析器

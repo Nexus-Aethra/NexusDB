@@ -32,7 +32,6 @@ use crate::protocol::mysql as my;
 use scheduler::io_ops as sio;
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::Arc;
 
 /// 每连接的 reply 队列 + 本地 scheduler task id.
 struct ConnReply {
@@ -183,6 +182,9 @@ pub(crate) fn worker_main_coro(cfg: WorkerConfig) {
     let db_view = cfg.db_view;
     let inbox = cfg.inbox;
     let conn_eventfd = cfg.conn_eventfd;
+    let stop = cfg.stop;
+    let stats = cfg.stats;
+    let conn_ids = cfg.conn_ids;
     let auth_password = cfg.auth_password;
     let auth_required = auth_password.is_some();
     let tls_config = cfg.tls_config;
@@ -192,12 +194,6 @@ pub(crate) fn worker_main_coro(cfg: WorkerConfig) {
     sched.set_current();
     let reply_eventfd = reply_bus.eventfd();
     let stop_handle = sched.stop_handle();
-
-    // ---- shutdown 状态 ----
-    let stop: Arc<std::sync::atomic::AtomicBool> =
-        Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let active: Arc<std::sync::atomic::AtomicUsize> =
-        Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
     // ---- per-conn reply 注册表 (reply_dispatch 写, 连接协程读) ----
     let registry: ConnRegistry = Rc::new(RefCell::new(HashMap::new()));
@@ -261,24 +257,36 @@ pub(crate) fn worker_main_coro(cfg: WorkerConfig) {
     let sched3 = sched.clone();
     let worker_id2 = worker_id;
     let stop2 = stop.clone();
-    let active2 = active.clone();
+    let stats2 = stats.clone();
+    let conn_ids2 = conn_ids.clone();
     let registry2 = registry.clone();
     let stop_efd_new = stop_efd;
 
     scheduler::spawn_on(&sched2, async move {
-        let mut next_conn_id: u64 = 0;
         'outer: loop {
-            // 等 conn_eventfd 可读 (acceptor 投递新连接). shutdown 时 server 会写它唤醒.
+            if stop2.load(std::sync::atomic::Ordering::Acquire) {
+                stop_handle.stop();
+                unpark_all_conns(&registry2);
+                signal_eventfd(stop_efd_new);
+                break 'outer;
+            }
+            // 等 conn_eventfd 可读 (acceptor 投递新连接 / manager stop 唤醒).
             if sio::poll(conn_eventfd, libc::POLLIN).await.is_err() {
                 stop_handle.stop();
                 stop2.store(true, std::sync::atomic::Ordering::Release);
                 unpark_all_conns(&registry2);
                 signal_eventfd(stop_efd_new);
-                break;
+                break 'outer;
             }
             let mut v: u64 = 0;
             unsafe {
                 libc::read(conn_eventfd, &mut v as *mut u64 as *mut libc::c_void, 8);
+            }
+            if stop2.load(std::sync::atomic::Ordering::Acquire) {
+                stop_handle.stop();
+                unpark_all_conns(&registry2);
+                signal_eventfd(stop_efd_new);
+                break 'outer;
             }
             // 收新连接; 检测 acceptor 断开 (sender drop → Disconnected) → stop
             let mut new_conns: Vec<NewConn> = Vec::new();
@@ -297,26 +305,35 @@ pub(crate) fn worker_main_coro(cfg: WorkerConfig) {
                     Err(_) => break,
                 }
             }
-            for nc in new_conns {
-                // ⭐ 审计 P2 (2026-10-17): 连接数上限 (超限直接关 fd, 不建协程).
+            if stop2.load(std::sync::atomic::Ordering::Acquire) {
+                // new_conns 随作用域 drop, NewConn::drop 关闭尚未接收的 fd.
+                stop_handle.stop();
+                unpark_all_conns(&registry2);
+                signal_eventfd(stop_efd_new);
+                break 'outer;
+            }
+            for mut nc in new_conns {
+                if stop2.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                // ⭐ 审计 P2 (2026-10-17): 连接数上限 (超限 drop NewConn 关 fd, 不建协程).
                 // 协程 worker 无周期性 tick (阻塞在 conn_eventfd 的 poll 上), 故
                 // idle 回收仅在 epoll worker 落地 — 见模块文档.
-                let live = active2.load(std::sync::atomic::Ordering::Relaxed);
+                let live = stats2.active_conns();
                 if live >= limits2.max_connections_per_worker {
                     nlog::warn!(
                         "worker",
                         "worker-{worker_id} connection cap reached ({}), rejecting new conn",
                         limits2.max_connections_per_worker
                     );
-                    unsafe { libc::close(nc.fd) };
                     continue;
                 }
-                let id = next_conn_id;
-                next_conn_id += 1;
+                let id = conn_ids2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 // ⭐ 解耦 (Phase 3): 协议与 per-conn 配置随连接传递 (acceptor 按端口打标).
                 let proto = nc.protocol;
+                let fd = nc.take_fd();
                 let mut state = ConnState::new(
-                    nc.fd,
+                    fd,
                     proto,
                     nc.auth_password.is_some(),
                     nc.default_db.clone(),
@@ -354,8 +371,8 @@ pub(crate) fn worker_main_coro(cfg: WorkerConfig) {
                     },
                 );
                 // spawn 连接协程
-                active2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let active_c = active2.clone();
+                stats2.record_open();
+                let stats_c = stats2.clone();
                 let reg_c = registry2.clone();
                 let sched_conn = sched3.clone();
                 let shard_inboxes_c = shard_inboxes2.clone();
@@ -373,7 +390,7 @@ pub(crate) fn worker_main_coro(cfg: WorkerConfig) {
                         state,
                         id,
                         worker_id2,
-                        nc.fd,
+                        fd,
                         reg_c,
                         stop_c,
                         db_c,
@@ -387,7 +404,7 @@ pub(crate) fn worker_main_coro(cfg: WorkerConfig) {
                         stop_efd,
                     )
                     .await;
-                    active_c.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    stats_c.record_close();
                 });
             }
         }
@@ -401,7 +418,7 @@ pub(crate) fn worker_main_coro(cfg: WorkerConfig) {
     loop {
         sched.clone().drive_blocking(usize::MAX);
         let stopped = stop.load(std::sync::atomic::Ordering::Acquire);
-        if stopped && active.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        if stopped && stats.active_conns() == 0 {
             break;
         }
         if stopped {
@@ -421,6 +438,10 @@ pub(crate) fn worker_main_coro(cfg: WorkerConfig) {
     // ---- 收尾 ----
     // 不在此 drive (worker 已停止调度). reply_dispatch 的 stop_efd 通知仅用于让其在
     // scheduler drop 前自然退出。reply registry 仅含内存队列，随 worker 一起释放。
+    let remaining = stats.active_conns();
+    if remaining > 0 {
+        stats.record_close_n(remaining);
+    }
     registry.borrow_mut().clear();
     // 关闭 stop_efd (reply_dispatch 协程结束时也会 close, 但 worker 也 move 了一份用于写).
     unsafe {

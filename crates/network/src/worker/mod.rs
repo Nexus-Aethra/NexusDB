@@ -148,6 +148,13 @@ pub(crate) use worker_epoll::{
 /// ⭐ 协程化 2026-08: 协程 worker (每连接一协程 + io_uring, 替代 epoll).
 mod worker_coro;
 pub(crate) use worker_coro::worker_main_coro;
+/// WorkerManager: 动态 worker 生命周期、目录、指标与自适应扩缩容.
+mod manager;
+pub(crate) use manager::spawn_worker_config;
+pub use manager::{
+    WorkerManager, WorkerManagerMetrics, WorkerScaleConfig, WorkerSnapshot, WorkerState,
+    WorkerStats,
+};
 /// ⭐ 审计 P3-3: 协议分派公共层 (epoll worker 与协程 worker 共用, 消除双份 match).
 mod dispatch;
 pub(crate) use dispatch::{ConnDispatch, dispatch_conn_input, dispatch_conn_reply};
@@ -194,6 +201,12 @@ pub struct WorkerConfig {
     pub sql_shared: std::sync::Arc<SqlSharedRoutes>,
     /// ⭐ F83: TLS 配置 (None = 明文; Some = SQL 门面 STARTTLS 可升级).
     pub tls_config: Option<std::sync::Arc<rustls::ServerConfig>>,
+    /// 外部停止信号 (WorkerManager 缩容/关闭时置位并唤醒 conn_eventfd).
+    pub stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// worker 运行统计 (active_conns / accepted / closed / idle 时刻).
+    pub stats: std::sync::Arc<WorkerStats>,
+    /// 跨 worker 全局唯一连接 id 分配器 (槽位复用后避免旧回包误匹配新连接).
+    pub conn_ids: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 pub struct WorkerPool {
@@ -203,29 +216,10 @@ pub struct WorkerPool {
 impl WorkerPool {
     pub fn start(configs: Vec<WorkerConfig>) -> std::io::Result<Self> {
         let mut handles = Vec::with_capacity(configs.len());
-        // ⭐ 协程化开关 (2026-08): `NEXUS_CORO_WORKER=1` 启用协程 worker (每连接一协程 +
-        // io_uring), 否则用 epoll worker. 默认 epoll (可回退, 保证稳定).
-        let coro = std::env::var("NEXUS_CORO_WORKER")
-            .map(|v| v == "1")
-            .unwrap_or(false);
+        // 协程化开关在 manager::spawn_worker_config 里统一处理.
         for cfg in configs {
             let wid = cfg.worker_id;
-            let name = if coro {
-                "network-worker-coro"
-            } else {
-                "network-worker"
-            };
-            let join = thread::Builder::new()
-                .name(format!("{name}-{wid}"))
-                .stack_size(4 * 1024 * 1024)
-                .spawn(move || {
-                    if coro {
-                        worker_main_coro(cfg)
-                    } else {
-                        worker_main_epoll(cfg)
-                    }
-                })
-                .map_err(|e| std::io::Error::other(format!("spawn: {e}")))?;
+            let join = spawn_worker_config(wid, cfg)?;
             handles.push(join);
         }
         Ok(Self { handles })

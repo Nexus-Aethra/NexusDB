@@ -409,11 +409,27 @@ sql_worker_count = 1             # SQL/PG 门面 worker 数 (并发连接池可�
 max_key_bytes = 1024             # key 上限
 max_value_bytes = 1048576        # value 上限 (>4KB 自动溢出页)
 
+[server.worker_scale]
+auto = true                      # 自动扩缩容 (默认开启)
+min_workers = 0                  # 0 = 使用 worker_count
+max_workers = 0                  # 0 = auto 时 min_workers*4 (上限 1024); auto=false 时等于 min_workers
+high_watermark = 64              # 每 worker 平均活跃连接高水位
+low_watermark = 16               # 每 worker 平均活跃连接低水位
+scale_up_window_ms = 1000        # 高负载持续时间后扩容
+scale_down_idle_ms = 30000       # 空闲 worker 持续空闲后缩容
+cooldown_ms = 1000               # 扩缩容冷却
+adaptive_lb = true               # 新连接 least-loaded 分发
+
 [storage]
 block_root = "./data"            # 数据目录
 default_db = "default"
 default_table = "default"
 ```
+
+> Worker 自调节 v1 只影响新连接: 已有连接绑定在创建它的 worker 上, 不迁移;
+> 缩容只回收当前无活跃连接的空闲 worker; shard 数不随之变化.
+> 观测: `/metrics` 暴露 `nexusdb_workers_active` / `nexusdb_worker_connections_active` /
+> `nexusdb_worker_scale_ups_total` / `nexusdb_worker_scale_downs_total`.
 
 ---
 

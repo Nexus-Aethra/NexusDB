@@ -1,24 +1,21 @@
-//! NetworkServer: 顶层组装 acceptor + worker pool + ShardManager.
+//! NetworkServer: 顶层组装 acceptor + WorkerManager + ShardManager.
 //!
-//! **Phase 4.1 实现**:
-//! - bind TcpListener 到指定 addr
-//! - 创建 N 个 worker inbox (crossbeam bounded)
-//! - 启动 N 个 worker threads
-//! - 启动 acceptor 线程
-//!
-//! **简化**: 不接 reply_bus (Phase 6+); 默认 RoundRobin LB; worker 用同步 ShardManager API.
+//! Worker 线程由 WorkerManager 统一管理: 支持固定池 (默认) 与按连接水位
+//! 自动扩缩容; acceptor 从 manager 的 active 目录快照做自适应选路,
+//! 新连接按 worker 负载分发. 缩容只回收无活跃连接的空闲 worker.
 
 use std::net::{SocketAddr, TcpListener};
 use std::os::fd::{IntoRawFd, RawFd};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::thread;
+use std::time::Duration;
 
-use crossbeam_channel::{Sender, bounded};
 use shard_manager::ShardManager;
 
-use crate::acceptor::{AcceptorConfig, NewConn};
+use crate::acceptor::{AcceptorConfig, LbStrategy, NewConn};
 use crate::protocol::KvLimits;
-use crate::worker::{WorkerConfig, WorkerPool};
+use crate::worker::{WorkerManager, WorkerManagerMetrics, WorkerScaleConfig};
 
 pub use crate::worker::ProtocolKind;
 
@@ -36,7 +33,7 @@ pub struct NetworkServerConfig {
     pub limits: KvLimits,
     /// RESP AUTH 密码 (None = 不启用认证; Binary 协议忽略).
     pub auth_password: Option<String>,
-    /// worker_id 起点 (多协议 server 并存时隔开 reply_bus 空间).
+    /// worker_id 起点 (多协议 server 并存/多池并存时隔开 reply_bus 空间).
     pub worker_id_base: u32,
     /// ⭐ ORM-B2: 进程级共享路由缓存 — 同一数据集群 (同 ShardManager) 的
     /// 全部 SQL 门面必须传同一个实例 (跨门面 INSERT/SELECT 一致性).
@@ -52,180 +49,104 @@ pub struct NetworkServerConfig {
 /// ⭐ 全局共享 worker 池 (Phase 3/T3.1).
 ///
 /// 由第一个 server (或 caller) 创建一次, 后续多协议 server 通过
-/// `NetworkServerConfig.shared_workers` 复用同一批 worker. 每个 server 只
-/// 拥有自己的 acceptor; worker 线程由本池统一管理 (所有 server 停后 drop).
+/// NetworkServerConfig.shared_workers 复用同一批 worker. 每个 server 只
+/// 拥有自己的 acceptor; worker 生命周期由本池的 WorkerManager 统一管理
+/// (所有 server 停后 drop 时关闭并 join).
 pub struct SharedWorkerPool {
-    worker_pool: WorkerPool,
-    worker_inboxes: Vec<Sender<NewConn>>,
-    worker_wakeups: Vec<RawFd>,
+    manager: Arc<WorkerManager>,
 }
 
 impl SharedWorkerPool {
-    /// 创建全局共享 worker 池 (N 个 worker). `base` 提供 worker 公共配置
-    /// (shard_inboxes/reply_bus/db_view/sql_shared 等来自同一 shard_manager).
+    /// 创建固定池 (默认扩缩容关闭, worker 数 = worker_count).
     pub fn new(base: &NetworkServerConfig, base_worker_id: u32) -> std::io::Result<Arc<Self>> {
-        let worker_count = base.worker_count.max(1);
-        let inbox_capacity = base.inbox_capacity.max(64);
-        let num_shards = base.shard_manager.num_shards();
-
-        let mut worker_inboxes = Vec::with_capacity(worker_count);
-        let mut worker_inbox_recv = Vec::with_capacity(worker_count);
-        for _ in 0..worker_count {
-            let (tx, rx) = bounded(inbox_capacity);
-            worker_inboxes.push(tx);
-            worker_inbox_recv.push(rx);
-        }
-        let mut worker_wakeups = Vec::with_capacity(worker_count);
-        let mut worker_configs = Vec::with_capacity(worker_count);
-        for (i, rx) in worker_inbox_recv.into_iter().enumerate() {
-            let conn_eventfd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-            assert!(conn_eventfd >= 0, "eventfd creation failed");
-            worker_wakeups.push(conn_eventfd);
-            let shard_inboxes: Vec<_> = (0..num_shards)
-                .map(|s| base.shard_manager.task_inbox(s).clone())
-                .collect();
-            let worker_id = base_worker_id + i as u32;
-            worker_configs.push(WorkerConfig {
-                worker_id,
-                inbox: rx,
-                conn_eventfd,
-                shard_inboxes,
-                reply_bus: base.shard_manager.reply_bus_set.get_arc(worker_id),
-                default_db: base.default_db.clone(),
-                default_table: base.default_table.clone(),
-                protocol: base.protocol,
-                limits: base.limits,
-                auth_password: base.auth_password.clone(),
-                db_view: base.shard_manager.db_view(),
-                sql_shared: base.sql_shared.clone(),
-                tls_config: base.tls_config.clone(),
-            });
-        }
-        let worker_pool = WorkerPool::start(worker_configs)?;
-        Ok(Arc::new(Self {
-            worker_pool,
-            worker_inboxes,
-            worker_wakeups,
-        }))
+        Self::new_with_scale(base, base_worker_id, WorkerScaleConfig::default())
     }
 
-    /// acceptor 投递目标 (共享 inboxes).
-    pub(crate) fn inboxes(&self) -> Vec<Sender<NewConn>> {
-        self.worker_inboxes.clone()
+    /// 创建共享池并按 scale 配置初始 min_workers / max_workers.
+    pub fn new_with_scale(
+        base: &NetworkServerConfig,
+        base_worker_id: u32,
+        scale: WorkerScaleConfig,
+    ) -> std::io::Result<Arc<Self>> {
+        let manager = WorkerManager::new(base, base_worker_id, scale)?;
+        Ok(Arc::new(Self { manager }))
     }
 
-    /// shutdown 时唤醒 worker 的 eventfd 列表.
-    pub(crate) fn wakeups(&self) -> Vec<RawFd> {
-        self.worker_wakeups.clone()
+    pub(crate) fn manager(&self) -> Arc<WorkerManager> {
+        self.manager.clone()
+    }
+
+    /// 手动扩容 count 个 worker, 返回实际启动数量 (受 max_workers 限制).
+    pub fn scale_up(&self, count: usize) -> std::io::Result<usize> {
+        self.manager.scale_up(count)
+    }
+
+    /// 手动缩容一个空闲 worker (active_conns == 0 且高于 min_workers).
+    pub fn scale_down_idle(&self) -> bool {
+        self.manager.scale_down_idle()
+    }
+
+    /// 当前 active worker 数.
+    pub fn worker_count(&self) -> usize {
+        self.manager.worker_count()
+    }
+
+    /// Worker 指标快照 (含每 worker 连接数/回包积压/扩缩容计数).
+    pub fn metrics(&self) -> WorkerManagerMetrics {
+        self.manager.metrics()
     }
 }
 
 impl Drop for SharedWorkerPool {
-    /// 最后一个 server 停用 (Arc 计数归 0) 时: 释放全部 worker inbox sender →
-    /// 唤醒 worker (检测断开) → join worker 线程 → 关闭 eventfd.
     fn drop(&mut self) {
-        // 1. 释放全部 sender (worker 的 inbox try_recv 返回 Disconnected).
-        self.worker_inboxes.clear();
-        // 2. 唤醒 worker (协程 worker 的 new_conn_loop 靠 eventfd 精确唤醒).
-        for &fd in &self.worker_wakeups {
-            let val: u64 = 1;
-            unsafe {
-                libc::write(fd, &val as *const u64 as *const libc::c_void, 8);
-            }
-        }
-        // 3. join worker (检测到断开后退出).
-        self.worker_pool.join_ref();
-        // 4. 关闭 eventfd.
-        for &fd in &self.worker_wakeups {
-            unsafe {
-                libc::close(fd);
-            }
-        }
+        self.manager.shutdown();
     }
 }
 
 pub struct NetworkServer {
     local_addr: SocketAddr,
-    /// Some = 自建 worker 池 (本 server 拥有); None = 复用共享池 (worker 由 SharedWorkerPool 管理).
-    worker_pool: Option<WorkerPool>,
+    worker_manager: Arc<WorkerManager>,
+    /// true = 本 server 拥有 worker 生命周期, shutdown 时停止并 join.
+    owns_workers: bool,
     acceptor_handle: Option<thread::JoinHandle<()>>,
-    worker_inboxes: Vec<Sender<NewConn>>,
-    /// ⭐ 协程 worker shutdown: per-worker 新连接通知 eventfd, shutdown 时写唤醒 worker.
-    worker_wakeups: Vec<RawFd>,
-    acceptor_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    acceptor_stop: Option<Arc<AtomicBool>>,
 }
 
 impl NetworkServer {
     pub fn start(config: NetworkServerConfig) -> std::io::Result<Self> {
+        Self::start_with_scale(config, WorkerScaleConfig::default())
+    }
+
+    /// 启动 server; 自建 worker 池时应用给定扩缩容配置.
+    ///
+    /// 若 config.shared_workers 为 Some, worker 生命周期/扩缩容参数以
+    /// SharedWorkerPool::new_with_scale 建池时提供的配置为准, 此处的 scale 仅
+    /// 用于自建池 (shared_workers=None).
+    pub fn start_with_scale(
+        config: NetworkServerConfig,
+        scale: WorkerScaleConfig,
+    ) -> std::io::Result<Self> {
         let listen_addr = config.listen_addr;
-        let inbox_capacity = config.inbox_capacity.max(64);
-
-        // ⭐ 解耦 (Phase 3/T3.1): 复用全局共享 worker 池 (多协议 server 共享线程),
-        // 线程数 = 池大小, 不随 server 数膨胀.
-        let (worker_inboxes, worker_wakeups, worker_pool) =
-            if let Some(shared) = &config.shared_workers {
-                (shared.inboxes(), shared.wakeups(), None)
-            } else {
-                // 1. 创建 N 个 worker inbox + 启动 worker threads (自建池)
-                let worker_count = config.worker_count.max(1);
-                let mut worker_inboxes: Vec<Sender<NewConn>> = Vec::with_capacity(worker_count);
-                let mut worker_inbox_recv: Vec<_> = Vec::with_capacity(worker_count);
-                for _ in 0..worker_count {
-                    let (tx, rx) = bounded(inbox_capacity);
-                    worker_inboxes.push(tx);
-                    worker_inbox_recv.push(rx);
-                }
-                //    ⭐ 方向 1: 每 worker 一个新连接通知 eventfd (nonblocking, 供 epoll 注册).
-                //    fd 所有权归 worker (退出时 close); acceptor 只写不 close.
-                let num_shards = config.shard_manager.num_shards();
-                let mut worker_wakeups: Vec<RawFd> = Vec::with_capacity(worker_count);
-                let mut worker_configs = Vec::with_capacity(worker_count);
-                for (i, rx) in worker_inbox_recv.into_iter().enumerate() {
-                    let conn_eventfd =
-                        unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-                    assert!(conn_eventfd >= 0, "eventfd creation failed");
-                    worker_wakeups.push(conn_eventfd);
-                    // 收集所有 shard 的 task inbox
-                    let shard_inboxes: Vec<_> = (0..num_shards)
-                        .map(|s| config.shard_manager.task_inbox(s).clone())
-                        .collect();
-                    let worker_id = config.worker_id_base + i as u32;
-                    worker_configs.push(WorkerConfig {
-                        worker_id,
-                        inbox: rx,
-                        conn_eventfd,
-                        shard_inboxes,
-                        reply_bus: config.shard_manager.reply_bus_set.get_arc(worker_id),
-                        default_db: config.default_db.clone(),
-                        default_table: config.default_table.clone(),
-                        protocol: config.protocol,
-                        limits: config.limits,
-                        auth_password: config.auth_password.clone(),
-                        // ⭐ D3 (分库): SELECT n → db name 翻译视图 (Arc 共享只读)
-                        db_view: config.shard_manager.db_view(),
-                        sql_shared: config.sql_shared.clone(),
-                        tls_config: config.tls_config.clone(),
-                    });
-                }
-                let worker_pool = WorkerPool::start(worker_configs)?;
-                (worker_inboxes, worker_wakeups, Some(worker_pool))
-            };
-
-        // 2. 提前创建 listener (暴露 local_addr 给 caller)
+        // 先绑定 listener, 避免 bind 失败时已经启动 worker 线程而泄漏.
         let listener = TcpListener::bind(listen_addr)?;
         let local_addr = listener.local_addr()?;
 
-        // 4. 启动 acceptor 线程. Acceptor 不用 listener 而是用 bind 信息,所以我们把 listener 转入 acceptor.
-        //    acceptor 内部 bind 会冲突,所以 listener 作为参数传入.
-        //    这里做一个变通: 我们直接 spawn 一个 thread, accept 后用 worker_inboxes[idx] send.
-        // ⭐ 协程 worker shutdown: 保留 worker_wakeups 副本, shutdown 时写它们唤醒
-        // worker 的 new_conn_loop (检测 inbox 断开). acceptor 用 clone.
-        let worker_wakeups_server = worker_wakeups.clone();
+        let (worker_manager, owns_workers) = if let Some(shared) = &config.shared_workers {
+            (shared.manager(), false)
+        } else {
+            let manager = WorkerManager::new(&config, config.worker_id_base, scale)?;
+            (manager, true)
+        };
+
+        let lb_strategy = if worker_manager.adaptive_lb() {
+            LbStrategy::LeastLoaded
+        } else {
+            LbStrategy::RoundRobin
+        };
         let acceptor_cfg = AcceptorConfig {
             listen_addr: local_addr,
-            worker_queues: worker_inboxes.clone(),
-            worker_wakeups,
-            lb_strategy: crate::acceptor::LbStrategy::RoundRobin,
+            workers: worker_manager.clone(),
+            lb_strategy,
             protocol: config.protocol,
             default_db: std::sync::Arc::from(config.default_db.as_str()),
             default_table: std::sync::Arc::from(config.default_table.as_str()),
@@ -233,7 +154,7 @@ impl NetworkServer {
             auth_password: config.auth_password.clone(),
             tls_config: config.tls_config.clone(),
         };
-        let acceptor_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let acceptor_stop = Arc::new(AtomicBool::new(false));
         let acceptor_stop_clone = acceptor_stop.clone();
         let acceptor_handle = thread::Builder::new()
             .name("network-acceptor".to_string())
@@ -248,10 +169,9 @@ impl NetworkServer {
 
         Ok(Self {
             local_addr,
-            worker_pool,
+            worker_manager,
+            owns_workers,
             acceptor_handle: Some(acceptor_handle),
-            worker_inboxes,
-            worker_wakeups: worker_wakeups_server,
             acceptor_stop: Some(acceptor_stop),
         })
     }
@@ -260,31 +180,38 @@ impl NetworkServer {
         self.local_addr
     }
 
+    /// 当前 server 使用的 worker 管理器 (共享池或自建池).
+    pub fn worker_manager(&self) -> Arc<WorkerManager> {
+        self.worker_manager.clone()
+    }
+
+    /// Worker 指标快照.
+    pub fn worker_metrics(&self) -> WorkerManagerMetrics {
+        self.worker_manager.metrics()
+    }
+
+    /// 手动扩容当前 server 使用的 worker 池.
+    pub fn scale_up_workers(&self, count: usize) -> std::io::Result<usize> {
+        self.worker_manager.scale_up(count)
+    }
+
+    /// 手动缩容一个空闲 worker.
+    pub fn scale_down_idle_worker(&self) -> bool {
+        self.worker_manager.scale_down_idle()
+    }
+
     pub fn shutdown(mut self) -> std::io::Result<()> {
-        // 1. Signal acceptor stop first so it breaks out of accept() loop.
+        // 1. 先停 acceptor, 防止继续向 worker 投递新连接.
         if let Some(sig) = self.acceptor_stop.take() {
             sig.store(true, std::sync::atomic::Ordering::Release);
         }
-        // 2. Drop worker senders so workers' inbox.recv() returns Err.
-        self.worker_inboxes.clear();
-        // 3. Join acceptor (it will exit on next iter after stop_signal is set, dropping
-        //    its sender clones). 必须等在 acceptor 退出后再唤醒 worker, 否则
-        //    worker 的 new_conn_loop 检测不到 inbox 断开 (acceptor 的 sender 还活着).
         if let Some(h) = self.acceptor_handle.take() {
             let _ = h.join();
         }
-        // 4. ⭐ 协程 worker: 写 wakeup eventfd 唤醒 worker 的 new_conn_loop,
-        //    使其检测到 inbox 断开并停止调度 (epoll worker 靠 inbox.recv 断开, 无需此步).
-        for &fd in &self.worker_wakeups {
-            let val: u64 = 1;
-            unsafe {
-                libc::write(fd, &val as *const u64 as *const libc::c_void, 8);
-            }
-        }
-        // 5. Join workers (仅自建池). 共享池场景: worker 由 SharedWorkerPool 统一管理,
-        //    所有 server 停用后由最后一个 Arc 引用 drop 时 join.
-        if let Some(pool) = self.worker_pool.take() {
-            pool.join()?;
+        // 2. 仅自建池在本 server shutdown 时停止 worker; 共享池由 SharedWorkerPool
+        //    统一管理, 最后一个引用 drop 时停止并 join.
+        if self.owns_workers {
+            self.worker_manager.shutdown();
         }
         Ok(())
     }
@@ -294,28 +221,14 @@ impl NetworkServer {
 fn acceptor_run_with_listener(
     listener: TcpListener,
     config: AcceptorConfig,
-    stop_signal: Arc<std::sync::atomic::AtomicBool>,
+    stop_signal: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
-    use std::os::fd::FromRawFd;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
+    use std::sync::atomic::Ordering;
 
-    let worker_count = config.worker_queues.len();
-    if worker_count == 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "no worker queues",
-        ));
-    }
-    let next_worker = AtomicUsize::new(0);
-
-    // 用 set_nonblocking + poll 周期性检查 stop_signal:
-    // 100ms 内有新 conn 就 accept, 否则检查是否被 stop.
     listener.set_nonblocking(true)?;
 
     loop {
-        // Check stop signal first.
-        if stop_signal.load(std::sync::atomic::Ordering::Acquire) {
+        if stop_signal.load(Ordering::Acquire) {
             nlog::info!("acceptor", "stop signaled");
             return Ok(());
         }
@@ -323,12 +236,12 @@ fn acceptor_run_with_listener(
         let (stream, peer) = match listener.accept() {
             Ok(p) => p,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                // 100ms 后再 check stop.
-                std::thread::sleep(Duration::from_millis(100));
+                // 10ms 轮询 stop, 同时避免 busy spin.
+                std::thread::sleep(Duration::from_millis(10));
                 continue;
             }
             Err(e) => {
-                if stop_signal.load(std::sync::atomic::Ordering::Acquire) {
+                if stop_signal.load(Ordering::Acquire) {
                     return Ok(());
                 }
                 nlog::error!("acceptor", "accept error: {e}");
@@ -336,26 +249,6 @@ fn acceptor_run_with_listener(
             }
         };
         let fd: RawFd = stream.into_raw_fd();
-
-        let idx = match config.lb_strategy {
-            crate::acceptor::LbStrategy::RoundRobin => {
-                next_worker.fetch_add(1, Ordering::Relaxed) % worker_count
-            }
-            crate::acceptor::LbStrategy::Random => {
-                use std::collections::hash_map::DefaultHasher;
-                use std::hash::{Hash, Hasher};
-                let mut h = DefaultHasher::new();
-                peer.hash(&mut h);
-                (h.finish() as usize) % worker_count
-            }
-            crate::acceptor::LbStrategy::Sticky => {
-                use std::collections::hash_map::DefaultHasher;
-                use std::hash::{Hash, Hasher};
-                let mut h = DefaultHasher::new();
-                peer.ip().hash(&mut h);
-                (h.finish() as usize) % worker_count
-            }
-        };
 
         let new_conn = NewConn {
             fd,
@@ -367,12 +260,20 @@ fn acceptor_run_with_listener(
             auth_password: config.auth_password.clone(),
             tls_config: config.tls_config.clone(),
         };
-        if config.worker_queues[idx].send(new_conn).is_err() {
-            let _ = unsafe { std::net::TcpStream::from_raw_fd(fd) };
-            nlog::warn!("acceptor", "worker {idx} inbox closed; shutdown");
-            return Ok(());
+        if config
+            .workers
+            .deliver_new_conn(config.lb_strategy, peer, new_conn, &stop_signal)
+            .is_err()
+        {
+            let shutting_down =
+                stop_signal.load(Ordering::Acquire) || config.workers.is_shutting_down();
+            if shutting_down {
+                return Ok(());
+            }
+            nlog::warn!(
+                "acceptor",
+                "worker dispatch failed for {peer}; dropping connection"
+            );
         }
-        // ⭐ 方向 1: 通知 worker 有新连接 (精确唤醒 epoll)
-        crate::acceptor::notify_worker(&config.worker_wakeups, idx);
     }
 }

@@ -6,9 +6,8 @@
 //! 架构: N 个 worker, 每个 worker 一个 bus. Shard → bus[worker_id] → Worker.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use crossbeam_queue::ArrayQueue;
 
@@ -35,6 +34,9 @@ pub struct TaskReplyBus {
     /// ⭐ 2026-10-17 (审计新 P1-12): bus 满导致 push 等待的累计次数
     /// (消费端阻塞/过慢的可观测信号).
     full_waits: AtomicU64,
+    /// worker 停用后置位: 无消费者的 bus 必须丢弃迟到回包, 不能让 shard push
+    /// 在满队列上无限退避; 槽位复用时由 activate 重新打开.
+    retired: AtomicBool,
     /// `drain_for_conn` 取走本连接回包时, 其他连接的回包按 conn_id 暂存在这里,
     /// 等下一次 `drain_into`/`try_drain` 按原顺序交付, 不再被丢弃。
     /// 仅在消费端访问; Mutex 保护极端并发 drain 调用。
@@ -62,6 +64,7 @@ impl TaskReplyBus {
             eventfd: fd,
             pending: AtomicU64::new(0),
             full_waits: AtomicU64::new(0),
+            retired: AtomicBool::new(false),
             stash: Mutex::new(HashMap::new()),
             drain_lock: Mutex::new(()),
         }
@@ -69,6 +72,10 @@ impl TaskReplyBus {
 
     /// shard 端: push 一个 result + 合并通知 worker.
     pub fn push(&self, result: TaskResult) {
+        // 退休 bus 无消费者: 直接丢弃迟到回包, 防止 shard 线程在满队列上堵死.
+        if self.retired.load(Ordering::Acquire) {
+            return;
+        }
         let mut queued = QueuedResult {
             result,
             enqueued_at: crate::PROBE.is_enabled().then(std::time::Instant::now),
@@ -80,10 +87,16 @@ impl TaskReplyBus {
         // 计入 full_waits 供观测.
         let mut spins = 0u32;
         loop {
+            if self.retired.load(Ordering::Acquire) {
+                return;
+            }
             match self.ring.push(queued) {
                 Ok(()) => break,
                 Err(rejected) => {
                     queued = rejected;
+                    if self.retired.load(Ordering::Acquire) {
+                        return;
+                    }
                     spins += 1;
                     if spins <= 64 {
                         std::thread::yield_now();
@@ -93,6 +106,9 @@ impl TaskReplyBus {
                     }
                 }
             }
+        }
+        if self.retired.load(Ordering::Acquire) {
+            return;
         }
         // ⭐ 合并通知: 首条才写 eventfd, 后续搭车
         if self.pending.fetch_add(1, Ordering::AcqRel) == 0 {
@@ -104,6 +120,45 @@ impl TaskReplyBus {
                 }
             }
         }
+    }
+
+    /// 标记 bus 退休 (worker 已停用): 清空队列并让正在等待的 shard push 退出.
+    ///
+    /// 调用后 push 会立即丢弃结果; 直到 activate 之前不会阻塞任何 shard 线程.
+    pub fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+        let _drain = self.drain_lock.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(target_os = "linux")]
+        {
+            let mut val: u64 = 0;
+            unsafe {
+                libc::read(self.eventfd, &mut val as *mut u64 as *mut libc::c_void, 8);
+            }
+        }
+        self.pending.store(0, Ordering::Release);
+        self.stash.lock().expect("reply stash lock").clear();
+        while self.ring.pop().is_some() {}
+    }
+
+    /// 重新激活 (worker 槽位复用): 清空旧代残余并恢复接收回包.
+    pub fn activate(&self) {
+        let _drain = self.drain_lock.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(target_os = "linux")]
+        {
+            let mut val: u64 = 0;
+            unsafe {
+                libc::read(self.eventfd, &mut val as *mut u64 as *mut libc::c_void, 8);
+            }
+        }
+        self.pending.store(0, Ordering::Release);
+        self.stash.lock().expect("reply stash lock").clear();
+        while self.ring.pop().is_some() {}
+        self.retired.store(false, Ordering::Release);
+    }
+
+    /// 是否处于退休状态 (无消费者, push 丢弃).
+    pub fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
     }
 
     /// worker 端: drain 所有待发送的 results.
@@ -252,34 +307,67 @@ unsafe impl Sync for TaskReplyBus {}
 /// 共享引用.
 pub type SharedTaskReplyBus = Arc<TaskReplyBus>;
 
+/// 快速路径槽位数. worker_id 通常落在该范围内, 使用 OnceLock 懒初始化,
+/// 每个 worker_id 对应独立 bus, 不再取模复用.
+const FAST_REPLY_SLOTS: usize = 4096;
+
 /// 所有 worker 的 reply bus 集合.
 /// shard 按 task.worker_id 索引选择目标 bus.
+///
+/// 旧实现用固定 Vec + worker_id % len 取模: worker 动态增减后不同
+/// worker 会共用同一 bus, 回包会被错误的 worker drain 走. 现在按 worker_id
+/// 懒创建独立 bus, 常见 ID 走无锁 OnceLock 快速路径; 超出快速槽位范围的
+/// ID 落到 overflow map 扩展, 同样保持每个 ID 独立.
 pub struct ReplyBusSet {
-    buses: Vec<SharedTaskReplyBus>,
+    slots: Box<[OnceLock<SharedTaskReplyBus>]>,
+    overflow: RwLock<HashMap<u32, SharedTaskReplyBus>>,
+    initial_worker_count: usize,
 }
 
 impl ReplyBusSet {
     pub fn new(worker_count: usize) -> Self {
-        let worker_count = worker_count.max(1);
-        let buses: Vec<_> = (0..worker_count)
-            .map(|_| Arc::new(TaskReplyBus::new()))
-            .collect();
-        Self { buses }
+        let slots: Vec<OnceLock<SharedTaskReplyBus>> =
+            (0..FAST_REPLY_SLOTS).map(|_| OnceLock::new()).collect();
+        Self {
+            slots: slots.into_boxed_slice(),
+            overflow: RwLock::new(HashMap::new()),
+            initial_worker_count: worker_count.max(1),
+        }
+    }
+
+    /// 获取指定 worker 的 bus Arc (同一 worker_id 反复调用返回同一实例).
+    pub fn get_arc(&self, worker_id: u32) -> SharedTaskReplyBus {
+        let idx = worker_id as usize;
+        if idx < self.slots.len() {
+            return self.slots[idx]
+                .get_or_init(|| Arc::new(TaskReplyBus::new()))
+                .clone();
+        }
+        if let Some(bus) = self
+            .overflow
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&worker_id)
+        {
+            return bus.clone();
+        }
+        let mut overflow = self.overflow.write().unwrap_or_else(|e| e.into_inner());
+        overflow
+            .entry(worker_id)
+            .or_insert_with(|| Arc::new(TaskReplyBus::new()))
+            .clone()
     }
 
     /// 获取指定 worker 的 bus.
-    pub fn get(&self, worker_id: u32) -> &SharedTaskReplyBus {
-        &self.buses[worker_id as usize % self.buses.len()]
+    ///
+    /// 返回 Arc 克隆而不是引用: 不再假设 worker_id 落在固定长度的 Vec 内.
+    pub fn get(&self, worker_id: u32) -> SharedTaskReplyBus {
+        self.get_arc(worker_id)
     }
 
-    /// 获取指定 worker 的 bus Arc (用于 worker 持有).
-    pub fn get_arc(&self, worker_id: u32) -> SharedTaskReplyBus {
-        self.buses[worker_id as usize % self.buses.len()].clone()
-    }
-
-    /// worker 数量.
+    /// 构造时的 worker 数量 (兼容旧调用; 实际 bus 按需创建).
     pub fn worker_count(&self) -> usize {
-        self.buses.len()
+        self.initial_worker_count
     }
 }
 
@@ -305,6 +393,57 @@ mod tests {
         }
         assert_eq!(bus.full_waits(), 0, "未满时不得计入等待");
         assert_eq!(bus.len(), 4);
+    }
+
+    #[test]
+    fn reply_bus_set_keeps_each_worker_id_distinct() {
+        let set = ReplyBusSet::new(2);
+        let a = set.get(0);
+        let a2 = set.get_arc(0);
+        let b = set.get(1);
+        let far = set.get(100);
+        let overflow = set.get(5000);
+        assert!(Arc::ptr_eq(&a, &a2), "同一 worker_id 必须返回同一 bus");
+        assert!(!Arc::ptr_eq(&a, &b));
+        assert!(!Arc::ptr_eq(&a, &far));
+        assert!(!Arc::ptr_eq(&far, &overflow));
+        // 独立队列: 给 far 推一条, 不应污染 worker 0.
+        far.push(res(7));
+        assert_eq!(a.len(), 0);
+        assert_eq!(b.len(), 0);
+        assert_eq!(far.len(), 1);
+        let drained = far.drain();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].conn_id, 7);
+        assert_eq!(set.worker_count(), 2);
+    }
+
+    #[test]
+    fn retired_bus_never_blocks_full_push() {
+        let bus = Arc::new(TaskReplyBus::with_capacity(2));
+        bus.push(res(0));
+        bus.push(res(1));
+        let bus2 = bus.clone();
+        let h = std::thread::spawn(move || bus2.push(res(2)));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(bus.full_waits() > 0, "满队列 push 应进入退避等待");
+        assert!(!h.is_finished(), "未 retire 前 push 应被背压阻塞");
+        bus.retire();
+        h.join().unwrap();
+        assert!(bus.is_retired());
+        assert_eq!(bus.len(), 0, "retire 应清空迟到回包");
+        // 退休后继续 push 立即丢弃, 不再阻塞
+        bus.push(res(3));
+        assert_eq!(bus.len(), 0);
+
+        // 槽位复用: activate 清空残余并恢复接收
+        bus.activate();
+        assert!(!bus.is_retired());
+        bus.push(res(4));
+        assert_eq!(bus.len(), 1);
+        let drained = bus.drain();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].conn_id, 4);
     }
 
     #[test]

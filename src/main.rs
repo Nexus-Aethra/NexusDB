@@ -86,6 +86,23 @@ fn warn_if_insecure_defaults(cfg: &config::NexusConfig) {
 }
 
 #[cfg(target_os = "linux")]
+fn map_worker_scale(cfg: &config::WorkerScaleConfig) -> network::WorkerScaleConfig {
+    network::WorkerScaleConfig {
+        auto: cfg.auto,
+        min_workers: cfg.min_workers,
+        max_workers: cfg.max_workers,
+        high_watermark: cfg.high_watermark,
+        low_watermark: cfg.low_watermark,
+        pending_high_watermark: cfg.pending_high_watermark,
+        scale_up_window_ms: cfg.scale_up_window_ms,
+        scale_down_idle_ms: cfg.scale_down_idle_ms,
+        cooldown_ms: cfg.cooldown_ms,
+        tick_ms: cfg.tick_ms,
+        adaptive_lb: cfg.adaptive_lb,
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn main() {
     // 默认查找: ./nexusdb.toml → 找不到则 ./config/nexusdb.toml (新结构)
     // 用户显式 --config 时, 严格用指定路径 (不静默回退; 找不到就报错)
@@ -174,6 +191,8 @@ fn main() {
     // sql_worker_count 在共享池下仅作参考, 实际取 worker_count.
     let resp_enabled = !cfg.server.redis_addr.is_empty();
     let total_workers = cfg.server.worker_count.max(1);
+    let worker_scale = map_worker_scale(&cfg.server.worker_scale);
+    let max_workers = worker_scale.effective_max(total_workers);
     let opts = ShardManagerOptions {
         num_shards: cfg.storage.num_shards,
         block_root: cfg.storage.block_root.clone(),
@@ -184,8 +203,8 @@ fn main() {
             ..Default::default()
         },
         chunk_cache_size: cfg.storage.chunk_cache_size,
-        // reply_bus 数 = 共享池 worker 数 (worker_id 0..total_workers-1).
-        reply_bus_count: Some(total_workers.max(cfg.storage.num_shards)),
+        // reply_bus 按 worker_id 懒创建; 保留初始计数 = max(min, shards).
+        reply_bus_count: Some(max_workers.max(cfg.storage.num_shards)),
         // ⭐ WAL (F60): off | periodic (默认) | strict (validate 已挡非法值)
         wal_mode: storage::wal::WalMode::parse(&cfg.storage.wal_mode).unwrap_or_default(),
         page_size: cfg.storage.page_size().expect("validated page_size"),
@@ -242,7 +261,7 @@ fn main() {
     // 线程数 = 用户配置的 worker_count (不再随协议数/各协议独立 worker 数膨胀).
     // ⭐ 注意: sql_worker_count 在共享池下仅作为"至少 worker 数"参考, 实际取 worker_count.
     let total_workers = cfg.server.worker_count.max(1);
-    let shared_pool = network::SharedWorkerPool::new(
+    let shared_pool = network::SharedWorkerPool::new_with_scale(
         &NetworkServerConfig {
             listen_addr,
             shard_manager: mgr.clone(),
@@ -259,6 +278,7 @@ fn main() {
             shared_workers: None,
         },
         0,
+        worker_scale.clone(),
     );
     let shared_pool = match shared_pool {
         Ok(p) => p,
@@ -454,10 +474,12 @@ fn main() {
 
     nlog::info!(
         "main",
-        "NexusDB listening on {} | shards={} workers={} io={:?} data={}",
+        "NexusDB listening on {} | shards={} workers={}..{} auto={} io={:?} data={}",
         server.local_addr(),
         cfg.storage.num_shards,
-        cfg.server.worker_count,
+        worker_scale.effective_min(total_workers),
+        worker_scale.effective_max(total_workers),
+        worker_scale.auto,
         io_backend,
         cfg.storage.block_root.display()
     );
