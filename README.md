@@ -1,176 +1,494 @@
-# `NexusDB`
+<div align="center">
+  <a href="./README-CN.md">简体中文</a> · <b>English</b>
+</div>
 
-> **语言 / Language**: **English** | [简体中文](./README-CN.md)
+<p align="center">
+  <img src="./docs/assets/brand/logo.svg" width="112" height="112" alt="NexusDB logo">
+</p>
 
-[![Linux](https://img.shields.io/badge/OS-Linux-blue)]() [![Rust](https://img.shields.io/badge/Rust-2024-orange)]() [![Tests](https://img.shields.io/badge/tests-1188%2B%20passed-success)]() [![Clippy](https://img.shields.io/badge/clippy-0%20warnings-success)]() [![License](https://img.shields.io/badge/license-MIT-lightgrey)]()
+<h1 align="center">NexusDB</h1>
+
+<p align="center">
+  <b>Single-node KV + SQL database engine</b><br/>
+  <sub>One storage kernel · five protocol facades · one copy of every byte · zero async runtime</sub>
+</p>
+
+<p align="center">
+  <img alt="Rust 2024" src="https://img.shields.io/badge/Rust-2024-111113?style=for-the-badge&logo=rust&logoColor=f2ede3">
+  <img alt="io_uring" src="https://img.shields.io/badge/io__uring-ff6a3d?style=for-the-badge&logo=linux&logoColor=111113">
+  <img alt="Tests 1400+" src="https://img.shields.io/badge/Tests-1%2C400%2B%20listed-2f6b45?style=for-the-badge">
+  <img alt="Clippy 0 warnings" src="https://img.shields.io/badge/Clippy-0%20warnings-2f6b45?style=for-the-badge">
+  <img alt="License Apache 2.0" src="https://img.shields.io/badge/License-Apache--2.0-c2411c?style=for-the-badge">
+</p>
+
+<p align="center">
+  <img src="./docs/assets/readme/hero-en.svg" alt="NexusDB data plane: five protocol facades feed an autoscaling worker pool that routes to six share-nothing shards over one storage kernel" width="100%">
+</p>
+
+<p align="center">
+  <a href="#quick-start"><b>Quick Start</b></a> ·
+  <a href="#architecture"><b>Architecture</b></a> ·
+  <a href="#worker-autoscaling"><b>Autoscaling</b></a> ·
+  <a href="#performance"><b>Performance</b></a> ·
+  <a href="#storage-engine"><b>Storage</b></a> ·
+  <a href="#protocol-facades"><b>Protocols</b></a> ·
+  <a href="#configuration"><b>Configuration</b></a> ·
+  <a href="#documentation-index"><b>Docs</b></a>
+</p>
 
 ## What is NexusDB?
 
-**NexusDB** is a high-performance **single-node KV + SQL database engine** written in Rust 2024, engineered for **write-heavy, low-latency, high-concurrency** data services. It exposes **five protocol facades over one shared storage kernel**, so tools and drivers from different ecosystems can access the same data directly:
+**NexusDB** is a high-performance **single-node KV + SQL database engine** written in Rust 2024, engineered for **write-heavy, low-latency, high-concurrency** services. Five protocol facades — Redis RESP2, MySQL wire, PostgreSQL wire, HTTP REST, and an internal binary protocol — share **one worker pool, one shard layer, and one copy of every byte**.
 
-| Facade | Port | Notes |
-|---|---|---|
-| RESP2 (Redis-compatible) | 6379 | 5 data structures + Geo + Bitmap |
-| HTTP REST (JSON) | 6778 | KV + SQL + Prometheus `/metrics` |
-| MySQL wire | 5434 | `mysql` CLI / drivers direct-connect |
-| PostgreSQL wire | 5435 | `psql` / drivers direct-connect; shares kernel & data with MySQL |
-| Binary (internal) | 5433 | testing / benchmarking only |
+No async runtime. The storage and network paths run on **io_uring + a hand-written coroutine scheduler**, with share-nothing shard threads, copy-on-write pages, WAL, GC, and auto-scaling workers.
 
-One process, five ways in, **one copy of every byte** — and no async runtime: io_uring plus a hand-written coroutine scheduler underneath.
+| `01` · INTERFACE | `02` · CONCURRENCY | `03` · STORAGE | `04` · OPERATIONS |
+|:---|:---|:---|:---|
+| **5 facades · 1 process**<br>RESP2 · MySQL wire · PostgreSQL wire · HTTP REST · Binary. Tools from different ecosystems read and write the same data directly. | **Share-Nothing shards**<br>One OS thread + one scheduler + one io_uring per shard. Cross-shard traffic only through lock-free inboxes and reply buses. | **COW pages + io_uring**<br>16 KB LCB-Tree pages, 1 MB NowChunks, flat meta cache, WAL, GC, and automatic overflow pages up to 1 MB values. | **Elastic workers**<br>`WorkerManager` auto-scales from `min` to `min×4` (cap 1024); new connections use least-loaded dispatch; idle-only reclaim. |
 
-```mermaid
-flowchart LR
-    subgraph C["clients"]
-        direction TB
-        c1["redis-cli"]
-        c2["mysql / psql"]
-        c3["curl / AI tools"]
-    end
-    subgraph P["5 ports · 1 process"]
-        direction TB
-        p1["RESP 6379"]
-        p2["MySQL 5434"]
-        p3["PostgreSQL 5435"]
-        p4["HTTP 6778"]
-        p5["Binary 5433"]
-    end
-    C --> P
-    P --> W["shared worker pool<br/>parse · auth · KvLimits · routing"]
-    W --> S["shard threads<br/>one per core · single-threaded · Share-Nothing"]
-    S --> K[("one storage kernel<br/>LCB-Tree · WAL · GC · overflow pages")]
-```
-
-> The five facades are not five engines: they share one worker pool, one set of shard threads, and one copy of the data.
-
-> Architecture: [docs/DESIGN.md](./docs/DESIGN.md) · handoff / progress: [docs/AGENTS.md](./docs/AGENTS.md) · fix history: [docs/CHANGELOG.md](./docs/CHANGELOG.md)
->
-> 📖 **User getting-started guide (features + per-driver access + SQL/type/security examples + performance): [docs/GUIDE.md](./docs/GUIDE.md)**
->
-> 📦 **Embed NexusDB in a Rust process (sync/async KV API): [docs/EMBEDDED-KV.md](./docs/EMBEDDED-KV.md)**
-
----
-
-**[Core Features](#core-features) · [Quick Start](#quick-start) · [Embedded Library](#embedded-library) · [Windows (Beta)](#windows-beta) · [Performance](#performance) · [Request Lifecycle](#request-lifecycle) · [Architecture](#architecture) · [GC & Space Reclamation](#gc--space-reclamation) · [Large-Value Overflow Pages](#large-value-overflow-pages) · [Supported Protocols](#supported-protocols) · [Configuration](#configuration) · [Dev Commands](#dev-commands) · [Troubleshooting](#troubleshooting)**
-
----
-
-## Core Features
-
-### At a glance
-| Feature | What it gives you |
-|---|---|
-| **One kernel, five protocols** | Redis RESP2, HTTP REST, MySQL/PostgreSQL wire, and the internal binary protocol share one storage engine and SQL planner |
-| **SQL + KV in one engine** | A broad SQL subset (DDL/DML, JOIN, subqueries, aggregation, transactions) alongside Redis-compatible data structures |
-| **Write-friendly by design** | io_uring async flush, zero-lock hot paths, and a hand-written coroutine scheduler keep latency low under write load |
-| **Production-oriented** | Crash recovery, WAL durability, per-db/per-table physical isolation, TLS, and standard auth flows |
-
-### Protocol layer
-- **Five protocol listeners** — RESP2 (6379) / REST JSON (6778) / MySQL wire (5434) / PostgreSQL wire (5435) / Binary (5433); unified protocol-level length checks + TCP_NODELAY
-- **Observability** — `/metrics` (Prometheus), `/v1/status`, `/v1/debug/*`; lock-free on the hot path
-- **SQL capabilities** — full DDL/DML + SELECT (projection/aliases/ORDER BY/aggregates/expressions/DISTINCT/GROUP BY/HAVING/IN/BETWEEN/LIKE/complex WHERE/pagination); local secondary indexes + bloom pruning + GLOBAL UNIQUE; SQLAlchemy ORM CRUD/JOIN/reflection/migration verified
-- **PostgreSQL compatibility** — multi-statement ordered execution + simple/extended dual protocol + `$n` params + per-column OID inference, binary timestamp decoding, FK cascade/referential integrity, UPDATE SET expressions; Loom migration (9 tables) + Portal full startup verified
-- **Subqueries** — non-correlated WHERE (`IN`/scalar/`EXISTS`) + FROM derived tables (joinable) + single-equality correlated decorrelation to `IN`; also in DELETE/UPDATE
-- **JOIN (multi-table equi-join)** — N-table left-deep `INNER|LEFT|RIGHT|FULL|CROSS`; hash join at the worker completion point (zero cross-thread); predicate/projection pushdown + index-driven gather (~6x speedup)
-- **System tables / introspection** — information_schema + pg_catalog + SHOW family, powering GUI/ORM reflection
-- **Unified encoding + value tag** — network facades append a type tag on write; new protocols need zero storage changes
-- **Multi-db / multi-table isolation** — `{block_root}/{db_name}/shard_{N}/` directories; db switch via MetaPage vpid 0 index
-
-### IO & scheduling
-- **io_uring async persistence** — submits SQEs directly on the production path; StdFs fallback
-- **Zero-copy** — `IOSQE_FIXED_FILE` + `RegisteredBufPool`, no hot-path memcpy
-- **Hand-written coroutine scheduler** — single-thread park/unpark + priority partitioning (GC/drain yield to the foreground)
-- **Bounded backpressure** — batched per-file writes (write ×N + fsync ×1); degrades to sync only when the in-flight cap (8 chunks) is hit
-
-### Storage engine
-- **Array-based NowChunks + pure COW** — no dirty flag; full-chunk swap makes changes naturally recoverable
-- **Fully flat meta cache** — `meta : data = 1 : 2048`; full read on open + async flush
-- **data → meta → pid.state flush ordering** — guarantees crash consistency
-
-```mermaid
-flowchart LR
-    D["1 · data chunk<br/>1 MB = 64 × 16 KB pages"] --> M["2 · meta window<br/>vpid → PidLocation"]
-    M --> S["3 · pid.state<br/>last confirmed flush"]
-    D -.-> R["crash anywhere → recover<br/>replays the newest complete prefix"]
-    M -.-> R
-    S -.-> R
-```
-
-### Space & reclamation
-- **GC compact** — in-place fill of chunk dead slots + active reclamation of half-empty blocks
-- **Tombstone + resurrection prevention** — overwrites free the old chain; recover never refills dead pages
-- **Large-value overflow pages (≤ 1 MB)** — values over ~4 KB auto-split into 16 KB overflow pages, 0-copy into GC
-
-```mermaid
-flowchart LR
-    V["victim chunk B<br/>few live pages"] -->|"live pages → dead slots"| A["host chunk A"]
-    A -->|"fsync + meta CAS<br/>vpid B → A"| M["meta committed"]
-    M -->|"B fully dead"| F["pending_free → block unlink"]
-```
-
-### Quality
-- **Testing** — 1188+ unit/integration tests; `cargo clippy --all-targets` 0 warnings
-- **Codebase modularized (2026-08)** — large monoliths split by responsibility; every source file under ~1250 lines
-- **Big-data SQL e2e suite** — `sql_bigdata.rs` runs 20k-row workloads over COUNT/filter/aggregation/GROUP BY/pagination/JOIN/UPDATE/DELETE and post-reconnect durability
+> Architecture: [docs/DESIGN.md](./docs/DESIGN.md) · usage guide: [docs/GUIDE.md](./docs/GUIDE.md) · fix history: [docs/CHANGELOG.md](./docs/CHANGELOG.md) · handoff: [docs/AGENTS.md](./docs/AGENTS.md)
 
 ---
 
 ## Quick Start
 
-```bash
-git clone <repo-url> && cd NexusDB
-cargo build --release --workspace        # first build ~2min
-cp config/nexusdb.toml /tmp/nexus.toml          # adjust listen_addr / block_root as needed
-./target/release/NexusDB --config /tmp/nexus.toml
-```
+~~~bash
+git clone https://github.com/Nexus-Aethra/NexusDB.git
+cd NexusDB
+RUST_MIN_STACK=8388608 cargo build --release --workspace
+cp config/nexusdb.toml /tmp/nexus.toml        # tune listen_addr / block_root if needed
+RUST_MIN_STACK=8388608 ./target/release/NexusDB --config /tmp/nexus.toml
+~~~
 
-Verify from another terminal (Redis-compatible):
+One process, five ways in:
 
-```bash
-redis-cli -p 6379 PING                          # PONG
+~~~bash
+# RESP2 (Redis-compatible)
+redis-cli -p 6379 PING
 redis-cli -p 6379 SET hello world
-redis-cli -p 6379 GET hello                     # "world"
-redis-cli -p 6379 MGET hello nosuchkey          # 1) "world"  2) (nil)
+redis-cli -p 6379 GET hello                    # "world"
 
-# Large value auto-overflow pages (>4KB)
-redis-cli -p 6379 -x SET bigkey < some_100k_blob
-redis-cli -p 6379 GET bigkey | head -c 102400 | md5sum   # byte-identical
-```
+# MySQL wire / PostgreSQL wire
+mysql -h127.0.0.1 -P5434 -uroot --default-auth=mysql_native_password -e "SELECT 1"
+psql "host=127.0.0.1 port=5435 user=root dbname=default" -c "SELECT 1"
 
-Binary protocol port (5433) test cases: [`crates/network/tests/end_to_end.rs`](./crates/network/tests/end_to_end.rs).
+# HTTP REST + Prometheus metrics
+curl -s localhost:6778/v1/status
+curl -s localhost:6778/metrics | grep nexusdb_worker
+~~~
+
+> `worker_count = 2` plus `[server.worker_scale] auto = true` are the defaults: NexusDB starts with 2 workers and can grow to 8 automatically under load. Set `auto = false` for a hard-coded fixed pool.
 
 5-minute self-check:
 
-```bash
-cargo test --workspace --no-fail-fast    # ~30s, expect 0 failed
-```
+~~~bash
+RUST_MIN_STACK=8388608 cargo test --workspace --no-fail-fast
+~~~
 
-> Docker packaging is available (see [container/Dockerfile](./container/Dockerfile) + [container/docker-compose.yml](./container/docker-compose.yml)); details in [docs/GUIDE.md](./docs/GUIDE.md#docker-deployment).
+> Docker packaging: [container/Dockerfile](./container/Dockerfile) + [container/docker-compose.yml](./container/docker-compose.yml) · deployment notes: [docs/GUIDE.md](./docs/GUIDE.md#docker-deployment).
+
+---
+
+## Architecture
+
+~~~mermaid
+flowchart LR
+  subgraph C["clients · 5 ecosystems"]
+    c1["redis-cli / RESP"]
+    c2["mysql / psql"]
+    c3["curl / AI tools"]
+    c4["binary bench"]
+  end
+  subgraph N["network crate · one shared worker pool"]
+    p["5 facades<br/>RESP2 6379 · MySQL 5434<br/>PostgreSQL 5435 · HTTP 6778 · Binary 5433"]
+    wm["WorkerManager<br/>auto 1..N · least-loaded<br/>retired-bus safe replies"]
+    r["Router<br/>hash(db, table, key)"]
+    p --> wm --> r
+  end
+  subgraph S["shard_manager · share-nothing"]
+    s0["shard 0<br/>Scheduler + io_uring"]
+    s1["shard 1"]
+    sx["... shard N"]
+  end
+  subgraph K["storage kernel · one copy of every byte"]
+    lcb["LCB-Tree<br/>16 KB pages"]
+    nc["NowChunks<br/>1 MB COW chunks"]
+    mc["MetaCache<br/>flat vpid table"]
+    wal["WAL<br/>data → meta → pid.state"]
+    gc["GC<br/>compact · drain"]
+  end
+  c1 --> p
+  c2 --> p
+  c3 --> p
+  c4 --> p
+  r --> s0
+  r --> s1
+  r --> sx
+  s0 --> lcb
+  s1 --> lcb
+  sx --> lcb
+  lcb --> nc
+  lcb --> mc
+  nc --> wal
+  mc --> wal
+  wal --> gc
+  classDef hot fill:#0891b2,stroke:#22d3ee,color:#fff,stroke-width:2px;
+  classDef core fill:#0f766e,stroke:#34d399,color:#fff,stroke-width:2px;
+  class wm hot;
+  class lcb,nc,mc,wal,gc core;
+~~~
+
+**One request, four hard guarantees** — take `SET user:1000 x`:
+
+~~~text
+client ──▶ worker (parse · auth · KvLimits · route)
+             │  hash(key) → shard k
+             ▼
+      shard thread (single-threaded, share-nothing)
+             │  COW leaf update → commit point
+             ▼
+      TaskReplyBus ──▶ worker ──▶ client  (+OK only after commit)
+             │
+             └─ async flush coroutine: data chunk → meta window → pid.state
+~~~
+
+- **One key, one shard** — routing is hashed by `(db, table, key)`; point operations are naturally single-shard and need no distributed lock.
+- **Reply after commit** — workers never touch storage; `+OK` is emitted only after the shard commit point.
+- **Flush off the hot path** — persistence runs in a separate coroutine; the shard loop keeps serving.
+- **Fixed crash order** — data chunk → meta window → `pid.state`; recovery replays the newest complete prefix.
+
+---
+
+## Worker autoscaling
+
+Previous versions treated worker count as a hard-coded number. Now every layer speaks `auto`: fixed pool or system-managed elasticity.
+
+~~~toml
+[server]
+worker_count = 2               # fixed count when auto=false; floor when auto=true
+
+[server.worker_scale]
+auto = true                    # default ON
+min_workers = 0                # 0 → server.worker_count
+max_workers = 0                # 0 → min_workers × 4 (hard cap 1024)
+high_watermark = 64            # average active connections per worker
+low_watermark = 16
+pending_high_watermark = 1024  # reply backlog signal (0 = off)
+scale_up_window_ms = 1000      # sustained high load before scale-up
+scale_down_idle_ms = 30000     # idle time before reclaiming a worker
+cooldown_ms = 1000
+tick_ms = 200
+adaptive_lb = true             # least-loaded dispatch for new connections
+~~~
+
+| Mode | Configuration | Behavior |
+|---|---|---|
+| **Hard-coded** | `auto = false` with `worker_count = N` (or `max_workers = N`) | Exactly N workers; no automatic scale-up or scale-down. |
+| **Auto** | `auto = true` (default) | Starts at min; scales up on sustained watermarks; reclaims only idle workers down to min. |
+
+- **New connections only** — v1 does not migrate pinned connections; scale-up benefits new arrivals after the new worker joins the directory.
+- **Idle-only reclaim** — scale-down requires `active_conns == 0`; shard count never changes.
+- **Safe retirement** — a stopped worker retires its reply bus; late shard replies are safely discarded, and slot reuse uses a new generation plus globally unique connection IDs.
+- **Observability** — `/metrics` exposes `nexusdb_workers_active`, `nexusdb_worker_connections_active`, `nexusdb_worker_scale_ups_total` and `nexusdb_worker_scale_downs_total`; `/v1/status` includes the worker block. `WorkerManager::metrics()` gives per-worker load and backlog snapshots.
+- **Backward compatible name** — old TOML key `enabled` is accepted as a serde alias for `auto`.
+
+---
+
+## Performance
+
+<p align="center">
+  <img src="./docs/assets/readme/benchmark-en.svg" alt="Worker scaling RESP benchmark: fixed 1/2/4 workers and auto 1 to 4 workers" width="100%">
+</p>
+
+**Latest scaling snapshot** — RESP facade, 64 connections, `pipeline=16`, `SET:GET=1:9`, 64 B values, 6 shards, `io_uring`, `wal_mode=off`, loopback, release build, 20-core Linux host, 8 seconds per run. Medians of 4 runs (old-main baseline 3 runs); host noise is roughly ±10–20%.
+
+| Configuration | ops/s (median) | vs 1 worker | p50 / p99 |
+|---|---:|---:|---:|
+| Fixed 1 worker | 318,738 | — | 2.62 ms / 6.24 ms |
+| Fixed 2 workers | 511,284 | +60% | 1.80 ms / 4.74 ms |
+| **Auto 1 → 4 workers** (scaled, then new connections) | **857,303** | **+169%** | **1.06 ms / 2.88 ms** |
+| Fixed 4 workers | 988,659 | +210% | 0.97 ms / 3.55 ms |
+| Old `main` @ `4615a6e`, fixed 2 workers | 476,138 | +49% | 1.64 ms / 4.02 ms |
+
+> v1 boundary: if all connections are established before scale-up, there is nothing to migrate; auto throughput then stays near the fixed minimum-worker baseline. The gain appears when new connections / reconnects / client-pool growth arrive after scale-up.
+
+<details>
+<summary><b>Historical performance snapshots, SQL baseline, and tuning guide</b></summary>
+
+### Historical small-value write baseline
+
+`memtier_benchmark --ratio=1:1 --pipeline=16 --threads=4 --clients=8 --data-size=64 --test-time=30`
+
+| Metric | Current (String commands + hot-path optimization) | Before hot-path optimization | Before GC |
+|---|---:|---:|---:|
+| Throughput | **240–310K ops/s** | 201K | 198K |
+| p50 | **1.8–2.0 ms** | 2.46 ms | 2.5 ms |
+| p99 | **3.4–4.7 ms** | 5.34 ms | 5.4 ms |
+| MSET (10 keys, `redis-benchmark -P 16`) | **107–132K cmd/s ≈ 1.1–1.3M key/s** | — | — |
+
+### Multi-scenario snapshot (2026-07-28, 4 threads × 25 conns, pipeline=16)
+
+| Scenario | Throughput | Notes |
+|---|---:|---|
+| GET (warm) | **395K ops/s** | three-source read lookup |
+| SET, pipeline=1 | 174K, **p50 0.51 ms** | single-request latency |
+| Mixed 1:9 (read-heavy) | 315K | |
+| Mixed 1:1 | 249K | String hot path unchanged after data structures |
+| HSET/SADD/ZADD/LPUSH (1M keys spread) | 44–97K | composite op multi-traversal; optimization direction identified |
+
+### Repo-script snapshot (2026-10-19, `scripts/run_memtier_bench.sh` defaults)
+
+4 threads × 8 clients, pipeline 16, 64 B value, 100K preloaded keys; 4 workers / 4 shards / io_uring / wal off.
+
+| Scenario | Throughput | p50 | p99 |
+|---|---:|---:|---:|
+| overwrite (1:0, 100K keys) | 62–88K ops/s | 3.9–4.9 ms | 70–86 ms |
+| fresh-write (1:0, new keys) | 15–17K ops/s | 30–33 ms | 62–69 ms |
+| mixed (1:1) | 19–21K ops/s | 25.6–26.5 ms | 57–59 ms |
+| read-heavy (1:9) | 21–23K ops/s | 25.3–25.6 ms | 55–56 ms |
+| hot-read (1:99) | 20–22K ops/s | 25.0–25.5 ms | 51–52 ms |
+
+> These are snapshots from a loaded development desktop (browser / IM / IDE resident), so session-to-session variance can be large. They are not procurement guarantees; see [docs/CODE-AUDIT-REPORT-2026-10-16.md](./docs/CODE-AUDIT-REPORT-2026-10-16.md) for back-to-back A/B notes.
+
+### Hot-path latency probes (`NLOG_PROBE=1`, dump on SIGTERM)
+
+| Stage | 1–10 µs bucket | 2–5 ms bucket | Meaning |
+|---|---:|---:|---|
+| `flush_coroutine_total_ns` | dominant | ≈ 0% | fsync moved off the main loop |
+| `drive_async_flush_round_ns` | dominant | ≈ 0% | shard loop never blocks |
+| `drive_until_idle_ns` | dominant | ≈ 0% | low coroutine scheduling cost |
+| `block_on_io_ns` | dominant | ≈ 0% | sync IO path not triggered |
+| `backpressure_sync_write_ns` | dominant | ≈ 0% | backpressure not degraded |
+
+### Large-value snapshot
+
+`memtier_benchmark --data-size=65536 --pipeline=4 --threads=2 --clients=4 --test-time=20`
+
+| Metric | Value |
+|---|---:|
+| Throughput | **31K ops/s (~2 GB/s write bandwidth)** |
+| p50 | **0.74 ms** |
+| p99 | **5.15 ms** |
+| Single value cap | 1 MB (64 + 1 overflow pages) |
+
+### Crash recovery & GC observations
+
+| Scenario | Result |
+|---|---|
+| periodic flush → `kill -9` → reopen | data intact; `pid.state` fast path skips header scan |
+| 20 × overwrite 512 KB → reopen | live page count stable (no resurrection / leak) |
+| half-empty block → drain | block file unlinked; data directory stable |
+| 1 MB × 20 SET → reopen | data does not diverge; `du` ≈ 17 MB / 6 blocks |
+
+### Tuning guide
+
+| Parameter | Recommendation |
+|---|---|
+| `io_backend` | `io_uring` (+30–50% vs `stdfs` on NVMe); use `stdfs` in containers/sandboxes without support |
+| `chunk_cache_size` | default 16 (16 MB hot cache); usually no need to raise after GC |
+| `num_shards` | ≤ physical CPU cores; oversubscription causes cross-core jitter |
+| `max_key_bytes` | keep 1024 B (keys participate in internal-page routing) |
+| `max_value_bytes` | default 1 MB; ≤ 4 KB inline, otherwise overflow-page chain |
+
+Probe with `NLOG_PROBE=1` → inspect `flush_coroutine_total_ns` / `drive_async_flush_round_ns` histograms → tune → re-run memtier; always finish with `cargo test --workspace`.
+
+### SQL baseline (5000 rows × 2 indexes, 4 conns, full MySQL wire path)
+
+| Scenario | Throughput | p50 |
+|---|---:|---:|
+| pk point lookup | ~57K qps | 55 µs |
+| UNIQUE equality (early stop) | ~37K qps | 60 µs |
+| equality miss (zero-task short circuit) | ~62K qps | 35 µs |
+| equality 100 rows (covering index) | ~4–5.7K qps | 0.7 ms |
+| ORDER BY + LIMIT (indexed 100 rows) | ~2.9K qps | 1.2 ms |
+| DELETE / INSERT (pk) | ~11K qps | 0.11 ms |
+| full scan 5K rows (+ filter / COUNT) | ~70 qps | 55 ms |
+
+</details>
+
+---
+
+## Storage Engine
+
+~~~text
+┌─ 1 MB chunk ─────────────────────────────────────────────────────┐
+│  P00   P01   P02   ...   P63         each page = 16 KB          │
+└──────────────────────────────────────────────────────────────────┘
+      │ COW leaf update → commit point → reply
+      ▼
+  data chunk  ──▶  meta window  ──▶  pid.state
+  (content)        (vpid→location)   (last confirmed flush)
+~~~
+
+| Quantity | Value | Where it appears |
+|---|---:|---|
+| Page | 16 KB | LCB-Tree node; overflow-page payload unit |
+| Chunk | 1 MB = 64 pages | write / flush / GC unit |
+| Meta entry | 8 B `PidLocation` per vpid | meta : data = 1 : 2048 |
+| Hot chunk cache | 16 chunks = 16 MB (`chunk_cache_size`) | ChunkList LRU |
+| Async flush depth | ≤ 8 chunks (`MAX_INFLIGHT_CHUNKS`) | overflow degrades to sync write |
+| Key / value caps | 1 KB / 1 MB | protocol layer; values > ~4 KB become overflow chains |
+
+<details>
+<summary><b>GC & space reclamation · recovery · large-value overflow details</b></summary>
+
+### GC & space reclamation
+
+- **Liveness counting** — `ChunkLiveness::live[]` holds a 1-byte live-page count per chunk (0..64); `block_active[]` aggregates to file. vpids are never reclaimed, but physical chunk/block space is reclaimed by GC.
+- **Write-path advancement** — COW alloc / delete / compact increment/decrement; a chunk reaching zero live pages enters `pending_free`.
+- **Restart rebuild** — `rebuild_from_meta` walks the flat meta and rebuilds liveness in tens of ms.
+
+~~~text
+victim B → dead slot in A → fill A's empty 16 KB pages → fsync
+                                      ↓
+                 meta CAS (vpid == B.pid ? → A.pid) → meta fsync → promote(B)
+~~~
+
+- **Chunk compact** — in-place fill of dead slots; CAS commit prevents concurrent COW writes from rolling back moved pages; deferred free avoids reuse before meta is confirmed; low-priority coroutine runs at the tail of the wave.
+- **Block drain** — scans half-empty blocks (`0 < block_active ≤ 3`), migrates one chunk per round through the compact pipeline, and unlinks the block once all chunks are dead.
+- **Recover source switch** — `page.mate` is primary; `.block` scans only fill gaps; `pid.state` is a fast path (take the larger location; lagging is safe). Dead pages are not resurrected.
+
+Implementation: [`crates/storage/src/chunk_liveness.rs`](./crates/storage/src/chunk_liveness.rs) · [`crates/scheduler/src/scheduler.rs:spawn_on_low`](./crates/scheduler/src/scheduler.rs) · [`crates/storage/src/pager.rs:start_compact`](./crates/storage/src/pager.rs)
+
+### Large-value overflow pages
+
+~~~text
+leaf item value:
+  inline:   [raw bytes]                                  (first byte != 0x00)
+  indirect: [0x00][head_vpid u64 LE][total_len u32 LE]   (13 B descriptor)
+
+OverflowIndex page (head_vpid):
+  [0..0x28] standard header (page_type = 5)
+  [0x28..0x2A] count u16 LE
+  [0x2A..] count × vpid u64 LE
+
+Overflow data page:
+  [0..0x28] standard header (page_type = 4)
+  [0x28..] payload slice (last page truncated)
+~~~
+
+| Item | Decision | Rationale |
+|---|---|---|
+| Indirect marker | **0x00** (first byte) | value_codec tags start at 0x01+; zero migration for existing data |
+| Threshold | `key_len + value_len > 4000` | aligned with the 4096 page-item buffer |
+| Single-level indirect | 1 index page + 64 data pages ≈ 1 MB | inline-buf headroom; multi-level streaming reserved |
+| Standard page header | full LCBP header | recover / compact compatibility |
+
+Leak-prevention invariants: overwrite success frees the old chain; leaf commit failure rolls back and frees the new chain; freeing writes a `PID_FREED` tombstone; recover uses `has_record` so stale on-disk headers never resurrect dead pages.
+
+Implementation: [`crates/storage/src/overflow.rs`](./crates/storage/src/overflow.rs) · [`crates/storage/src/pager.rs:free_overflow_vpid`](./crates/storage/src/pager.rs) · [`crates/storage/src/meta_cache.rs`](./crates/storage/src/meta_cache.rs)
+
+</details>
+
+---
+
+## Protocol Facades
+
+| Protocol | Port | Status | Notes |
+|---|---:|---|---|
+| **RESP2** (Redis-compatible) | **6379** | Stable | 5 data structures + Geo + Bitmap; automatic large-value overflow |
+| **HTTP REST** | **6778** | Stable | KV + SQL JSON API + CORS + Bearer auth + Prometheus `/metrics` |
+| **MySQL wire** | **5434** | Stable SQL subset | `mysql` CLI / drivers direct connect; native/caching_sha2 auth + opt-in TLS |
+| **PostgreSQL wire** | **5435** | Stable SQL subset | `psql` / drivers; SCRAM-SHA-256 + opt-in TLS; shares kernel with MySQL facade |
+| **Binary** (internal) | **5433** | Internal | test / benchmark tooling; use REST/RESP/SQL for external access |
+| MongoDB (BSON) | — | Roadmap | see [docs/DESIGN.md `10](./docs/DESIGN.md) |
+
+### RESP2 surface
+
+| Structure | Commands |
+|---|---|
+| String | `SET/GET/DEL/EXISTS/STRLEN/TYPE`, `MGET/MSET/MSETNX`, `INCR/DECR/INCRBY/DECRBY/INCRBYFLOAT/APPEND/SETNX`, `GETRANGE/SETRANGE/GETDEL/GETSET` |
+| Hash | `HSET/HMSET/HSETNX/HGET/HMGET/HDEL/HEXISTS/HLEN/HGETALL/HKEYS/HVALS/HSCAN/HINCRBY/HINCRBYFLOAT/HSTRLEN/HRANDFIELD` |
+| Set | `SADD/SREM/SISMEMBER/SMISMEMBER/SCARD/SMEMBERS/SSCAN/SPOP/SRANDMEMBER`, `SINTER/SUNION/SDIFF/SINTERCARD/SINTERSTORE/SUNIONSTORE/SDIFFSTORE` |
+| List | `LPUSH/RPUSH/LPOP/RPOP` (with count), `LLEN/LRANGE/LINDEX/LSET`, `LREM/LTRIM/LPOS/LINSERT` |
+| ZSet | `ZADD/ZREM/ZSCORE/ZMSCORE/ZCARD/ZCOUNT/ZINCRBY`, `ZRANGE/ZREVRANGE/ZRANGEBYSCORE/ZRANK/ZREVRANK`, `ZPOPMIN/ZPOPMAX`, `ZINTERSTORE/ZUNIONSTORE` |
+| Geo / Bitmap | `GEOADD/GEOPOS/GEODIST/GEOSEARCH` (52-bit geohash reusing ZSet dual index); `SETBIT/GETBIT/BITCOUNT/BITPOS` |
+| Connection | `PING/ECHO/AUTH/QUIT/HELLO/SELECT/COMMAND` (pipeline FIFO reordering, TCP_NODELAY) |
+
+> Not supported (recorded): TTL family, cross-key atomics (`BITOP/SMOVE/LMOVE/BLPOP`), ZSTORE `WEIGHTS/AGGREGATE`, Stream, HyperLogLog; MSETNX / Set algebra / `*STORE` are non-atomic across shards.
+
+**Sharding by db & table**: `SELECT n` picks a persisted db id; key colon prefix picks a table (`SET user:1000 x` → table `user`, key `1000`; only the first colon splits). Tables are lazily created by the owning shard on first read/write. `precreate_dbs = N` pre-creates `db1..dbN`.
+
+### SQL facades — MySQL + PostgreSQL wire
+
+Both facades share the same parser, planner, aggregation state machine, and storage kernel; only framing and result-set encoding differ. MySQL-write / psql-read consistency is verified.
+
+~~~bash
+mysql -h127.0.0.1 -P5434 -uroot -ps3cret --default-auth=mysql_native_password
+psql "host=127.0.0.1 port=5435 user=root dbname=default password=s3cret"
+~~~
+
+~~~sql
+CREATE TABLE users (id BIGINT PRIMARY KEY, email VARCHAR(64) UNIQUE,
+                    name TEXT NOT NULL, score DOUBLE PRECISION, INDEX(name), INDEX(score));
+INSERT INTO users VALUES (1,'a@x','alice',95.5), (2,'b@x','bob',80.0);
+SELECT name, id FROM users WHERE name = 'alice';           -- covering index, no table lookup
+SELECT id FROM users WHERE score BETWEEN 80 AND 99 AND name != 'bob'
+  ORDER BY score DESC, id LIMIT 10 OFFSET 5;
+SELECT COUNT(*) FROM users WHERE name IN ('alice', 'bob');
+UPDATE users SET score = 99.0 WHERE id = 1;
+DELETE FROM users WHERE score < 60;
+~~~
+
+**Transactions**: `BEGIN / START TRANSACTION / COMMIT / ROLLBACK` on both protocols. Writes buffer per connection; COMMIT applies shard-grouped batches with validate-then-write and replies only after WAL fsync — **COMMIT return means durable**, independent of `wal_mode`.
+
+| Isolation level | Implementation | Semantics |
+|---|---|---|
+| READ UNCOMMITTED / READ COMMITTED | RC (default) | read committed + RYOW for this transaction's pk point reads |
+| REPEATABLE READ / SERIALIZABLE | row-level OCC validation | pk point reads record a fingerprint and re-check at commit; concurrent modification → **40001 / 1213**; prevents dirty read / non-repeatable read / lost update / row-level write skew, **does not prevent phantoms** |
+
+<details>
+<summary><b>Prepared statements, types, SQL capability boundaries, and gaps</b></summary>
+
+- **Prepared statements / ORM**: `?` (MySQL) and `$n` (PG) placeholders with AST template binding; MySQL `COM_STMT_*` and PG extended query protocol (Parse/Bind/Describe/Execute/Sync). Verified drivers: mysql-connector-python (prepared), psycopg3; Go database/sql, JDBC, mysql2, node-postgres, pgx take the same path. `asyncpg` is not yet guaranteed (Flush timing dependency).
+- **Types**: `INT/BIGINT/SMALLINT → I64`, `BOOLEAN → Bool`, `DOUBLE/FLOAT/REAL → F64`, `DECIMAL/NUMERIC(p,s) → fixed-point i128`, `TEXT/VARCHAR/CHAR → Str`, `BLOB/BYTEA → Bytes`, `DATE/TIME/TIMESTAMP/DATETIME → i64 µs (naive UTC)`, `JSON/JSONB → text Bytes`, `UUID → 16 B`. Time/boolean/UUID/DECIMAL render natively per column type on both facades.
+- **Execution model**: index and data rows coexist on the same shard (routed by pk hash); `WHERE pk =` hits one shard; indexed columns broadcast local index scan + local table lookup; no index → full scan + residual filter. Two-layer bloom pruning (worker route cache + shard-local bloom) for equality. Covering index skips table lookup; UNIQUE equality stops early. DELETE/UPDATE with index/scan predicates are two-phase (collect pks, then dispatch; non-atomic, gap recorded).
+- **Syntax boundary**: `UNION/INTERSECT/EXCEPT`, window functions, `GROUP_CONCAT/STRING_AGG/ARRAY_AGG`, `RETURNING`, standalone `CREATE INDEX`, `WITH` (CTE), `LIKE` with non-prefix wildcards, and column-column comparison are rejected (explicit errors). Like prefix `LIKE 'a%'` → range.
+- **Transactional boundary**: single-shard transactions are strictly atomic; cross-shard transactions are best-effort; ROLLBACK/disconnect discards at zero cost; DDL is rejected inside a transaction. Plain UNIQUE is cross-shard best-effort — use `GLOBAL UNIQUE` for global uniqueness.
+- **Scope gaps**: no client-cert mutual auth / SCRAM channel binding; single `sql_password` (no per-user permission system); no top-k ORDER BY pushdown; schema broadcast is non-atomic (idempotent retry); aggregates lack `GROUP_CONCAT`/window functions. Full matrix: [docs/SQL-FEATURES.md](./docs/SQL-FEATURES.md).
+
+</details>
+
+### REST facade (HTTP/1.1, 6778)
+
+Zero-dependency hand-written HTTP/1.1 (keep-alive; Content-Length only) for AI tools, web frontends, and monitoring.
+
+~~~bash
+# KV (string or number; numbers use the native binary tag, interop with RESP)
+curl -X PUT localhost:6778/v1/kv/user/alice -d '{"value":"hello"}'
+curl localhost:6778/v1/kv/user/alice              # {"value":"hello"}  (404 = not found)
+curl -X DELETE localhost:6778/v1/kv/user/alice    # {"deleted":true}
+
+# SQL
+curl -X POST localhost:6778/v1/sql -d '{"query":"SELECT * FROM rt WHERE id = 1", "db":"optional"}'
+
+# Observability
+curl localhost:6778/metrics                       # Prometheus text
+curl localhost:6778/v1/status                     # version / uptime / shards / protocols / workers
+curl localhost:6778/v1/debug/sql-cache            # worker route-cache stats (auth required)
+~~~
+
+- **Auth**: non-empty `http_token` requires `Authorization: Bearer <token>` except `/metrics` and `/v1/status`.
+- **Error mapping**: syntax / unknown column / unknown db → 400; duplicate key → 409; engine error → 500; KV not found → 404.
+- **CORS**: `http_cors_origin = "*"` or a specific origin; OPTIONS preflight returns 204.
+
+> Unified record encoding + value tag (`TAG_RAW/TAG_I64/TAG_F64/TAG_STR/TAG_DOC`) means a new protocol needs only a parser + adapter under `crates/network/src/protocol/<x>/`, with no storage-layer change.
 
 ---
 
 ## Embedded Library
 
-Use the `nexusdb` library target when an application needs the same shard,
-storage, and WAL engine in-process without opening network listeners. The
-embedded API gives applications full access to the storage layer through
-synchronous and runtime-agnostic async methods:
+Use the `nexusdb` library target when an application needs the same shard, storage, and WAL engine in-process without opening network listeners. The embedded API exposes sync and runtime-agnostic async methods:
 
 - **Point KV**: `set` / `get` / `del` (sync + async)
 - **Batched KV**: `set_many` / `get_many` (sync + async)
-- **Type-aware reads**: `get_typed` / `get_many_typed_async` interpret the
-  internal value tag (`TAG_RAW` / `TAG_I64` / `TAG_F64` / `TAG_F32` / `TAG_STR`
-  / `TAG_DOC`) at the API boundary so callers receive strongly-typed
-  `TypedValue` values
-- **Listing and range scans**: `list` / `list_prefix` / `list_limit` /
-  `list_range(start, end, limit)` / `list_range_prefix` (sync + async), and
-  type-aware variants `list_typed` / `list_typed_range` / etc. for "list a
-  group of keys and look up each value" patterns in a single round-trip
+- **Type-aware reads**: `get_typed` / `get_many_typed_async` decode the internal value tag into `TypedValue`
+- **Scans**: `list` / `list_prefix` / `list_limit` / `list_range` / `list_range_prefix` (sync + async), plus typed variants
 
-`EmbeddedOptions` configures shard-thread count, per-shard cache capacity,
-WAL mode, and either portable `StdFs` or Linux `io_uring` persistence.
+`EmbeddedOptions` configures shard-thread count, per-shard cache capacity, WAL mode, and `StdFs` or Linux `io_uring` persistence.
 
-```rust
-use nexusdb::{EmbeddedOptions, NexusDb, TypedValue};
+~~~rust
+use nexusdb::{EmbeddedOptions, NexusDb};
 
 let db = NexusDb::open(EmbeddedOptions::new("./app-data"))?;
 let app = db.ensure_database("app")?;
@@ -188,525 +506,45 @@ let range = cache.list_range(b"b", b"d", 0)?;
 drop(cache);
 drop(app);
 db.close()?;
-```
+~~~
 
-See [Embedded KV API](./docs/EMBEDDED-KV.md) for dependency setup, table
-provisioning versus selection, async and batched operations, listing/range
-scans, type-aware reads, lifecycle rules, and Windows compatibility.
-
----
-
-## Windows (Beta)
-
-> **Status (2026-08-13)**: `feat/resp-sql-schema-adapter` branch. The Windows
-> build runs end-to-end with `std::net::TcpListener` + one `std::thread` per
-> connection. Linux keeps io_uring + epoll + coroutine scheduler.  Full
-> design and gotchas: [docs/plans/2026-08-13-windows-portability.md](./docs/plans/2026-08-13-windows-portability.md) + [docs/plans/2026-08-13-windows-iocp.md](./docs/plans/2026-08-13-windows-iocp.md).
-
-### What works on Windows today
-
-- **Binary protocol** (port 5433) + **RESP2** (port 6380) — same dispatch
-  path as Linux's `portable.rs` fallback.
-- RESP commands: `PING`, `AUTH`, `SELECT`, `SET`, `GET`, `DEL`, `MGET`, `MSET`,
-  `EXISTS`, `STRLEN`, `TYPE`, `INCR` family, `APPEND`, `SETNX`, `GETSET`, etc.
-  `INCR` / `HSET` / `LPUSH` / `SADD` / `ZADD` / `DBSIZE` / `INFO` /
-  `CLIENT LIST` are not yet wired in the dispatch tree (same gap on Linux
-  `portable.rs`; tracked separately).
-- **WAL persistence** + crash recovery — same on-disk format as Linux, so
-  you can copy a Linux `data/` tree to Windows and replay.
-- **Ctrl-C graceful shutdown** via `SetConsoleCtrlHandler` — stops the
-  acceptor, joins all connection threads, then closes `ShardManager` so
-  WAL gets a final flush.
-- **Default `stdfs` IO backend** — Windows has no `io_uring`; missing or
-  `io_uring` config is auto-corrected to `stdfs`.
-
-### What does not (yet)
-
-- MySQL / PostgreSQL / HTTP REST / TLS facades are Linux-only paths.
-- IOCP / RIO completion port runtime (planned for a later perf pass; the
-  blocker is documented in the design doc).
-- `io_uring` IO backend, perf benchmarks, and the 1188-test matrix are
-  Linux-only.
-
-### Build
-
-```bash
-# 1) toolchain
-rustup default stable-x86_64-pc-windows-msvc
-
-# 2) clone + build
-git clone https://github.com/Nexus-Aethra/NexusDB.git
-cd NexusDB
-cargo build --release --workspace
-```
-
-### Run
-
-```bash
-# minimal config (auto-corrects io_backend to stdfs on Windows)
-cat > config/nexusdb-test.toml <<'TOML'
-[server]
-listen_addr = "127.0.0.1:5433"     # Binary
-redis_addr  = "127.0.0.1:6380"     # RESP (use 6380 to avoid clashing with
-                                  # the SYSTEM-account redis-server on 6379
-                                  # that ships with the Redis.Redis winget
-                                  # package)
-worker_count = 1
-sql_addr = ""                    # disable SQL/PG on Windows
-pg_addr   = ""
-http_addr = ""
-sql_password = ""
-redis_password = ""
-
-[storage]
-block_root = "./data-test"
-num_shards = 2
-io_backend = "stdfs"
-create_if_missing = true
-default_db = "default"
-default_table = "default"
-precreate_dbs = 1
-TOML
-
-./target/release/NexusDB.exe --config config/nexusdb-test.toml
-```
-
-### Smoke (redis-cli)
-
-```bash
-redis-cli -p 6380 PING                # PONG
-redis-cli -p 6380 SET user:1 alice    # OK
-redis-cli -p 6380 GET user:1          # alice
-redis-cli -p 6380 DEL user:1          # 1
-```
-
-### Gotchas
-
-- **`redis-server` on 6379**: the `Redis.Redis` winget package installs a
-  `redis-server.exe` running as SYSTEM on port 6379. Without admin you
-  cannot stop it; use 6380 for the smoke. Production: pick a free port
-  in your own config.
-- **No `io_uring`**: `io_backend` in the config is ignored on Windows
-  (silently downgraded to `stdfs` when the missing-config path is taken,
-  or you can pin `io_backend = "stdfs"` explicitly).
-- **Listener `set_nonblocking(true)`** is needed so the acceptor can poll
-  the `stop` atomic, but winsock inherits that flag to accepted child
-  sockets. The per-connection thread treats `WSAEWOULDBLOCK` /
-  `WSAETIMEDOUT` on read as transient back-pressure and retries; never
-  close the conn on those errors or clients will see
-  "An existing connection was forcibly closed" between back-to-back
-  commands.
-- **`#[repr(C)]` on `OverlappedData`**: if you ever re-enable the IOCP
-  path, the `OVERLAPPED` field MUST be the first field and the struct
-  MUST be `#[repr(C)]`. Rust's default `repr(Rust)` will reorder fields
-  and GQCS will hand you the wrong dispatch state.
-- **`windows-sys = "0.61"`**: `ACCEPTEX` does not exist; the type is
-  `LPFN_ACCEPTEX` (an `Option<unsafe extern "system" fn(...)>`).
-  `setsockopt`'s 4th argument is `PSTR` (`*const u8`), not
-  `*const c_void`.
-
-### Performance
-
-Not measured on Windows yet. M2 uses one `std::thread` per connection,
-which is fine for development + single-node demo. Higher concurrency
-requires going back to IOCP (see design doc gotchas) or RIO. The Linux
-memtier numbers in [Performance](#performance) do not apply.
-
----
-
-## Performance
-
-**Test hardware**: Linux 7.0 / AMD Ryzen AI 9 H 365 / 32 GB RAM / io_uring + NVMe SSD / local loopback. Numbers vary by hardware/kernel/IO backend; the tables are a snapshot on this machine and should not be the sole basis for procurement.
-
-### Table 1 — Small-value write-heavy baseline
-
-`memtier_benchmark --ratio=1:1 --pipeline=16 --threads=4 --clients=8 --data-size=64 --test-time=30`
-
-| Metric | Current (String command set + hot-path opt) | Before hot-path opt (same machine A/B) | Before GC |
-|---|---|---|---|
-| Throughput | **240-310K ops/s** (run-to-run variance) | 201K | 198K |
-| p50 | **1.8-2.0ms** | 2.46ms | 2.5ms |
-| p99 | **3.4-4.7ms** | 5.34ms | 5.4ms |
-| MSET (10 keys, redis-benchmark -P 16) | **107-132K cmd/s ≈ 1.1-1.3M key/s** | - | - |
-
-### Table 1b — Multi-scenario snapshot (2026-07-28, after five data structures; 4 threads × 25 conns pipeline=16)
-
-| Scenario | Throughput | Notes |
-|---|---|---|
-| GET (warmed) | **395K ops/s** | 3-source read path |
-| SET pipeline=1 | 174K, **p50 0.51ms** | single-request latency view |
-| Mixed 1:9 (read-heavy) | 315K | |
-| Mixed 1:1 | 249K | no String hot-path regression after adding all structures |
-| HSET/SADD/ZADD/LPUSH (million keys spread) | 44-97K | composite ops traverse the BTree multiple times (type check + meta maintenance); optimization direction identified |
-
-### Table 1c — Repo-script snapshot (2026-10-19, `scripts/run_memtier_bench.sh` defaults)
-
-4 threads × 8 clients, pipeline 16, 64 B values, 100 k preloaded keys; server side: 4 workers / 4 shards / io_uring / wal off. Reproduce with `scripts/run_memtier_bench.sh`.
-
-| Scenario | Throughput | p50 | p99 |
-|---|---|---|---|
-| overwrite (1:0 over 100 k keys) | 62-88K ops/s | 3.9-4.9ms | 70-86ms |
-| fresh-write (1:0, new keys) | 15-17K ops/s | 30-33ms | 62-69ms |
-| mixed (1:1) | 19-21K ops/s | 25.6-26.5ms | 57-59ms |
-| read-heavy (1:9) | 21-23K ops/s | 25.3-25.6ms | 55-56ms |
-| hot-read (1:99, 1 % hot keys) | 20-22K ops/s | 25.0-25.5ms | 51-52ms |
-
-> **Read this table with care**: it was taken on a **loaded dev desktop** (browser / IM / IDE resident), so run-to-run variance is order-of-magnitude — the *same binary* measured 15-17K vs 73K fresh-write ops/s in two sessions. An A/B against the pre-remediation baseline (`fde67d8`, i.e. main before the 2026-10 audit batch) under identical back-to-back conditions showed **parity or better on every workload** — no throughput regression from the audit batch ([docs/CODE-AUDIT-REPORT-2026-10-16.md](./docs/CODE-AUDIT-REPORT-2026-10-16.md)). Tables 1/1b are July snapshots under lighter machine load; treat all tables as snapshots, not procurement baselines.
-
-### Table 2 — Hot-path latency distribution (`NLOG_PROBE=1`, dump on SIGTERM)
-
-| Stage | 1-10μs bucket share | 2-5ms bucket share | Note |
-|---|---|---|---|
-| `flush_coroutine_total_ns` | dominant | ≈ 0% | fsync fully moved off the main loop |
-| `drive_async_flush_round_ns` | dominant | ≈ 0% | shard event loop never blocks |
-| `drive_until_idle_ns` | dominant | ≈ 0% | low coroutine scheduling overhead |
-| `block_on_io_ns` | dominant | ≈ 0% | sync IO path not triggered |
-| `backpressure_sync_write_ns` | dominant | ≈ 0% | backpressure not degraded (in_flight_peak < 8) |
-
-### Table 3 — Large value (memtier `--data-size=65536 --pipeline=4 --threads=2 --clients=4 --test-time=20`)
-
-| Metric | Value |
-|---|---|
-| Throughput | **31K ops/s (~2 GB/s write bandwidth)** |
-| p50 | **0.74ms** |
-| p99 | **5.15ms** |
-| Single-key cap | 1 MB (64+1 = 65 overflow pages) |
-
-### Table 4 — Crash recovery & GC space observations
-
-| Scenario | Result |
-|---|---|
-| Periodic flush then `kill -9` → reopen | data intact; pid.state fast path skips header scan |
-| 20 × overwrite 512 KB → reopen | live page count matches previous round (no resurrection + no leak) |
-| Half-empty block → drain | block file unlinked, data dir stable |
-| 1 MB × 20 SET → reopen | data does not diverge, du ≈ 17 MB / 6 blocks |
-
-### Tuning guide
-
-| Parameter | Recommendation |
-|---|---|
-| `io_backend` | `io_uring` (+30-50% vs `stdfs` on NVMe); use `stdfs` in containers/sandboxes without support |
-| `chunk_cache_size` | default 16 (16 MB hot cache); usually **no need to increase after GC** — dead pages are unlinked, the hot set shrinks naturally |
-| `num_shards` | ≤ physical CPU cores; more than cores causes cross-core scheduling jitter |
-| `max_key_bytes` | keep at 1024 B (keys participate in internal-page routing) |
-| `max_value_bytes` | default 1 MB; values ≤ 4 KB inline automatically, otherwise overflow-page chain |
-
-**Method**: run a few rounds with `NLOG_PROBE=1` → inspect `flush_coroutine_total_ns` / `drive_async_flush_round_ns` histograms to locate the longest stage → tweak params → re-run memtier and compare. Always run `cargo test --workspace` before/after tuning to ensure no regression.
-
----
-
-## Request Lifecycle
-
-Every facade funnels into the same path. Follow one `SET user:1000 x` end-to-end:
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant C as redis-cli
-    participant W as Worker thread
-    participant R as Router
-    participant S as shard_k thread
-    participant P as LCB-Tree
-    C->>W: SET user:1000 x
-    W->>W: parse first ':' → table "user", key "1000"<br/>KvLimits: key ≤ 1 KB, value ≤ 1 MB
-    W->>R: route(db, table, key)
-    R->>S: Inbox task (hash(key) → shard k)
-    S->>P: COW write (copy leaf → modify → swap pointer)
-    S-->>W: reply via TaskReplyBus (after commit point)
-    W-->>C: +OK
-    S-->>S: async flush coroutine (data → meta → pid.state)
-```
-
-What this path guarantees:
-
-- **One key = one shard** — the router hashes the key, so `SET` / `INCR` are single-shard and need no distributed lock.
-- **Reply after commit** — the worker thread never touches storage; the `+OK` it forwards is only emitted after the shard's commit point.
-- **Flush is not on this path** — the last step runs in a separate coroutine; the shard loop keeps serving while data is written.
-- **Crash order is fixed** — chunks are written before the meta window, which is written before `pid.state`; recovery replays the newest complete prefix.
-
----
-
-## Architecture
-
-**Share-Nothing = each shard is one OS thread exclusively owning all data structures + one io_uring instance + one Scheduler instance.** Cross-shard communication is only via mpsc / Inbox / TaskReplyBus — lock-free, race-free.
-
-```text
-  Binary 5433 (TCP) ─┐
-                     ├── NetworkServer ── KvLimits check ── shard_manager::Router
-  RESP  6379 (TCP) ─┘                                                  │
-                                                                         ▼
-                  shard_n thread (per-core, single-thread event loop)
-                                                                         │
-                +--------+-----------+-------------------+----------------+
-                ▼        ▼           ▼                   ▼                ▼
-            LCB-Tree   NowChunks   WriteQueue         ChunkList       MetaCache
-             (page)   (active)    (in-flight 8)      (LRU 1MB×16)    (flat Vec + dirty window)
-                │        │           │                   │                │
-                +--------+-----+-----+-------------------+----------------+
-                                  ▼
-                          pager_io (io_uring / StdFs)
-                                  ▼
-                          .block + page.mate (per-db-per-shard)
-
-          ┌──────┐   ┌──────┐
-          │ GC   │   │      │   ChunkLiveness (in-memory live-page counts)
-          │coro  │◄─►│ bg   │   Low-priority scheduling (spawn_on_low)
-          └──────┘   └──────┘   Compact / Drain / tombstone reclaim
-```
-
-Key design points:
-
-- **chunk = 1 MB = 64 pages × 16 KB**; NowChunks index = `chunk_idx` lazily grown, no dirty flag — resident means pending-write.
-- **meta = `Vec<PidLocation>`, index = vpid**; open reads page.mate fully into memory (no pread miss); flush uses async coroutines over 1 MB windows.
-- **Async flush never blocks the main loop**: `complete_flush` only sets `due=true`; fsync runs in a coroutine; the reaping path is ≈ 1.5μs.
-- **Ordering invariant**: data chunk write confirmed → meta window write → pid.state, a three-stage closed loop; any stage can be retried on failure.
-- **GC & large values**: see the two sections below.
-
-**Concrete numbers** (the whole engine in one table):
-
-| Quantity | Value | Where it shows up |
-|---|---|---|
-| Page | 16 KB | LCB-Tree node; overflow-page payload unit |
-| Chunk | 1 MB = 64 pages | write / flush / GC unit; resident means pending-write |
-| Meta entry | 8 B `PidLocation` per vpid | meta : data = 1 : 2048 |
-| Hot chunk cache | 16 chunks = 16 MB (`chunk_cache_size`) | ChunkList LRU |
-| Async flush depth | ≤ 8 chunks (`MAX_INFLIGHT_CHUNKS`) | beyond the cap → backpressure degrades to sync write |
-| Key / value caps | 1 KB / 1 MB | protocol layer; values > ~4 KB split into 16 KB overflow pages |
-
-Full breakdown: [docs/DESIGN.md](./docs/DESIGN.md) (10 sections).
-
-### Platform dependencies
-
-- **OS**: Linux (glibc / musl); the io_uring backend requires kernel ≥ 5.6 (≥ 5.15 recommended).
-- **Stack size**: `RUST_MIN_STACK=8388608` (8 MB); IO-heavy calls recurse deeply on the default stack.
-- **Disk**: NVMe SSD gives fsync ≤ 100μs; SATA SSD ≈ 1ms.
-- **io_uring capability**: `cat /proc/sys/kernel/io_uring_disabled` should be `0`.
-
----
-
-## GC & Space Reclamation
-
-### Liveness counting (in-memory, rebuilt on restart)
-
-vpids are **never reclaimed**, but the underlying chunk/block physical space is reclaimed by GC:
-- `ChunkLiveness::live[]`: 1 B live-page count per chunk (0..64), `Vec<u16> block_active[]` aggregates to file.
-- **Write-path advancement**: COW alloc / delete / compact increment/decrement; a chunk hitting zero live pages → `pending_free`.
-- **Restart rebuild**: `rebuild_from_meta` walks the full flat meta to rebuild (a benefit of the vpid array, done in tens of ms).
-
-### chunk compact (dead-slot fill)
-
-```text
-victim B → dead slot in A → fill A's empty 16KB pages → fsync
-                                       ↓
-                  meta CAS (vpid == B.pid ? → A.pid)  → meta fsync  → promote(B)
-```
-
-- **In-place**: no new chunk; A's live pages are untouched (rewriting the whole 1 MB would damage its own live pages, so it's not done).
-- **CAS commit**: prevents concurrent COW writes from rolling back moved pages.
-- **Deferred free**: B enters `pending_free`, only moving to `free_chunks` after the meta window is confirmed (avoiding reuse before the old location is read).
-- **Low-priority coroutine**: runs at the tail of the wave via `spawn_on_low`, capped at 1 poll per wave, not affecting the foreground.
-
-### block drain (actively empty half-empty blocks)
-
-- After chunk compact, **scan candidates**: find `0 < block_active ≤ 3` half-empty blocks (fully empty ones take the unlink path).
-- **Sharded state machine**: `drain_block_target` records the target, migrating one chunk per round (reusing the chunk-compact three-stage pipeline).
-- **Fresh bump dst**: when no dead slots are available, open a brand-new chunk as host, writing the full 1 MB back at once (normal dst still uses batched dead-slot writes).
-- **Done = all dead**: the meta confirmation point triggers `maybe_drop_free_blocks`, evicting the fd_cache + FdPool fixed slot → unlink.
-
-### recover source switch
-
-- **page.mate is primary**: the vpid→pid mapping treats meta as the source of truth.
-- **Scan only fills gaps**: .block scanning only refills vpids missing from meta (meta tombstones / already-recorded vpids are left alone — otherwise stale on-disk page headers would **resurrect** dead pages).
-- **pid.state fast path**: the 8 B `PidLocation` persisted at last flush; take the larger of it and the scan, lagging is safe.
-
-Implementation: [`crates/storage/src/chunk_liveness.rs`](./crates/storage/src/chunk_liveness.rs) · [`crates/scheduler/src/scheduler.rs:spawn_on_low`](./crates/scheduler/src/scheduler.rs) · [`crates/storage/src/pager.rs:start_compact`](./crates/storage/src/pager.rs)
-
----
-
-## Large-Value Overflow Pages
-
-### Data format
-
-```text
-leaf item value:
-  inline:   [raw bytes]                                 (first byte != 0x00)
-  indirect: [0x00][head_vpid u64 LE][total_len u32 LE]  (13B descriptor)
-
-OverflowIndex page (head_vpid):
-  [0..0x28]   standard page header (page_type = 5)
-  [0x28..0x2A] count u16 LE
-  [0x2A.. ]   count × vpid u64 LE
-
-Overflow data page:
-  [0..0x28]   standard page header (page_type = 4)
-  [0x28.. ]   payload slice (last page truncated)
-```
-
-### Design points
-
-| Item | Decision | Rationale |
-|---|---|---|
-| Indirect marker | **0x00** (first byte) | value_codec tags start at 0x01+, never collide; zero migration for existing data |
-| Threshold | `key_len + value_len > 4000` | aligned with the 4096 page-item buffer |
-| Single-level indirect | 1 index page + 64 data pages ≈ 1 MB | single addressing has inline-buf headroom; multi-level streaming reserved |
-| Standard page header | overflow pages carry a full LCBP header | zero-change compatibility for recover/compact (identified by vpid+page_type) |
-
-### Leak-prevention invariants (core of the modify path)
-
-- **Overwrite succeeds → free old chain**: if the old value is a descriptor, `free_overflow` frees each page via `Pager::free_overflow_vpid` (liveness decremented → chunk/block GC reclaims).
-- **New chain written but leaf commit fails → roll back and free new chain**: the error path leaves no orphans.
-- **PID_FREED tombstone**: freeing **is not zeroing the slot** but writing a `PID_FREED` tombstone persisted with the dirty window.
-- **recover does not refill tombstones**: `has_record` replaces `peek`, so stale on-disk page headers don't resurrect dead pages.
-
-Implementation: [`crates/storage/src/overflow.rs`](./crates/storage/src/overflow.rs) · [`crates/storage/src/pager.rs:free_overflow_vpid`](./crates/storage/src/pager.rs) · [`crates/storage/src/meta_cache.rs:free_slot / has_record`](./crates/storage/src/meta_cache.rs)
-
----
-
-## Supported Protocols
-
-| Protocol | Port | Status | Notes |
-|---|---|---|---|
-| RESP2 (Redis-compatible) | 6379 | ✅ Complete | **Five data structures + Geo + Bitmap** full command surface, see table below; large-value overflow pages automatic |
-| **HTTP REST** | **6778** | ✅ | **KV + SQL JSON API** + CORS + Bearer auth + `/metrics` (Prometheus); for AI tools / web frontends / monitoring, see REST section |
-| **MySQL (wire)** | **5434** | ✅ SQL subset | **`mysql` CLI direct connect** + `mysql_native_password` / `caching_sha2_password` fast-auth login + **TLS (opt-in)**; syntax in the SQL facade section below |
-| **PostgreSQL (wire)** | **5435** | ✅ SQL subset | **`psql` direct connect** + **SCRAM-SHA-256 auth** + **TLS (opt-in, SSLRequest→'S')**; **shares the kernel** with MySQL facade, same-db read/write |
-| Binary (custom) | 5433 | ⚠️ Internal | internal protocol (test/bench tools); use REST/RESP/SQL for external access, disabled by default in future versions |
-| MongoDB (BSON) | - | 🚧 Roadmap | see [docs/DESIGN.md §10](./docs/DESIGN.md) |
-
-### RESP command surface (2026-07-28)
-
-| Structure | Commands |
-|---|---|
-| String | SET/GET/DEL/EXISTS/STRLEN/TYPE, MGET/MSET/MSETNX (cross-shard grouped aggregation + leaf range reuse), INCR/DECR/INCRBY/DECRBY/INCRBYFLOAT/APPEND/SETNX (shard-side atomic RMW), GETRANGE/SETRANGE/GETDEL/GETSET |
-| Hash | HSET/HMSET/HSETNX/HGET/HMGET/HDEL/HEXISTS/HLEN/HGETALL/HKEYS/HVALS/HSCAN/HINCRBY/HINCRBYFLOAT/HSTRLEN/HRANDFIELD |
-| Set | SADD/SREM/SISMEMBER/SMISMEMBER/SCARD/SMEMBERS/SSCAN/SPOP/SRANDMEMBER (with count), SINTER/SUNION/SDIFF/SINTERCARD/SINTERSTORE/SUNIONSTORE/SDIFFSTORE |
-| List | LPUSH/RPUSH/LPOP/RPOP (with count)/LLEN/LRANGE/LINDEX/LSET, LREM/LTRIM/LPOS/LINSERT (mid-list ops) |
-| ZSet | ZADD/ZREM/ZSCORE/ZMSCORE/ZCARD/ZCOUNT/ZINCRBY, ZRANGE/ZREVRANGE/ZRANGEBYSCORE/ZRANK/ZREVRANK (dual index), ZPOPMIN/ZPOPMAX, ZINTERSTORE/ZUNIONSTORE (SUM, no weights) |
-| Geo | GEOADD/GEOPOS/GEODIST/GEOSEARCH (FROMLONLAT+BYRADIUS; 52-bit geohash reusing ZSet dual index) |
-| Bitmap | SETBIT/GETBIT/BITCOUNT/BITPOS (BYTE granularity; reuses String bytes) |
-| Connection | PING/ECHO/AUTH/QUIT/HELLO/**SELECT** (pick db)/COMMAND (pipeline FIFO reordering, TCP_NODELAY) |
-
-> Not supported (recorded): TTL family (EXPIRE/SET EX·PX·NX·XX), cross-key atomics (BITOP/SMOVE/LMOVE/BLPOP), ZSTORE WEIGHTS/AGGREGATE, Stream, HyperLogLog; MSETNX / Set algebra / *STORE are non-atomic across shards.
-
-### Sharding by db & table (2026-07-29)
-
-The engine is natively multi-db and multi-table; the RESP-side mapping conventions:
-
-- **Pick db — `SELECT n`**: dbs persist a numeric id (`DbNameResolver`, name↔id bidirectional, 2PC-synced replica across shards). KV clients use the numeric id, SQL facades use the name, translated uniformly at the protocol layer. Per-connection state, reset on disconnect; out of range returns `-ERR DB index is out of range`. **Does not auto-create dbs** — set `precreate_dbs = N` to pre-create `db1..dbN` at startup.
-- **Pick table — key colon prefix**: `SET user:1000 x` → table `user`, key `1000`; no colon → default table. Only splits the **first** colon (`user:1000:profile` → table `user`, key `1000:profile`); table names limited to `[A-Za-z0-9_.-]{1,64}`, illegal prefixes (empty/binary/too long) fall into the default table. The protocol is stateless, so cross-table MGET/MSET/SINTERSTORE are valid.
-- **Lazy table creation**: a table is created automatically by its owning shard's data plane on first write/read (locally idempotent, no 2PC), fully crash-recoverable. Note: `list_tables` may be inconsistent across shard views (inherent to lazy creation).
-
-### SQL facades (MySQL wire 5434 + PostgreSQL wire 5435, 2026-07-30)
-
-**Dual facades share the kernel**: the same parser / planner / aggregation state machine, only framing and result-set encoding diverge by protocol; both read/write the same data, MySQL-write / psql-read verified consistent. Separate ports (MySQL server speaks first vs PG client speaks first; a shared port would need sniffing, not worth it).
-
-**Prepared statements (ORM integration)**: `?` (MySQL) / `$n` (PG) placeholders, AST template binding (zero injection surface); MySQL COM_STMT_* (binary params/result set) + PG extended query protocol (Parse/Bind/Describe/Execute/Sync). Verified drivers: mysql-connector-python (prepared=True), psycopg3; Go database/sql, JDBC, mysql2, node-postgres, pgx take the same protocol path. asyncpg (Flush timing dependency) not yet guaranteed.
-
-**Transactions (F61 v1 + F62 v2)**: `BEGIN / START TRANSACTION / COMMIT / ROLLBACK` on both protocols. Conn-layer write_set buffering; on COMMIT, applied atomically in shard-grouped batches (validate-then-write + reply only after WAL fsync — **COMMIT return means durable**, independent of wal_mode).
-
-| Isolation level | Implementation | Semantics |
-|---|---|---|
-| READ UNCOMMITTED / READ COMMITTED | RC (default) | read committed + RYOW for this txn's pk point reads |
-| REPEATABLE READ / SERIALIZABLE | row-level OCC validation | pk point reads within the txn record a fingerprint, re-read & compare at commit — concurrent modification → **40001/1213** for the ORM to retry; prevents dirty read / non-repeatable read / lost update / row-level write skew, **does not prevent phantoms** (scan reads not added to the read set) |
-
-Syntax: `SET [SESSION] TRANSACTION ISOLATION LEVEL ... [READ ONLY|READ WRITE]`, `BEGIN ISOLATION LEVEL ... [READ ONLY]`, `SAVEPOINT / ROLLBACK TO / RELEASE` (SQLAlchemy nested-transaction mode; ROLLBACK TO can recover in PG's E state). PG transaction block state (I/T/E + 25P02) and MySQL IN_TRANS flag are complete — psycopg3 default transaction mode / `isolation_level=SERIALIZABLE` (typed SerializationFailure capture) and mysql-connector both verified. v1/v2 boundary: single-shard txns strictly atomic, cross-shard best-effort; ROLLBACK/disconnect discards at zero cost; DDL rejected inside a txn.
-
-```bash
-mysql -h127.0.0.1 -P5434 -uroot -ps3cret --default-auth=mysql_native_password
-psql "host=127.0.0.1 port=5435 user=root dbname=default password=s3cret"
-```
-
-**Syntax subset**:
-
-```sql
-CREATE TABLE users (id BIGINT PRIMARY KEY, email VARCHAR(64) UNIQUE,
-                    name TEXT NOT NULL, score DOUBLE PRECISION, INDEX(name), INDEX(score));
-INSERT INTO users VALUES (1,'a@x','alice',95.5), (2,'b@x','bob',80.0);  -- multi-row
-SELECT * FROM users WHERE id = 1;                          -- pk point lookup (single shard)
-SELECT name, id FROM users WHERE name = 'alice';           -- covering index, no table lookup
-SELECT id FROM users WHERE score BETWEEN 80 AND 99 AND name != 'bob'
-  ORDER BY score DESC, id LIMIT 10 OFFSET 5;
-SELECT COUNT(*) FROM users WHERE name IN ('alice', 'bob');
-SELECT * FROM users WHERE email LIKE 'a%';                 -- prefix LIKE → range
-SELECT * FROM users WHERE note = 'x';                      -- no index → full scan + filter
-UPDATE users SET score = 99.0, name = 'al' WHERE id = 1;   -- partial column update
-DELETE FROM users WHERE score < 60;                        -- index/full-scan conditional delete
-DROP TABLE users;  USE db1;  DESCRIBE users;               -- utility commands
-```
-
-Types: `INT/BIGINT/SMALLINT → I64`, `BOOLEAN/BOOL → Bool`, `DOUBLE [PRECISION]/FLOAT/REAL → F64`, `DECIMAL/NUMERIC(p,s) → fixed-point i128 (exact money, precision ≤ 38)`, `TEXT/VARCHAR(n)/CHAR(n) → Str`, `BLOB/BYTEA → Bytes`, `DATE/TIME/TIMESTAMP/DATETIME → i64 microseconds (naive UTC)`, `JSON/JSONB → text Bytes`, `UUID → 16B`. Time/boolean/UUID/DECIMAL render natively per column type on both facades (psycopg3 → date/datetime/bool/UUID/Decimal; mysql-connector text + prepared both native datetime/Decimal, no precision loss).
-
-**Execution model (local secondary index + two-layer pruning)**:
-
-- Index rows and data rows **coexist on the same shard** (routed by pk hash) — writes are single-shard atomic, no cross-shard coordination.
-- `WHERE pk =` → single shard; indexed column → broadcast "local index scan + local table lookup" one-hop closed loop; no index → full scan + residual filter.
-- **Two-layer bloom pruning** (equality): worker route-cache zero-task short circuit + shard-local bloom O(1) rejection, insert-only construction with no false negatives.
-- Covering index (projection ∪ conditions ∪ sort ⊆ index columns + pk) skips table lookup; UNIQUE equality stops early on first hit.
-- DELETE/UPDATE: pk equality single-shard atomic; index/scan conditions two-phase (collect pks then dispatch per-pk, non-atomic, gap recorded).
-
-**SQL baseline** (5000-row × 2-index table, 4 conns, full MySQL wire path):
-
-| Scenario | Throughput | p50 |
-|---|---|---|
-| pk point lookup | ~57K qps | 55µs |
-| UNIQUE equality (early stop) | ~37K qps | 60µs |
-| equality miss (zero-task short circuit) | ~62K qps | 35µs |
-| equality 100 rows (covering index) | ~4-5.7K qps | 0.7ms |
-| ORDER BY + LIMIT (indexed 100 rows) | ~2.9K qps | 1.2ms |
-| DELETE / INSERT (pk) | ~11K qps | 0.11ms |
-| full scan 5K rows (+filter/COUNT) | ~70 qps | 55ms |
-
-> SQL gaps (recorded): JOIN/OR/subqueries delivered (F67-F75, see capability table above; remaining: correlated IN/scalar, multi-correlated EXISTS, JOIN-side derived tables); no client-cert mutual auth / no SCRAM channel binding (TLS transport encryption delivered: PG SCRAM-SHA-256 + MySQL caching_sha2 auth, rustls STARTTLS opt-in; single `sql_password`, no per-user permission system); aggregates lack GROUP_CONCAT/window functions (GROUP BY currently collects all rows, shard-side partial aggregation pushdown is a follow-up); LIKE prefix mode only; plain **UNIQUE is cross-shard best-effort** (probe only on the local shard) — use `GLOBAL UNIQUE` for global uniqueness (email-shard placeholder; writing/UPDATE-ing that column inside a txn is a v1 boundary); non-transactional DELETE/UPDATE two-phase and multi-row INSERT are non-atomic (single-shard atomic inside a txn); cross-shard txns best-effort; ORDER BY has no top-k (full sort); schema broadcast is non-atomic (idempotent retry).
-
-### REST facade (HTTP/1.1, 6778, 2026-07-30)
-
-Zero-dependency hand-written HTTP/1.1 (keep-alive, no chunked/TLS/HTTP2), for AI tools / web frontends / monitoring; reads/writes the same data as the other facades.
-
-```bash
-# KV (value: string or number; numbers use the native binary tag, interop with RESP)
-curl -X PUT localhost:6778/v1/kv/user/alice -d '{"value":"hello"}'
-curl localhost:6778/v1/kv/user/alice          # {"value":"hello"}  (404 = not found)
-curl -X DELETE localhost:6778/v1/kv/user/alice # {"deleted":true}
-# SQL (full syntax subset, same as MySQL/PG facades)
-curl -X POST localhost:6778/v1/sql -d '{"query":"SELECT * FROM rt WHERE id = 1", "db":"optional"}'
-# → {"columns":["id","v"],"rows":[[1,"x"]]} | {"affected":n} | 4xx/5xx {"error":"..."}
-# Observability (no auth)
-curl localhost:6778/metrics       # Prometheus text (requests/errors/sql/kv/uptime)
-curl localhost:6778/v1/status     # {"version","uptime_seconds","num_shards","protocols"}
-curl localhost:6778/v1/debug/sql-cache  # worker route-cache stats (auth required)
-```
-
-- **CORS**: `http_cors_origin = "*"` or a specific origin → responses carry Allow-Origin, OPTIONS preflight returns 204 with full headers; empty = none sent.
-- **Auth**: non-empty `http_token` → requires `Authorization: Bearer <token>` except for `/metrics` `/v1/status` (401 otherwise).
-- **Error mapping**: syntax/unknown column/unknown db → 400, duplicate key → 409, engine error → 500; KV not found → 404.
-- Baseline (4 keep-alive conns): KV GET/PUT ~10.4K rps, SQL pk point lookup ~11.3K rps (p50 0.25ms; management/integration surface, use RESP for high throughput).
-- gaps: no chunked (Content-Length only) / no streaming large result sets (SELECT is full JSON) / single worker.
-
-Design philosophy: **unified record encoding + value type tag** is reserved (`TAG_RAW/TAG_I64/TAG_F64/TAG_STR/TAG_DOC`); adding a new protocol needs **no storage-layer change**, just a parser + adapter under `crates/network/src/protocol/<x>/`.
+See [Embedded KV API](./docs/EMBEDDED-KV.md) for dependency setup, table provisioning, async/batched operations, scans, type-aware reads, lifecycle rules, and Windows compatibility; SQL dialect details live in [docs/SQL-FEATURES.md](./docs/SQL-FEATURES.md).
 
 ---
 
 ## Configuration
 
-Full field comments in [`config/nexusdb.toml`](./config/nexusdb.toml). Key sections:
+Full commented template: [`config/nexusdb.toml`](./config/nexusdb.toml).
 
-```toml
+~~~toml
 [server]
 listen_addr = "0.0.0.0:5433"     # Binary protocol
-redis_addr = "0.0.0.0:6379"      # RESP (empty string = disable)
-sql_addr = "0.0.0.0:5434"        # SQL facade MySQL wire (empty = disable)
-sql_worker_count = 1             # ⭐ reference only under shared pool (actual = worker_count); reserved for future per-protocol pools
-pg_addr = "0.0.0.0:5435"         # SQL facade PostgreSQL wire (empty = disable)
-http_addr = "0.0.0.0:6778"       # REST facade (empty = disable)
-worker_count = 2                 # ⭐ global shared worker-pool size: all protocol facades share it; thread count = this value
-http_cors_origin = ""            # CORS Allow-Origin ("*"/specific origin, empty = none)
-http_token = ""                  # REST Bearer token (empty = no auth)
-sql_password = ""                # SQL login password, shared by both facades (empty = no auth; non-empty → PG uses SCRAM-SHA-256)
-redis_password = ""              # AUTH password
-tls_cert = ""                    # ⭐ SQL/PG facade TLS cert PEM path (empty = plaintext; both must be non-empty to enable)
-tls_key = ""                     # ⭐ TLS private key PEM path (PKCS8/PKCS1/SEC1)
-max_key_bytes = 1024             # key cap (protocol-layer check)
-max_value_bytes = 1048576        # value cap (>4KB auto overflow pages)
+redis_addr = "0.0.0.0:6379"      # RESP (empty = disable)
+sql_addr = "0.0.0.0:5434"        # MySQL wire (empty = disable)
+pg_addr = "0.0.0.0:5435"         # PostgreSQL wire (empty = disable)
+http_addr = "0.0.0.0:6778"       # HTTP REST (empty = disable)
+worker_count = 2                 # fixed size when auto=false; floor when auto=true
+sql_password = ""                # shared by MySQL/PG; non-empty → PG SCRAM-SHA-256
+redis_password = ""              # RESP AUTH
+http_token = ""                  # REST Bearer token
+http_cors_origin = ""            # "*" or a specific origin
+tls_cert = ""                    # SQL/PG opt-in TLS
+tls_key = ""
+max_key_bytes = 1024
+max_value_bytes = 1048576        # values > ~4 KB auto overflow
+
+[server.worker_scale]
+auto = true                      # default ON
+min_workers = 0                  # 0 = server.worker_count
+max_workers = 0                  # 0 = min_workers * 4 (cap 1024)
+high_watermark = 64
+low_watermark = 16
+pending_high_watermark = 1024
+scale_up_window_ms = 1000
+scale_down_idle_ms = 30000
+cooldown_ms = 1000
+tick_ms = 200
+adaptive_lb = true
 
 [storage]
 block_root = "./data"
@@ -714,9 +552,9 @@ num_shards = 6                   # cross-shard only hash(key), lock-free
 io_backend = "io_uring"          # "stdfs" | "io_uring"
 chunk_cache_size = 16            # ChunkList LRU capacity
 create_if_missing = true
-default_db = "default"           # startup default db
-default_table = "default"        # startup default table
-precreate_dbs = 0                # pre-create db1..dbN for SELECT n (0 = default db only)
+default_db = "default"
+default_table = "default"
+precreate_dbs = 0                # pre-create db1..dbN for SELECT n
 
 [log]
 level = "info"                   # error|warn|info|debug|trace
@@ -724,146 +562,127 @@ dir = "./logs"                   # empty = stderr only
 buffer_kb = 64
 flush_interval_ms = 500
 stderr = true
-```
+~~~
 
-`max_value_bytes` was raised from 3 KB to **1 MB** by default (1 MiB + 64 B headroom for tag bytes); `max_key_bytes` stays at 1024 B (keys participate in internal-page routing, no overflow).
+> `max_value_bytes` defaults to **1 MB** (1 MiB + 64 B headroom for tag bytes); `max_key_bytes` stays at 1024 B because keys participate in internal-page routing and do not overflow.
 
----
+<details>
+<summary><b>Windows (Beta) — status, build, and gotchas</b></summary>
 
-## Crate Responsibilities
+> Status (2026-08-13): Windows build runs end-to-end with blocking `std::net::TcpListener` + one `std::thread` per connection. Linux continues with io_uring + epoll + coroutine scheduler. Full design and pitfalls: [docs/plans/2026-08-13-windows-portability.md](./docs/plans/2026-08-13-windows-portability.md) + [docs/plans/2026-08-13-windows-iocp.md](./docs/plans/2026-08-13-windows-iocp.md).
 
-Who depends on whom at compile time (arrows point to dependencies):
+- **Works today**: Binary (5433) + RESP2 (6380); RESP commands `PING/AUTH/SELECT/SET/GET/DEL/MGET/MSET/EXISTS/STRLEN/TYPE/INCR/APPEND/SETNX/GETSET`; WAL persistence and crash recovery with the same disk format as Linux; Ctrl-C graceful shutdown; default `stdfs` backend (config `io_uring` auto-corrected).
+- **Not yet on Windows**: MySQL/PostgreSQL/HTTP/TLS facades; IOCP/RIO runtime; io_uring backend; Linux memtier/performance numbers do not apply.
+- **Build / run**:
 
-```mermaid
-flowchart BT
-    main["src/main.rs<br/>server entry"]
-    network["network<br/>5 protocol facades + worker pool"]
-    shard_manager["shard_manager<br/>Router · Inbox · TaskReplyBus"]
-    storage["storage<br/>Pager · MetaCache · NowChunks · GC"]
-    page["page<br/>LCB-Tree pages"]
-    scheduler["scheduler<br/>coroutines + io_uring"]
-    platform["platform<br/>syscalls / fd"]
-    config["config<br/>TOML"]
-    nlog["nlog<br/>async logging"]
-    scanner["nexusdb-scanner<br/>offline CLI"]
-    main --> network
-    main --> config
-    main --> shard_manager
-    main --> storage
-    main --> nlog
-    network --> shard_manager
-    network --> storage
-    network --> scheduler
-    network --> nlog
-    shard_manager --> storage
-    shard_manager --> scheduler
-    shard_manager --> page
-    shard_manager --> nlog
-    storage --> page
-    storage --> scheduler
-    config --> storage
-    config --> platform
-    nlog --> scheduler
-    scanner -.-> page
-```
+~~~bash
+rustup default stable-x86_64-pc-windows-msvc
+git clone https://github.com/Nexus-Aethra/NexusDB.git
+cd NexusDB
+cargo build --release --workspace
+# minimal config with redis_addr = "127.0.0.1:6380", worker_count = 1,
+# sql_addr/pg_addr/http_addr = "", io_backend = "stdfs", num_shards = 2
+./target/release/NexusDB.exe --config config/nexusdb-test.toml
+~~~
 
-| crate | Responsibility | Status |
-|---|---|---|
-| [`crates/scheduler`](./crates/scheduler) | single-thread coroutine scheduler + io_uring bridge (`SchedHandle`/`drive_until_idle`/`drive_blocking`/`io_ops`/`FdPool`/`spawn_on_low`) | ✅ |
-| [`crates/page`](./crates/page) | LCB-Tree pages (leaf/insert/split/delete/checkpoint/prefix compression/`ItemKind` encoding) | ✅ |
-| [`crates/storage`](./crates/storage) | physical persistence layer: `Pager`/`MetaCache` v3 fully flat + dirty window/`NowChunks` array-based/`ChunkList` LRU/`ChunkLiveness` + GC/`overflow` large values/`recover` primary source + tombstone resurrection prevention | ✅ |
-| [`crates/network`](./crates/network) | five-protocol facades (Binary + RESP2 + MySQL/PG wire + HTTP REST) + **global shared worker pool** (thread count = config, not multiplied by protocols; per-worker coroutine Scheduler or epoll) + `KvLimits` + `tls` | ✅ |
-| [`crates/shard_manager`](./crates/shard_manager) | multi-shard controller (`ShardManager`/`Router`/`Inbox`/`TaskReplyBus`) + `latency_probe` + stress bench | ✅ |
-| [`crates/config`](./crates/config) | TOML config loading | ✅ |
-| root `src/main.rs` | server entry: `nexusdb --config config/nexusdb.toml`, graceful shutdown on signal | ✅ |
+- **Gotchas**: avoid local redis-server on 6379 (use 6380); listener `set_nonblocking(true)` is inherited by child sockets from winsock — connection threads must treat `WSAEWOULDBLOCK`/`WSAETIMEDOUT` as backpressure, never close the connection; future IOCP `OverlappedData` needs `#[repr(C)]` with `OVERLAPPED` first.
 
-Active plans, incident reports, and archived implementation records: [docs index](./docs/README.md).
+</details>
 
 ---
 
-## Dev Commands
+## Crate Map & Quality
 
-```bash
-# Full regression (1188+ tests, ~5-8 min)
-cargo test --workspace --no-fail-fast
+| Crate | Responsibility |
+|---|---|
+| [`crates/scheduler`](./crates/scheduler) | single-thread coroutine scheduler + io_uring bridge (`SchedHandle`, `drive_blocking`, `io_ops`, `FdPool`, `spawn_on_low`) |
+| [`crates/page`](./crates/page) | LCB-Tree pages: leaf/insert/split/delete/checkpoint/prefix compression/item encoding |
+| [`crates/storage`](./crates/storage) | `Pager`, flat `MetaCache` + dirty window, `NowChunks`, `ChunkList` LRU, `ChunkLiveness` + GC, overflow pages, recovery, tombstones |
+| [`crates/network`](./crates/network) | five protocol facades, `WorkerManager` autoscaling, dynamic `ReplyBusSet`, `KvLimits`, TLS |
+| [`crates/shard_manager`](./crates/shard_manager) | `ShardManager` / `Router` / `Inbox` / `TaskReplyBus`, latency probe, stress bench |
+| [`crates/config`](./crates/config) | TOML config + `[server.worker_scale]` validation |
+| [`crates/scanner`](./crates/scanner) | offline scanner CLI |
+| [`src/main.rs`](./src/main.rs) | server entry, signal handling, graceful shutdown |
 
-# clippy (0-warning hard constraint)
-cargo clippy --workspace --all-targets
+~~~bash
+# Full regression (1,400+ listed tests; expect 0 failed)
+RUST_MIN_STACK=8388608 cargo test --workspace --no-fail-fast
 
-# release build (required before perf testing)
-cargo build --release
+# Formatting / lints (0-warning hard constraint)
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
 
-# start (production)
+# Release build + run
+cargo build --release --workspace
 RUST_MIN_STACK=8388608 ./target/release/NexusDB --config config/nexusdb.toml
 
-# start + probe (perf tuning, histogram dumped to stderr on SIGTERM)
+# Perf probe: histogram dumped to stderr on SIGTERM
 NLOG_PROBE=1 ./target/release/NexusDB --config config/nexusdb.toml
 
-# single-crate test (fast dev iteration)
+# Focused dev iteration
 cargo test -p storage --lib
 cargo test -p shard_manager --lib
+cargo test -p network --test worker_autoscaling
+~~~
 
-# single test case (debugging)
-cargo test -p storage --test recover_tests -- --exact some_test_name
-
-# large-value e2e (RESP)
-redis-cli -p 6379 -x SET bigkey < /dev/urandom   # 1024B..1MB auto overflow
-redis-cli -p 6379 GET bigkey                     # byte-identical
-```
-
-Debugging tips and gotchas: [docs/AGENTS.md](./docs/AGENTS.md).
+Design highlights: modularized source tree, every source file roughly ≤1250 lines; large-data SQL e2e suite (`sql_bigdata.rs`) exercises 20K-row COUNT/filter/aggregation/GROUP BY/pagination/JOIN/UPDATE/DELETE and reconnect durability.
 
 ---
 
-## Troubleshooting
+## Troubleshooting & Boundaries
 
 | Symptom | Likely cause / action |
 |---|---|
-| startup `permission denied` / `disk full` | `block_root` path permission / disk space; check [config/nexusdb.toml](./config/nexusdb.toml) `[storage].block_root` |
-| startup hangs at io_uring init | container/sandbox without io_uring support; set `io_backend = "stdfs"` to work around |
-| `RST_STREAM` tail-latency spikes | network-layer TCP_NODELAY caveats; see [docs/AGENTS.md](./docs/AGENTS.md) |
-| p99 spikes to ms level | usually disk fsync queuing; switch to NVMe / use `NLOG_PROBE=1` for a probe comparison |
-| large-value GET returns `ERR ... value too long` | payload exceeds `max_value_bytes` (default 1 MB); check [config/nexusdb.toml](./config/nexusdb.toml) or the client→server path |
-| p99 jumps from 3 ms to 6 ms | usually in-flight 8 cap degrading to sync writes; lower `[storage].num_shards` or upgrade SSD |
-| data not found | multi-db switching: confirm the db name used on SET (`SELECT dbname`); the default db is always valid |
+| startup `permission denied` / `disk full` | check `[storage].block_root` permissions / disk space |
+| startup hangs at io_uring init | container/sandbox without io_uring support; set `io_backend = "stdfs"` |
+| `RST_STREAM` tail-latency spikes | TCP_NODELAY / network caveats; see [docs/AGENTS.md](./docs/AGENTS.md) |
+| p99 spikes to ms level | usually disk fsync queuing; use NVMe and compare with `NLOG_PROBE=1` |
+| large-value GET returns `ERR ... value too long` | payload exceeds `max_value_bytes` (default 1 MB) |
+| data not found | multi-db: confirm the db used at SET (`SELECT dbname`); the default db is always valid |
 
-### Known gaps (recorded in DESIGN/AGENTS)
+<details>
+<summary><b>Known gaps and debug probes</b></summary>
+
+### Known gaps
 
 - **vpid reclamation**: vpids are not reclaimed; under heavy-delete workloads `Vec<PidLocation>` grows to the max vpid.
-- **per-db per-mate**: currently all dbs share one mate file (off = `vpid*8`); can be split for multi-db + large-vpid scenarios.
-- **PG / MySQL / MongoDB protocols**: DESIGN §10 roadmap; unified record encoding and value tag are ready (MySQL/PG delivered).
+- **per-db per-mate**: currently all dbs share one mate file; can be split for many dbs + large vpid.
+- **PG / MySQL / MongoDB protocols**: DESIGN `10 roadmap; MySQL/PG delivered, MongoDB pending unified record encoding adapter.
 - **Range scan / cursor**: dependency for List/ZSet/Stream, planned next.
-- **Transaction / MVCC**: the single-thread Pager is naturally serial with no concurrency, not urgent now.
+- **Transaction / MVCC**: single-thread Pager is naturally serial; no urgent need for MVCC today.
 
 ### Debug probes
 
-Start with `NLOG_PROBE=1` → on SIGTERM, a 16-bucket histogram is dumped to stderr:
+Start with `NLOG_PROBE=1`; on SIGTERM a 16-bucket histogram is dumped to stderr:
 
-- `flush_coroutine_total_ns` — total time of a single flush coroutine (write + fsync)
+- `flush_coroutine_total_ns` — total time of one flush coroutine (write + fsync)
 - `drive_async_flush_round_ns` / `drive_until_idle_ns` — shard event-loop stages
 - `block_on_io_ns` / `poll_wait_ns` — sync wait / poll wakeup
-- `backpressure_sync_write_ns` — backpressure-degraded sync write (≈ 0 means not triggered)
+- `backpressure_sync_write_ns` — backpressure-degraded sync write (≈0 = not triggered)
 - `in_flight_peak` — async flush depth peak
+
+</details>
 
 ---
 
 ## Documentation Index
 
-| Reader | Doc |
+| Reader | Document |
 |---|---|
-| Evaluation / day one | this README (+ [docs/GUIDE.md](./docs/GUIDE.md) usage guide) |
+| Evaluation / day one | this README + [docs/GUIDE.md](./docs/GUIDE.md) usage guide |
 | In-process Rust KV use | [docs/EMBEDDED-KV.md](./docs/EMBEDDED-KV.md) |
-| Architecture | [docs/DESIGN.md](./docs/DESIGN.md) (10 sections) |
+| Architecture (10 sections) | [docs/DESIGN.md](./docs/DESIGN.md) |
+| SQL dialect authority | [docs/SQL-FEATURES.md](./docs/SQL-FEATURES.md) |
 | Development handoff (progress / gotchas / TODO) | [docs/AGENTS.md](./docs/AGENTS.md) |
-| Fix history (F1-F…) | [docs/CHANGELOG.md](./docs/CHANGELOG.md) |
-| Audit remediation status (2026-10-16 report; 93 items fixed, 0 remaining) | [docs/CODE-AUDIT-REPORT-2026-10-16.md](./docs/CODE-AUDIT-REPORT-2026-10-16.md) |
-| Active plans, incident reports, and historical records | [docs index](./docs/README.md) |
+| Fix history (F1–F…) | [docs/CHANGELOG.md](./docs/CHANGELOG.md) |
+| Audit remediation status | [docs/CODE-AUDIT-REPORT-2026-10-16.md](./docs/CODE-AUDIT-REPORT-2026-10-16.md) |
+| Active plans, incident reports, archive | [docs index](./docs/README.md) |
 | Bug root-cause investigation example | [`docs/bug-report-btree-split-routing.md`](./docs/bug-report-btree-split-routing.md) |
 
 ---
 
 ## License
 
-NexusDB source is under [LICENSE](./LICENSE) (see repo root).
+NexusDB source is licensed under the **Apache License 2.0** — see [LICENSE](./LICENSE).
 
 Acknowledgments: the protocol layer draws on [monoio](https://github.com/bytedance/monoio) / `tokio`'s io_uring experimental branch; performance baselines reference [memtier_benchmark](https://github.com/RedisLabs/memtier_benchmark).

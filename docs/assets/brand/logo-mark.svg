@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="mt">
+  <title id="mt">NexusDB mark</title>
+  <defs>
+    <mask id="mA" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <rect width="512" height="512" fill="#fff"/>
+      <rect x="159" y="267" width="108" height="64" fill="#000"/>
+    </mask>
+    <mask id="mB" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <rect width="512" height="512" fill="#fff"/>
+      <rect x="267" y="159" width="64" height="108" fill="#000"/>
+    </mask>
+  </defs>
+  <g mask="url(#mA)">
+    <rect x="127" y="127" width="172" height="172" rx="48" fill="none" stroke="#c9c0b4" stroke-width="64"/>
+  </g>
+  <g mask="url(#mB)">
+    <rect x="213" y="213" width="172" height="172" rx="48" fill="none" stroke="#ff6a3d" stroke-width="64"/>
+  </g>
+</svg>
