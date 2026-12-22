@@ -674,6 +674,24 @@ fn main() {
         cfg.storage.io_backend = "stdfs".to_string();
     }
 
+    // 1.5 登记进程级路由配置 (与 Linux 相同; 否则 affinity/legacy 在 Windows 被静默忽略).
+    {
+        let policy = shard_manager::RoutingPolicy::parse(&cfg.storage.routing)
+            .expect("validated storage.routing");
+        let algorithm = shard_manager::HashAlgorithm::parse(&cfg.storage.hash_algorithm)
+            .expect("validated storage.hash_algorithm");
+        let routing = shard_manager::RoutingConfig {
+            algorithm,
+            policy,
+            domain_depth: cfg.storage.routing_domain_depth,
+            separator: cfg.storage.routing_separator,
+        };
+        if let Err(e) = shard_manager::set_active_routing(routing) {
+            eprintln!("[nexusdb] routing config rejected: {e}");
+            std::process::exit(1);
+        }
+    }
+
     // 2. 启动 ShardManager (io_backend = "stdfs" 走 std fs, 不依赖 io_uring)
     let io_backend = cfg.storage.io_backend().expect("validated backend");
     let total_workers = cfg.server.worker_count.max(1);

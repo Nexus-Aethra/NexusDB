@@ -136,6 +136,74 @@ fn delete_advances_epoch() {
 }
 
 #[test]
+fn table_put_many_advances_epoch_per_item() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut engine = open_engine(tmp.path());
+    let before = engine.commit_epoch();
+    let pairs = vec![
+        (b"a".to_vec(), b"1".to_vec()),
+        (b"b".to_vec(), b"2".to_vec()),
+        (b"c".to_vec(), b"3".to_vec()),
+    ];
+    block_on(engine.table_put_many("default", "default", &pairs)).expect("mset");
+    assert_eq!(engine.commit_epoch().get(), before.get() + 3);
+}
+
+#[test]
+fn empty_batch_does_not_advance_epoch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut engine = open_engine(tmp.path());
+    let before = engine.commit_epoch();
+    block_on(engine.table_put_many("default", "default", &[])).expect("empty mset");
+    assert_eq!(engine.commit_epoch(), before);
+}
+
+#[test]
+fn ddl_changes_advance_epoch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut engine = open_engine(tmp.path());
+    let before = engine.commit_epoch();
+    block_on(engine.create_db("db2")).expect("create db");
+    assert_eq!(engine.commit_epoch().get(), before.get() + 1);
+    let before = engine.commit_epoch();
+    block_on(engine.create_table("db2", "t")).expect("create table");
+    assert_eq!(engine.commit_epoch().get(), before.get() + 1);
+    let before = engine.commit_epoch();
+    block_on(engine.drop_table("db2", "t")).expect("drop table");
+    assert_eq!(engine.commit_epoch().get(), before.get() + 1);
+    let before = engine.commit_epoch();
+    block_on(engine.drop_db("db2")).expect("drop db");
+    assert_eq!(engine.commit_epoch().get(), before.get() + 1);
+}
+
+#[test]
+fn segment_transaction_advances_epoch_per_operation() {
+    use storage::segment_txn::TxnWriteOp;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut engine = open_engine(tmp.path());
+    let before = engine.commit_epoch();
+    let ops = vec![
+        TxnWriteOp::Put {
+            db: "default".into(),
+            table: "default".into(),
+            key: b"tx-a".to_vec(),
+            value: b"1".to_vec(),
+        },
+        TxnWriteOp::Put {
+            db: "default".into(),
+            table: "default".into(),
+            key: b"tx-b".to_vec(),
+            value: b"2".to_vec(),
+        },
+    ];
+    let n = block_on(engine.apply_segment_txn(&ops))
+        .expect("txn")
+        .unwrap();
+    assert_eq!(n, 2);
+    assert_eq!(engine.commit_epoch().get(), before.get() + 2);
+}
+
+#[test]
 fn token_reports_its_epoch() {
     let tmp = tempfile::tempdir().unwrap();
     let mut engine = open_engine(tmp.path());

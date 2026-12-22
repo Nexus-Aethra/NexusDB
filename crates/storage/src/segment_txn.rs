@@ -839,6 +839,7 @@ impl StorageEngine {
                 pager,
                 segment_backends,
                 registry,
+                commit_epoch,
                 ..
             } = self;
             let backend = segment_backends.get_mut(&db).unwrap();
@@ -869,6 +870,9 @@ impl StorageEngine {
                         backend.handles.tombstone(*data_id, *loc, *seq)?;
                     }
                 }
+                // 每个成功发布的操作都是一次逻辑变更. 逐 op 推进可覆盖部分失败,
+                // 避免事务后段失败时前段已发布但快照仍判稳定.
+                commit_epoch.advance();
             }
             if changed {
                 let db_handle = registry.open_db(&db)?;

@@ -65,7 +65,7 @@
 
 | 模式 | 行为 | 用途 |
 |---|---|---|
-| `hash`（默认） | `(db, table, key)` 全量哈希 | 点查均匀分布，与历史行为一致 |
+| `hash`（默认） | `(db, table, key)` 全量哈希 | 点查均匀分布；默认算法已改为 FNV-1a64，旧数据目录需显式 legacy |
 | `affinity` | 按 key 的**域前缀**选 shard | 同域邻接共位，递归负载前提 |
 
 域 = key 的前 `domain_depth` 个分隔段。`depth=2` 时 `person:1000:name` 与 `person:1000:age` 同域。
@@ -87,6 +87,8 @@ num_shards=4
 
 任一字段（算法 / 模式 / 域深度 / 分隔符 / shard 数）与既有标记不一致时，**拒绝启动**并给出可操作错误，而不是让旧数据变成孤儿。旧版标记缺少 `hash=` 行时按 `legacy-siphash13` 解释，保证老数据目录仍可读取。
 
+Legacy 兼容边界：旧实现在 32 位平台上是先 `finish() as usize` 再取模，而当前 legacy 路径全程使用 `u64`。两者在 64 位平台等价，但 32 位旧数据目录需要固定旧 SipHash-1-3 实现或离线迁移；标准库 `DefaultHasher` 本身也不保证跨 Rust 版本稳定。
+
 **完成度审计发现并修复的严重缺陷**：旧版本的数据目录没有 `route.mode`，但其中已有 `shard_N/` 数据。初版守卫会把这种目录当成全新目录，静默写入 `hash=fnv1a64`；可磁盘上的行实际是按旧 SipHash 路由写入的，于是所有既有数据立即变成孤儿且没有任何告警——这正是守卫本应防止的故障。
 
 修复后明确区分两种情况：
@@ -107,7 +109,7 @@ num_shards=4
 - `route_active()` —— worker 侧统一入口
 - `route_with(cfg, ...)` —— 服务端显式入口
 
-未登记时等价于 `hash` + FNV，默认行为不变。
+未登记时等价于 `hash` + FNV。注意：FNV 与旧 `DefaultHasher` 的路由结果不同，因此旧版本数据目录必须显式使用 `legacy-siphash13`，否则守卫会拒绝启动。
 
 ### 3.6 配置项
 
@@ -133,14 +135,18 @@ routing_separator = 58         # ':' 的字节值
 
 | 组件 | 说明 |
 |---|---|
-| `CommitEpoch` | 单调递增计数，每次物理写入 +1 |
+| `CommitEpoch` | 单调递增计数，每次逻辑变更 +1 |
 | `SnapshotToken` | 取某一时刻代际的轻量句柄 |
 | `SnapshotStatus` | `Stable` / `Stale { token_epoch, current_epoch }` |
 
-**代际推进点**（两个物理汇聚点，覆盖全部写入路径）：
+**代际推进点**（覆盖单条、批量、事务和 DDL 逻辑变更）：
 
 - `put_physical_impl`（`engine_io.rs`）—— String / 复合结构 / SQL 行 / 索引行都经此
+- `put_physical_many` / `table_put_many`（`engine_io.rs`）—— 每条成功发布的记录推进一次
 - `delete_physical`（`engine_io.rs`）—— 仅当真正删掉行（`existed`）才推进
+- `apply_segment_txn`（`segment_txn.rs`）—— 每个成功发布的操作推进一次
+- `create_db` / `create_table` / `drop_db` / `drop_table`（`engine.rs`）—— 成功变更后推进
+- 代际推进位于逻辑变更点，而不是 WAL/root 回写之后，避免“已变更但返回失败”的漏报
 
 **语义边界（已写死）**：
 

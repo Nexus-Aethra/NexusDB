@@ -15,6 +15,7 @@
 //! 数据根目录下写 `route.mode`, 内容是稳定文本:
 //! ```text
 //! v1
+//! hash=fnv1a64
 //! policy=affinity
 //! domain_depth=2
 //! separator=58
@@ -122,27 +123,42 @@ impl RouteIdentity {
             let v = v.trim();
             match k.trim() {
                 "hash" => {
+                    if algorithm.is_some() {
+                        return Err("duplicate field hash".to_string());
+                    }
                     algorithm =
                         Some(HashAlgorithm::parse(v).ok_or_else(|| format!("unknown hash {v:?}"))?);
                 }
                 "policy" => {
+                    if policy.is_some() {
+                        return Err("duplicate field policy".to_string());
+                    }
                     policy = Some(
                         RoutingPolicy::parse(v).ok_or_else(|| format!("unknown policy {v:?}"))?,
                     );
                 }
                 "domain_depth" => {
+                    if domain_depth.is_some() {
+                        return Err("duplicate field domain_depth".to_string());
+                    }
                     domain_depth = Some(
                         v.parse::<u8>()
                             .map_err(|e| format!("domain_depth {v:?}: {e}"))?,
                     );
                 }
                 "separator" => {
+                    if separator.is_some() {
+                        return Err("duplicate field separator".to_string());
+                    }
                     separator = Some(
                         v.parse::<u8>()
                             .map_err(|e| format!("separator {v:?}: {e}"))?,
                     );
                 }
                 "num_shards" => {
+                    if num_shards.is_some() {
+                        return Err("duplicate field num_shards".to_string());
+                    }
                     num_shards = Some(
                         v.parse::<usize>()
                             .map_err(|e| format!("num_shards {v:?}: {e}"))?,
@@ -173,16 +189,20 @@ impl RouteIdentity {
 ///
 /// 按现有布局, 每个 shard 一个 `shard_{N}/` 子目录. 只要出现任意一个,
 /// 就说明这个目录已被写入过数据, 不能当作全新目录处理.
-fn has_existing_shard_data(block_root: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(block_root) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.starts_with("shard_"))
-    })
+fn has_existing_shard_data(block_root: &Path) -> Result<bool, RouteGuardError> {
+    match std::fs::read_dir(block_root) {
+        Ok(entries) => Ok(entries.flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("shard_"))
+        })),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(RouteGuardError::Io {
+            path: block_root.display().to_string(),
+            reason: e.to_string(),
+        }),
+    }
 }
 
 /// 写入标记文件 (含目录创建).
@@ -195,10 +215,36 @@ fn write_marker(
         path: block_root.display().to_string(),
         reason: e.to_string(),
     })?;
-    std::fs::write(path, identity.to_file_text()).map_err(|e| RouteGuardError::Io {
-        path: path.display().to_string(),
-        reason: e.to_string(),
-    })
+    let tmp = block_root.join(format!(".route.mode.{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let write_result = (|| {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)
+            .map_err(|e| RouteGuardError::Io {
+                path: tmp.display().to_string(),
+                reason: e.to_string(),
+            })?;
+        file.write_all(identity.to_file_text().as_bytes())
+            .map_err(|e| RouteGuardError::Io {
+                path: tmp.display().to_string(),
+                reason: e.to_string(),
+            })?;
+        file.sync_all().map_err(|e| RouteGuardError::Io {
+            path: tmp.display().to_string(),
+            reason: e.to_string(),
+        })?;
+        std::fs::rename(&tmp, path).map_err(|e| RouteGuardError::Io {
+            path: path.display().to_string(),
+            reason: e.to_string(),
+        })
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_result
 }
 
 /// 校验 (或首次写入) 数据目录的路由身份.
@@ -242,19 +288,24 @@ pub fn guard_route_identity(
             // 若把第 2 种也当成全新目录写入当前算法, 磁盘上的行仍按旧算法分布,
             // 而新路由指向别处 —— **所有既有数据立即变成孤儿且没有任何告警**.
             // 这正是本守卫要防止的故障, 因此这里必须显式拒绝.
-            if !create {
-                return Ok(());
-            }
-            if has_existing_shard_data(block_root) {
+            // create 只控制"是否允许建目录/写标记", 不能绕过旧数据检测.
+            // 否则 create_if_missing=false 会让旧目录静默按新算法启动.
+            let has_data = has_existing_shard_data(block_root)?;
+            if has_data {
                 // 旧目录: 只有显式声明 legacy 算法才放行
                 if identity.config.algorithm == HashAlgorithm::LegacySipHash13 {
-                    write_marker(block_root, &path, identity)?;
+                    if create {
+                        write_marker(block_root, &path, identity)?;
+                    }
                     return Ok(());
                 }
                 return Err(RouteGuardError::LegacyDirectory {
                     path: block_root.display().to_string(),
                     current: identity.describe(),
                 });
+            }
+            if !create {
+                return Ok(());
             }
             write_marker(block_root, &path, identity)
         }
@@ -409,6 +460,18 @@ mod tests {
     }
 
     #[test]
+    fn legacy_directory_is_rejected_even_when_create_is_false() {
+        // create_if_missing=false 不能绕过旧数据目录保护.
+        let dir = tmpdir("legacy-nocreate");
+        std::fs::create_dir_all(dir.join("shard_0")).unwrap();
+        let err = guard_route_identity(&dir, RouteIdentity::new(RoutingConfig::hash(), 2), false)
+            .expect_err("只读打开旧目录也必须拒绝新算法");
+        assert!(matches!(err, RouteGuardError::LegacyDirectory { .. }));
+        assert!(!dir.join(ROUTE_MODE_FILE).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn legacy_directory_is_accepted_with_legacy_algorithm() {
         // 显式声明 legacy 算法时应放行, 并写入标记.
         let dir = tmpdir("legacy-ok");
@@ -430,6 +493,13 @@ mod tests {
         let text = std::fs::read_to_string(dir.join(ROUTE_MODE_FILE)).unwrap();
         assert!(text.contains("hash=fnv1a64"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_marker_fields_are_rejected() {
+        let text = "v1\nhash=fnv1a64\nhash=legacy-siphash13\npolicy=hash\ndomain_depth=2\nseparator=58\nnum_shards=6\n";
+        let err = RouteIdentity::parse(text).expect_err("重复字段必须报错");
+        assert!(err.contains("duplicate field hash"), "{err}");
     }
 
     #[test]

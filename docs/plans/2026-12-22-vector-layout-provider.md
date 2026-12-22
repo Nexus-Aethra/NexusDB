@@ -484,8 +484,8 @@ segment 记录头 64 B：
 
 当前 NexusDB release：
 
-- 文件大小：8.5 MiB。
-- 文本段：约 7.0 MiB。
+- 文件大小：约 8.5 MiB。
+- 默认 release 的 `size` total：约 6.8 MiB；`.text`：约 5.3 MiB。
 
 本地最小原型实测（`rustc -O -C target-cpu=native -C strip=symbols`）：
 

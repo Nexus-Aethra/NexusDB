@@ -780,7 +780,9 @@ impl StorageEngine {
     ) -> Result<(), RegistryError> {
         self.registry
             .create_db_with_page_size(&mut self.pager, name, page_size)
-            .await
+            .await?;
+        self.commit_epoch.advance();
+        Ok(())
     }
 
     /// Immutable page size recorded for a db.
@@ -792,6 +794,7 @@ impl StorageEngine {
     pub async fn drop_db(&mut self, name: &str) -> Result<(), RegistryError> {
         self.checkpoint_wal_before_handle_reuse().await?;
         self.registry.drop_db(&mut self.pager, name).await?;
+        self.commit_epoch.advance();
         // Persist db metadata deletion before removing segment/handle state.
         self.flush().await.map_err(RegistryError::Io)?;
         self.drop_segment_db_cleanup(name);
@@ -877,9 +880,11 @@ impl StorageEngine {
             )));
         }
         let db_handle = self.registry.open_db(db)?;
-        db_handle
+        let root = db_handle
             .create_table_segment(&mut self.pager, table, page_size)
-            .await
+            .await?;
+        self.commit_epoch.advance();
+        Ok(root)
     }
 
     /// 删除指定 db 中的一张表.
@@ -891,6 +896,9 @@ impl StorageEngine {
             .map(|entry| entry.root_vpid);
         let db_handle = self.registry.open_db(db)?;
         let dropped = db_handle.drop_table(&mut self.pager, table).await?;
+        if dropped {
+            self.commit_epoch.advance();
+        }
         // Directory deletion must be durable before handles can be recycled.
         self.flush().await.map_err(RegistryError::Io)?;
         if dropped && let Some(root) = root {

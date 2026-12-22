@@ -99,6 +99,9 @@ impl StorageEngine {
         let res =
             crate::segment_table::seg_table_put(pager, table_vpid, backend, pkey, value, false)
                 .await?;
+        // 逻辑变更在 segment put 成功时已经发生. 即使后续 WAL/root 回写失败,
+        // 可见状态也可能已改变, 因此代际必须在这里推进, 不能等到函数末尾.
+        self.commit_epoch.advance();
         let btree_ns = btree_start
             .map(|start| start.elapsed().as_nanos() as u64)
             .unwrap_or(0);
@@ -135,10 +138,6 @@ impl StorageEngine {
                 pager: Default::default(),
             });
         }
-        // ⭐ 推理地基 P1: 物理写入成功 → 推进提交代际.
-        // 这是所有写入的汇聚点 (String / 复合结构 / SQL 行 / 索引行都经此),
-        // 因此在这里 +1 即可覆盖全部写入路径, 无需逐 op 埋点.
-        self.commit_epoch.advance();
         Ok(res.existed)
     }
 
@@ -219,6 +218,7 @@ impl StorageEngine {
             segment_backends,
             wal,
             registry,
+            commit_epoch,
             ..
         } = self;
         let backend = segment_backends.get_mut(db).unwrap();
@@ -229,6 +229,7 @@ impl StorageEngine {
             let res =
                 crate::segment_table::seg_table_put(pager, cur_root, backend, pkey, value, false)
                     .await?;
+            commit_epoch.advance();
             wal_records.push((res.data_id, res.seq));
             if let Some(nr) = res.new_root {
                 cur_root = nr;
@@ -278,6 +279,10 @@ impl StorageEngine {
         let res =
             crate::segment_table::seg_table_delete(pager, entry.root_vpid, backend, pkey).await?;
         let existed = res.is_some();
+        // 删除记录一旦发布, 可见状态已经改变; 先推进代际, 再写 WAL.
+        if existed {
+            self.commit_epoch.advance();
+        }
         if let (Some((data_id, seq)), Some(w)) = (res, wal.as_mut()) {
             w.append_del_v2(db, table, pkey, data_id, 0, seq)?;
         }
@@ -293,12 +298,6 @@ impl StorageEngine {
                 .get_mut(&(db.to_string(), table.to_string()))
         {
             *c = c.saturating_sub(1);
-        }
-        // ⭐ 推理地基 P1: 删除也是视图变更 → 推进提交代际.
-        // 只有真正删掉行才算变更 (existed), 空删不推进 —— 否则重复 DEL 会让
-        // 推导反复判定"视图已变", 永远无法收敛.
-        if existed {
-            self.commit_epoch.advance();
         }
         Ok(existed)
     }
@@ -402,6 +401,7 @@ impl StorageEngine {
             wal,
             registry,
             row_counts,
+            commit_epoch,
             ..
         } = self;
         let backend = segment_backends.get_mut(db).unwrap();
@@ -412,6 +412,7 @@ impl StorageEngine {
             let res =
                 crate::segment_table::seg_table_put(pager, cur_root, backend, pkey, value, false)
                     .await?;
+            commit_epoch.advance();
             wal_records.push((res.data_id, res.seq));
             if let Some(nr) = res.new_root {
                 cur_root = nr;

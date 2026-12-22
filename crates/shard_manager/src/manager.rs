@@ -825,7 +825,7 @@ impl ShardManager {
     /// 广播 `CommitEpoch` 到每个 shard, 取各 shard 代际的**逐 shard 明细**与
     /// 集群令牌. 推理在集群视图上迭代时:
     /// 1. 开始前取一次 `ClusterSnapshot`
-    /// 2. 迭代结束后再取一次, 用 `ClusterSnapshot::covers` 判定是否稳定
+    /// 2. 迭代结束后再取一次, 用 `ClusterSnapshot::is_stable_until` 判定是否稳定
     ///
     /// **为什么取逐 shard 明细而不是单个全局数**: 各 shard 代际独立推进,
     /// 只记最大值无法判断"某个 shard 在迭代期间是否变过". 逐 shard 明细
@@ -1659,7 +1659,9 @@ impl ShardManager {
     /// 路由: 用 db name + table + key hash.
     /// ⭐ 审计 P2 (2026-10-17): 委托 `router::route_hash` (唯一实现, 防三处漂移).
     fn route_db_table_key(&self, db: &str, table: &str, key: &[u8]) -> ShardId {
-        crate::router::route_hash(db, table, key, self.num_shards)
+        // 必须与 worker 使用同一份生效路由配置. 旧实现这里硬编码 FNV,
+        // 导致 affinity/legacy 下 ShardManager API 与 worker 把同一 key 发到不同 shard.
+        self.router.route(db, table, key)
     }
 
     /// 关闭所有 shard 线程, 干净退出.
