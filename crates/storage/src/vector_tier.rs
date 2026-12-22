@@ -1,13 +1,11 @@
 //! Tiered vector lookup and asynchronous extent reads.
 //!
-//! `VectorArena` remains the canonical NVMe owner. The two narrow traits at
-//! the top of this file are the integration boundary: the arena implements
-//! `VectorDirectory` for manifest lookup and `VectorArenaReader` by delegating
-//! to its synchronous extent reader. Cache misses run that synchronous reader
-//! on a worker thread, never on the calling shard thread.
+//! The two narrow traits at the top of this file are the integration boundary:
+//! callers implement `VectorDirectory` for metadata lookup and
+//! `VectorArenaReader` for synchronous extent reads. Cache misses run that
+//! synchronous reader on a worker thread, never on the calling shard thread.
 
 use std::collections::HashSet;
-use std::fs::File;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -16,9 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 
-use crate::file_at::FileAt;
 use crate::vector::{ArenaLocation, VectorRef};
-use crate::vector_arena::VectorArena;
 use crate::vector_cache::{
     BufferDescriptor, BufferHandle, BufferTier, ChunkId, CommitEpoch, ExtentId, HostVectorCache,
     PinGuard, PlacementPolicy, TierError, VectorBudget, VectorObjectKind, VectorPressure,
@@ -45,53 +41,7 @@ pub trait VectorDirectory {
     }
 }
 
-impl VectorDirectory for VectorArena {
-    fn locate(&self, vector: VectorRef) -> Result<ArenaLocation, TierError> {
-        let location = self
-            .locate(vector.vector_id)
-            .map_err(|error| TierError::Directory(error.to_string()))?;
-        if location.generation != vector.generation {
-            return Err(TierError::StaleGeneration {
-                chunk: location.extent_id,
-                expected: location.generation,
-                actual: vector.generation,
-            });
-        }
-        Ok(location)
-    }
-
-    fn epoch(&self, _vector: VectorRef) -> Option<CommitEpoch> {
-        Some(self.manifest().epoch)
-    }
-
-    fn extent_len(&self, extent_id: ExtentId) -> Option<u64> {
-        Some(self.manifest().extents.get(&extent_id)?.len)
-    }
-
-    fn cache_namespace(&self) -> u64 {
-        self.incarnation()
-    }
-}
-
-impl VectorDirectory for Arc<VectorArena> {
-    fn locate(&self, vector: VectorRef) -> Result<ArenaLocation, TierError> {
-        <VectorArena as VectorDirectory>::locate(&**self, vector)
-    }
-
-    fn epoch(&self, vector: VectorRef) -> Option<CommitEpoch> {
-        <VectorArena as VectorDirectory>::epoch(&**self, vector)
-    }
-
-    fn extent_len(&self, extent_id: ExtentId) -> Option<u64> {
-        <VectorArena as VectorDirectory>::extent_len(&**self, extent_id)
-    }
-
-    fn cache_namespace(&self) -> u64 {
-        <VectorArena as VectorDirectory>::cache_namespace(&**self)
-    }
-}
-
-/// Adapter for `VectorArena::read_extent_sync`. Keeping this method synchronous
+/// Adapter trait for synchronous extent reads. Keeping this method synchronous
 /// makes the IO boundary explicit; `ShardVectorStore` moves it off-shard.
 pub trait VectorArenaReader: Send + Sync + 'static {
     fn read_extent_sync(&self, extent_id: ExtentId, offset: u64, len: usize)
@@ -106,36 +56,6 @@ impl<R: VectorArenaReader + ?Sized> VectorArenaReader for Arc<R> {
         len: usize,
     ) -> io::Result<Vec<u8>> {
         (**self).read_extent_sync(extent_id, offset, len)
-    }
-}
-
-impl VectorArenaReader for VectorArena {
-    fn read_extent_sync(
-        &self,
-        extent_id: ExtentId,
-        offset: u64,
-        len: usize,
-    ) -> io::Result<Vec<u8>> {
-        let len_u64 = u64::try_from(len)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "extent length overflow"))?;
-        let end = offset
-            .checked_add(len_u64)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "extent range overflow"))?;
-        let extent =
-            self.manifest().extents.get(&extent_id).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "extent is not in manifest")
-            })?;
-        if end > extent.len {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "extent range exceeds committed prefix",
-            ));
-        }
-
-        let file = File::open(self.extent_path(extent_id))?;
-        let mut bytes = vec![0u8; len];
-        file.read_exact_at(&mut bytes, offset)?;
-        Ok(bytes)
     }
 }
 

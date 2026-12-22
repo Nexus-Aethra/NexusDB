@@ -150,11 +150,14 @@ impl PageReport {
             match page_type {
                 PageType::Leaf => Some(dump::dump_leaf_page(bytes)),
                 PageType::Internal => Some(dump::dump_internal_page(bytes)),
-                // PR1: Meta / Overflow variants reuse Leaf's printer as a
-                // best-effort default; proper decoders arrive in PR2.
-                PageType::Meta | PageType::Overflow | PageType::OverflowIndex => {
-                    Some(dump::dump_leaf_page(bytes))
-                }
+                // PR1: Meta / Overflow / Vector metadata variants reuse Leaf's
+                // printer as a best-effort default; proper decoders arrive later.
+                PageType::Meta
+                | PageType::Overflow
+                | PageType::OverflowIndex
+                | PageType::VectorMeta
+                | PageType::VectorBlock
+                | PageType::VectorExtent => Some(dump::dump_leaf_page(bytes)),
             }
         };
 

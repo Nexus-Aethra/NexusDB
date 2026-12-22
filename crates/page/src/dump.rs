@@ -87,6 +87,9 @@ fn dump_header(ctx: &mut DumpCtx<'_>) {
             PageType::Leaf => "Leaf",
             PageType::Overflow => "Overflow",
             PageType::OverflowIndex => "OverflowIndex",
+            PageType::VectorMeta => "VectorMeta",
+            PageType::VectorBlock => "VectorBlock",
+            PageType::VectorExtent => "VectorExtent",
         },
         pt_byte
     );

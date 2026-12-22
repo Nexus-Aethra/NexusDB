@@ -124,7 +124,7 @@ pub(crate) fn encode_vector_ref(vector_ref: VectorRef) -> [u8; VECTOR_REF_VALUE_
 }
 
 fn require_vector_arena(format: TableFormat) -> Result<(), SegmentError> {
-    if format == TableFormat::VectorArena {
+    if matches!(format, TableFormat::Vector { .. }) {
         Ok(())
     } else {
         Err(SegmentError::UnsupportedTableFormat { actual: format })

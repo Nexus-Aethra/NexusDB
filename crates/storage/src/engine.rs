@@ -201,6 +201,11 @@ pub struct StorageEngine {
     /// 只用于「单次推导过程内」判定数据是否变动 —— 推理需要在稳定视图上
     /// 迭代到不动点, 否则结论不可复现. 进程内计数, 不持久化, 不跨重启比较.
     pub(crate) commit_epoch: crate::snapshot::CommitEpoch,
+    /// Loaded single-layer vector tables keyed by (db, table).
+    pub(crate) vector_tables:
+        std::collections::HashMap<(String, String), crate::vector_table::VectorTable>,
+    /// Global bump allocator for contiguous vector extents inside .block files.
+    pub(crate) extent_allocator: crate::extent::ExtentAllocator,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -434,6 +439,8 @@ impl StorageEngine {
                 StorageError::Io(std::io::Error::other(format!("DbRegistry::load: {}", e)))
             })?;
 
+        let extent_allocator = crate::extent::ExtentAllocator::open(&pager_for_registry.block_dir)
+            .map_err(StorageError::Io)?;
         let mut engine = Self {
             pager: pager_for_registry,
             registry,
@@ -459,6 +466,8 @@ impl StorageEngine {
             put_trace_enabled: std::env::var("NLOG_PROBE").is_ok_and(|value| value == "1"),
             last_put_trace: None,
             commit_epoch: crate::snapshot::CommitEpoch::ZERO,
+            vector_tables: std::collections::HashMap::new(),
+            extent_allocator,
         };
         // ⭐ M3-1b: 加载持久化统计 (缺失/损坏 → 空统计, 无碍)
         engine.load_stats();
@@ -480,6 +489,7 @@ impl StorageEngine {
             if !segs.is_empty() {
                 let replay_result = engine.replay_wal_segments(&segs).await;
                 // 无论重放是否完整, 已成功的产物先落盘, 保证重试幂等。
+                engine.flush_vector_tables().await?;
                 engine.pager.flush().await?;
                 engine.sync_segment_backends()?;
                 replay_result?;
@@ -544,8 +554,14 @@ impl StorageEngine {
                 continue;
             }
             // 惰性建表窗口: 表未持久化时重建 (db 必须存在 —
-            // create_db 路径已强制落盘; 不存在 = 已 drop, 跳过)
-            if self.ensure_table(&rec.db, &rec.table).await.is_err() {
+            // create_db 路径已强制落盘; 不存在 = 已 drop, 跳过).
+            // 向量记录由 replay_vector_wal_record 自行确保 vector table，
+            // 不能先按普通 KV 建成 segment_v2。
+            let is_vector = matches!(
+                rec.kind,
+                crate::wal::WalRecordKind::VectorPut | crate::wal::WalRecordKind::VectorDelete
+            );
+            if !is_vector && self.ensure_table(&rec.db, &rec.table).await.is_err() {
                 skipped += 1;
                 continue;
             }
@@ -609,6 +625,7 @@ impl StorageEngine {
     /// 显式 flush: nowchunks → .block (pwrite + fsync) → chunk_list → meta flush.
     pub async fn flush(&mut self) -> io::Result<()> {
         self.sync_segment_backends()?;
+        self.flush_vector_tables().await?;
         self.pager.flush().await?;
         // ⭐ M3-1b: 统计随 flush 持久化 (重启后保留近似统计)
         self.save_stats();
@@ -622,6 +639,7 @@ impl StorageEngine {
         // drive_write_queue 再写剩余 pending (nowchunks 中无新版本的 chunk).
         // 两步内部都保证 "chunk data 全部写完才刷 meta".
         self.sync_segment_backends()?;
+        self.flush_vector_tables().await?;
         self.pager.flush().await?;
         self.pager.drive_write_queue().await?;
         // ⭐ M3-1b: 统计落盘 (close 直调 pager.flush 绕过 engine.flush, 需显式 save)
@@ -898,20 +916,26 @@ impl StorageEngine {
     /// 删除指定 db 中的一张表.
     pub async fn drop_table(&mut self, db: &str, table: &str) -> Result<bool, RegistryError> {
         self.checkpoint_wal_before_handle_reuse().await?;
-        let root = self
-            .table_entry(db, table)
-            .await?
-            .map(|entry| entry.root_vpid);
-        if root.is_none() {
+        let entry = self.table_entry(db, table).await?;
+        let Some(entry) = entry else {
             return Ok(false);
-        }
+        };
+        let is_vector = matches!(
+            entry.table_format(),
+            Some(crate::table_directory::TableFormat::Vector { .. })
+        );
+        let root = entry.root_vpid;
         let db_handle = self.registry.open_db(db)?;
         self.commit_epoch.advance();
         let dropped = db_handle.drop_table(&mut self.pager, table).await?;
         debug_assert!(dropped);
+        if dropped && is_vector {
+            self.vector_tables
+                .remove(&(db.to_string(), table.to_string()));
+        }
         // Directory deletion must be durable before handles can be recycled.
         self.flush().await.map_err(RegistryError::Io)?;
-        if dropped && let Some(root) = root {
+        if dropped && !is_vector {
             self.free_segment_table_handles(db, root).await?;
         }
         Ok(dropped)

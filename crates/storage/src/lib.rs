@@ -35,6 +35,7 @@ pub mod collections_list;
 pub mod db_name_resolver;
 pub mod engine;
 pub mod engine_io;
+pub mod extent;
 pub mod file_at;
 pub mod geo;
 pub mod handle_table;
@@ -65,11 +66,9 @@ pub mod sql_rows;
 pub mod table_directory;
 pub mod types;
 pub mod vector;
-pub mod vector_arena;
-pub mod vector_arena_wal;
 pub mod vector_cache;
-pub mod vector_directory;
-pub mod vector_manifest;
+pub mod vector_table;
+pub mod vector_table_store;
 pub mod vector_tier;
 pub mod wal;
 
@@ -85,6 +84,7 @@ pub mod wal;
 pub use alloc::{FreePageQueue, PidAllocator, VpidAllocator};
 pub use db_name_resolver::{DbNameResolver, RESOLVER_HEADER_SIZE, ResolverError};
 pub use engine::{OpenOptions, StorageEngine, StorageError};
+pub use extent::{ExtentAllocator, ExtentRef};
 pub use meta_cache::{META_WINDOW_SIZE, MetaCache, SLOTS_PER_WINDOW};
 pub use meta_page::{DB_ENTRY_V2_LEN, DbEntry, MetaError, MetaPage};
 pub use overflow::{
@@ -110,7 +110,7 @@ pub use vector::{
     VectorDtype, VectorError, VectorId, VectorMeta, VectorMetric, VectorRef, VectorView, decode,
     encode, try_encode,
 };
-pub use vector_arena::{VectorArena, VectorArenaError};
+pub use vector_table::{VectorIndexType, VectorTable, VectorTableError, VectorTableMeta};
 
 /// 🆕 test_support: 让 integration test 访问 crate 内部状态.
 ///

@@ -91,3 +91,56 @@ fn vector_key_and_prefix_contract() {
     assert!(parse_search_prefix(b"vec:docs").is_err());
     assert!(parse_search_prefix(b"vec:docs:article:").is_err());
 }
+
+#[test]
+fn embedded_create_vector_table_fixes_index_type_and_persists() {
+    use nexusdb::vector::VectorIndexType;
+
+    set_active_routing(RoutingConfig::affinity(2)).expect("affinity routing");
+    let temp = tempfile::tempdir().unwrap();
+    let mut options = EmbeddedOptions::new(temp.path());
+    options.num_shards = 3;
+    let db = NexusDb::open(options.clone()).unwrap();
+    let app = db.create_database("app").unwrap();
+    let table = app
+        .create_vector_table("vectors", VectorIndexType::Flat)
+        .unwrap();
+    table
+        .put_vec(
+            b"vec:docs:a",
+            2,
+            VectorMetric::L2,
+            "model-a",
+            "v1",
+            &[1.0, 0.0],
+        )
+        .unwrap();
+    let hits = table
+        .vec_search(b"vec:docs:", 2, VectorMetric::L2, 1, &[1.0, 0.0])
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, b"a");
+
+    // The index family is immutable once the table exists.
+    let err = app
+        .create_vector_table("vectors", VectorIndexType::Ivf)
+        .err()
+        .expect("changing fixed index type must fail");
+    assert!(
+        err.to_string().contains("already exists") || err.to_string().contains("index"),
+        "unexpected error: {err}"
+    );
+
+    drop(table);
+    drop(app);
+    db.close().unwrap();
+
+    let db = NexusDb::open(options).unwrap();
+    let app = db.database("app").unwrap();
+    let restored = app.table("vectors");
+    let got = restored.get_vec(b"vec:docs:a").unwrap().unwrap();
+    assert_eq!(got.values, vec![1.0, 0.0]);
+    drop(restored);
+    drop(app);
+    db.close().unwrap();
+}

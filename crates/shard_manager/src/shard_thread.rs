@@ -853,7 +853,10 @@ pub(crate) fn shard_thread_main(
             last_vector_checkpoint = std::time::Instant::now();
         }
         if last_vector_compact.elapsed() >= std::time::Duration::from_secs(30) {
-            if let Err(err) = vector_indices.compact() {
+            let mut e_borrow = engine.borrow_mut();
+            if let Some(e) = e_borrow.as_mut()
+                && let Err(err) = vector_indices.compact(e)
+            {
                 nlog::error!("shard", "vector compaction failed: {err}");
             }
             last_vector_compact = std::time::Instant::now();
@@ -913,6 +916,16 @@ pub(crate) fn shard_thread_main(
                                     // ⭐ 推理地基 P1: 代际查询不涉及表, 跳过惰性建表
                                     // (它的 locator 是空 db/table, ensure_table 必失败)
                                     crate::request::BatchOp::CommitEpoch => Ok(()),
+                                    crate::request::BatchOp::PutVec { db, table, .. }
+                                    | crate::request::BatchOp::GetVec { db, table, .. }
+                                    | crate::request::BatchOp::VecSearch { db, table, .. }
+                                    | crate::request::BatchOp::DeleteVec { db, table, .. } => {
+                                        block_on_io(e.ensure_vector_table_loaded(
+                                            db,
+                                            table,
+                                            storage::vector_table::VectorIndexType::Flat,
+                                        ))
+                                    }
                                     _ => {
                                         let (db, table, _) = op.locator();
                                         block_on_io(e.ensure_table(db, table))
@@ -1899,6 +1912,16 @@ pub(crate) fn shard_thread_main(
                                         block_on_io(e.ensure_table_with_options(db, table, *ps))
                                     }
                                 },
+                                crate::request::BatchOp::PutVec { db, table, .. }
+                                | crate::request::BatchOp::GetVec { db, table, .. }
+                                | crate::request::BatchOp::VecSearch { db, table, .. }
+                                | crate::request::BatchOp::DeleteVec { db, table, .. } => {
+                                    block_on_io(e.ensure_vector_table_loaded(
+                                        db,
+                                        table,
+                                        storage::vector_table::VectorIndexType::Flat,
+                                    ))
+                                }
                                 _ => block_on_io(e.ensure_table(db, table)),
                             };
                             if let Err(err) = ensure {
@@ -2331,6 +2354,7 @@ pub(crate) fn handle_request_blocking(
             db,
             table,
             page_size,
+            vector_index_type,
             ..
         } => {
             let default_ps = e.default_page_size();
@@ -2338,7 +2362,15 @@ pub(crate) fn handle_request_blocking(
                 Some(ps) => ps,
                 None => e.db_page_size(&db).unwrap_or(default_ps),
             };
-            let r = block_on_io(e.create_table_with_options(&db, &table, ps));
+            let r = match vector_index_type {
+                Some(code) => match storage::vector_table::VectorIndexType::from_code(code) {
+                    Some(index_type) => block_on_io(e.create_vector_table(&db, &table, index_type)),
+                    None => Err(storage::registry::RegistryError::TableOp(format!(
+                        "unknown vector index type code {code}"
+                    ))),
+                },
+                None => block_on_io(e.create_table_with_options(&db, &table, ps)),
+            };
             // ⭐ WAL (F60): DDL 不进 WAL → 立即落盘 (2PC 生产建表路径)
             if r.is_ok() && e.wal_mode() != storage::wal::WalMode::Off {
                 let _ = block_on_io(e.flush());

@@ -20,7 +20,9 @@ const META_ITEM_AREA_START: usize = PAGE_HEADER_SIZE + RESOLVER_HEADER_SIZE;
 
 const TABLE_ENTRY_SEGMENT_V2_LEN: usize = 16;
 const TABLE_FORMAT_SEGMENT_V2: u8 = 1;
-const TABLE_FORMAT_VECTOR_ARENA: u8 = 2;
+const TABLE_FORMAT_VECTOR_FLAT: u8 = 2;
+const TABLE_FORMAT_VECTOR_IVF: u8 = 3;
+const TABLE_FORMAT_VECTOR_HNSW: u8 = 4;
 
 /// One db entry decoded from the engine MetaPage. The 16-byte value carries
 /// the db's immutable page size.
@@ -48,14 +50,18 @@ pub fn decode_meta_page(page: &[u8]) -> Result<Vec<(String, u64)>, MetaError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableFormat {
     SegmentV2,
-    VectorArena,
+    VectorFlat,
+    VectorIvf,
+    VectorHnsw,
 }
 
 impl TableFormat {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::SegmentV2 => "segment_v2",
-            Self::VectorArena => "vector_arena",
+            Self::VectorFlat => "vector_flat",
+            Self::VectorIvf => "vector_ivf",
+            Self::VectorHnsw => "vector_hnsw",
         }
     }
 }
@@ -125,7 +131,9 @@ fn decode_table_value(value: &[u8], item_idx: usize) -> Result<(u64, u16, TableF
     let root_vpid = u64::from_le_bytes(value[0..8].try_into().expect("8B"));
     let format = match value[8] {
         TABLE_FORMAT_SEGMENT_V2 => TableFormat::SegmentV2,
-        TABLE_FORMAT_VECTOR_ARENA => TableFormat::VectorArena,
+        TABLE_FORMAT_VECTOR_FLAT => TableFormat::VectorFlat,
+        TABLE_FORMAT_VECTOR_IVF => TableFormat::VectorIvf,
+        TABLE_FORMAT_VECTOR_HNSW => TableFormat::VectorHnsw,
         format => {
             return Err(format!(
                 "unsupported table format {format} at item {item_idx}"
@@ -276,15 +284,15 @@ mod tests {
     }
 
     #[test]
-    fn table_dir_accepts_vector_arena_format() {
+    fn table_dir_accepts_vector_format() {
         let vectors = table_entry(42, 16 * 1024);
         let mut value = vectors;
-        value[8] = TABLE_FORMAT_VECTOR_ARENA;
+        value[8] = TABLE_FORMAT_VECTOR_FLAT;
         let page = synth_leaf_with(&[(b"vectors", &value)]);
         let entries = list_table_dir_entries(&page).unwrap();
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].format, TableFormat::VectorArena);
-        assert_eq!(entries[0].format.as_str(), "vector_arena");
+        assert_eq!(entries[0].format, TableFormat::VectorFlat);
+        assert_eq!(entries[0].format.as_str(), "vector_flat");
     }
 
     #[test]

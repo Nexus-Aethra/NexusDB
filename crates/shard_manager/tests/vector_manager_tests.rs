@@ -5,12 +5,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use shard_manager::value_num::TAG_VEC;
 use shard_manager::{
-    BatchOp, BatchResult, Candidate, ComputeBackend, CpuComputeBackend, FlatIndex, IndexError,
-    IndexSearchRequest, RoutingConfig, ShardManager, ShardManagerOptions, VectorIndex,
-    VectorIndexManager, VectorRef, set_active_routing,
+    BatchOp, BatchResult, Candidate, ComputeBackend, CpuComputeBackend, IndexError,
+    IndexSearchRequest, RoutingConfig, ShardManager, ShardManagerOptions, VectorIndexManager,
+    set_active_routing,
 };
-use storage::btree::btree_lookup;
-use storage::keyspace;
 use storage::{OpenOptions, StorageEngine, VectorMeta, VectorMetric, vector, wal::WalMode};
 
 fn db() -> Arc<str> {
@@ -19,13 +17,6 @@ fn db() -> Arc<str> {
 
 fn table() -> Arc<str> {
     Arc::from("vectors")
-}
-
-fn vector_ref(vector_id: u64, generation: u64) -> VectorRef {
-    VectorRef {
-        vector_id,
-        generation,
-    }
 }
 
 fn payload(values: &[f32]) -> Vec<u8> {
@@ -143,11 +134,12 @@ fn put_get_search_delete_batch_flow() {
 }
 
 #[test]
-fn vector_refs_are_fixed_16b_btree_leaf_values() {
+fn vector_put_uses_single_layer_vector_table() {
     pollster::block_on(async {
         let tmp = tempfile::tempdir().unwrap();
         let mut engine = StorageEngine::open(OpenOptions {
             block_root: tmp.path().to_path_buf(),
+            block_dir: Some(tmp.path().to_path_buf()),
             create_if_missing: true,
             ..Default::default()
         })
@@ -155,10 +147,6 @@ fn vector_refs_are_fixed_16b_btree_leaf_values() {
         .unwrap();
         engine.create_db("default").await.unwrap();
         engine.create_table("default", "vectors").await.unwrap();
-        engine
-            .table_put("default", "vectors", b"plain", b"value")
-            .await
-            .unwrap();
 
         let mut indices = VectorIndexManager::new(tmp.path().join("vectors"), WalMode::Off);
         let reference = indices
@@ -171,28 +159,43 @@ fn vector_refs_are_fixed_16b_btree_leaf_values() {
                 &payload(&[1.0, 2.0]),
             )
             .unwrap();
-        let root = engine
-            .open_table("default", "vectors")
-            .await
-            .unwrap()
-            .unwrap();
-        let raw = btree_lookup(
-            engine.pager_mut(),
-            root,
-            &keyspace::encode_string(b"vec:scope:a"),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(raw.len(), 16);
-        assert_eq!(&raw[..8], &reference.vector_id.to_le_bytes());
-        assert_eq!(&raw[8..], &reference.generation.to_le_bytes());
 
-        let ordinary = btree_lookup(engine.pager_mut(), root, &keyspace::encode_string(b"plain"))
+        let entry = engine
+            .table_entry("default", "vectors")
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(ordinary.len(), 8);
+        assert_eq!(
+            entry.table_format(),
+            Some(storage::table_directory::TableFormat::Vector {
+                index_type: storage::vector_table::VectorIndexType::Flat
+            })
+        );
+        assert_eq!(
+            engine.vector_table_live_count("default", "vectors"),
+            Some(1)
+        );
+        assert!(!tmp.path().join("vector_arena").exists());
+
+        engine.flush().await.unwrap();
+        let meta = engine.vector_table_meta("default", "vectors").unwrap();
+        assert_eq!(meta.extents.len(), 1);
+        assert_eq!(meta.extents[0].record_count, 1);
+        assert!(meta.extents[0].extent.file_id >= storage::extent::EXTENT_FILE_ID_BASE);
+        let extent_path =
+            storage::extent::extent_file_path(tmp.path(), meta.extents[0].extent.file_id);
+        assert!(
+            extent_path.exists(),
+            "vector body must live in an existing .block file"
+        );
+
+        let got = indices
+            .get(&mut engine, "default", "vectors", "scope", b"a")
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, payload(&[1.0, 2.0]));
+        let _ = reference;
+        engine.close().await.unwrap();
     });
 }
 
@@ -284,39 +287,54 @@ fn metric_schema_rejects_mixed_metrics_and_mismatched_search() {
 
 #[test]
 fn flat_search_uses_the_bounded_host_cache() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut index = FlatIndex::open(
-        "scope",
-        2,
-        tmp.path(),
-        WalMode::Off,
-        Arc::new(CpuComputeBackend),
-    )
-    .unwrap();
-    index
-        .put(b"a", vector_ref(1, 1), &payload(&[1.0, 0.0]))
-        .unwrap();
-    index
-        .put(b"b", vector_ref(2, 1), &payload(&[0.0, 1.0]))
-        .unwrap();
-    let request = IndexSearchRequest::new("scope".into(), vec![1.0, 0.0], VectorMetric::L2, 2);
-    index.search(&request).unwrap();
-    index.search(&request).unwrap();
-    let stats = index.cache_stats();
-    assert!(stats.host_vector_bytes > 0);
-    assert!(
-        stats.host_vector_bytes
-            <= storage::vector_cache::VectorBudget::default().host_vector_cache_bytes
-    );
-    assert!(stats.hits > 0);
+    pollster::block_on(async {
+        let (tmp, mut engine) = open_engine().await;
+        let mut indices = VectorIndexManager::new(tmp.path().to_path_buf(), WalMode::Off);
+        indices
+            .put(
+                &mut engine,
+                "default",
+                "vectors",
+                "scope",
+                b"a",
+                &payload(&[1.0, 0.0]),
+            )
+            .unwrap();
+        indices
+            .put(
+                &mut engine,
+                "default",
+                "vectors",
+                "scope",
+                b"b",
+                &payload(&[0.0, 1.0]),
+            )
+            .unwrap();
+        engine.flush().await.unwrap();
+        let request = IndexSearchRequest::new("scope".into(), vec![1.0, 0.0], VectorMetric::L2, 2);
+        for _ in 0..3 {
+            indices
+                .search(&mut engine, "default", "vectors", &request)
+                .unwrap();
+        }
+        let stats = indices.cache_stats();
+        assert!(stats.host_vector_bytes > 0);
+        assert!(
+            stats.host_vector_bytes
+                <= storage::vector_cache::VectorBudget::default().host_vector_cache_bytes
+        );
+        assert!(stats.hits > 0);
+        engine.close().await.unwrap();
+    });
 }
 
 #[test]
-fn rebuild_repairs_a_body_first_generation_after_simulated_crash() {
+fn rebuild_reloads_single_layer_vector_table_from_disk() {
     pollster::block_on(async {
         let tmp = tempfile::tempdir().unwrap();
         let mut engine = StorageEngine::open(OpenOptions {
             block_root: tmp.path().to_path_buf(),
+            block_dir: Some(tmp.path().to_path_buf()),
             create_if_missing: true,
             ..Default::default()
         })
@@ -335,42 +353,24 @@ fn rebuild_repairs_a_body_first_generation_after_simulated_crash() {
                 &payload(&[1.0, 0.0]),
             )
             .unwrap();
-
-        // Simulate a crash after the arena body/manifest commit but before the
-        // B+Tree directory publication of generation 2.
-        let arena_scope = format!(
-            "{}:{}:{}:{}:{}",
-            "default".len(),
-            "default",
-            "vectors".len(),
-            "vectors",
-            "scope"
-        );
-        let mut direct = FlatIndex::open_with_arena_scope(
-            "scope",
-            &arena_scope,
-            2,
-            tmp.path(),
-            WalMode::Off,
-            Arc::new(CpuComputeBackend),
-            Arc::new(AtomicU64::new(0)),
-        )
-        .unwrap();
-        direct
+        let second = indices
             .put(
-                b"a",
-                VectorRef {
-                    vector_id: first.vector_id,
-                    generation: 2,
-                },
+                &mut engine,
+                "default",
+                "vectors",
+                "scope",
+                b"b",
                 &payload(&[0.0, 1.0]),
             )
             .unwrap();
-        drop(direct);
+        assert_eq!(first.generation, 1);
+        assert_eq!(second.generation, 1);
+        engine.flush().await.unwrap();
         engine.close().await.unwrap();
 
         let mut engine = StorageEngine::open(OpenOptions {
             block_root: tmp.path().to_path_buf(),
+            block_dir: Some(tmp.path().to_path_buf()),
             create_if_missing: true,
             ..Default::default()
         })
@@ -382,22 +382,25 @@ fn rebuild_repairs_a_body_first_generation_after_simulated_crash() {
             indices
                 .get(&mut engine, "default", "vectors", "scope", b"a")
                 .unwrap(),
+            Some(payload(&[1.0, 0.0]))
+        );
+        assert_eq!(
+            indices
+                .get(&mut engine, "default", "vectors", "scope", b"b")
+                .unwrap(),
             Some(payload(&[0.0, 1.0]))
         );
-        let root = engine
-            .open_table("default", "vectors")
-            .await
-            .unwrap()
+        let hits = indices
+            .search(
+                &mut engine,
+                "default",
+                "vectors",
+                &IndexSearchRequest::new("scope".into(), vec![1.0, 0.0], VectorMetric::L2, 2),
+            )
             .unwrap();
-        let raw = btree_lookup(
-            engine.pager_mut(),
-            root,
-            &keyspace::encode_string(b"vec:scope:a"),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(&raw[8..], &2u64.to_le_bytes());
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].key, b"a".to_vec());
+        engine.close().await.unwrap();
     });
 }
 
@@ -416,8 +419,9 @@ fn empty_collection_and_zero_k_return_empty() {
 }
 
 #[test]
-fn legacy_tag_vec_get_is_unchanged_by_put_vec() {
+fn legacy_tag_vec_get_is_unchanged_and_non_vector_tables_are_not_converted() {
     let (_tmp, mgr) = setup();
+    mgr.create_table("default", "fresh").unwrap();
     let mut legacy = vec![TAG_VEC];
     legacy.extend_from_slice(&payload(&[9.0, 9.0]));
     let canonical = payload(&[1.0, 2.0]);
@@ -440,47 +444,88 @@ fn legacy_tag_vec_get_is_unchanged_by_put_vec() {
             table: table(),
             key: b"same".to_vec(),
         },
-        get_vec(b"same", "scope"),
+        BatchOp::PutVec {
+            db: db(),
+            table: Arc::from("fresh"),
+            scope: "scope".into(),
+            key: b"same".to_vec(),
+            val: canonical.clone(),
+        },
+        BatchOp::GetVec {
+            db: db(),
+            table: Arc::from("fresh"),
+            scope: "scope".into(),
+            key: b"same".to_vec(),
+        },
     ]);
 
     assert_eq!(results[0], BatchResult::PutOk);
     assert_eq!(results[1], BatchResult::GetValue(Some(legacy.clone())));
-    assert!(matches!(results[2], BatchResult::PutVecOk(_)));
+    assert!(matches!(results[2], BatchResult::Error(_)));
     assert_eq!(results[3], BatchResult::GetValue(Some(legacy)));
-    assert_eq!(results[4], BatchResult::GetVecValue(Some(canonical)));
+    assert!(matches!(results[4], BatchResult::PutVecOk(_)));
+    assert_eq!(results[5], BatchResult::GetVecValue(Some(canonical)));
     mgr.close().unwrap();
 }
 
 #[test]
-fn generation_rejects_old_refs_and_delete_is_generation_safe() {
-    let tmp = tempfile::tempdir().unwrap();
-    let epoch = Arc::new(AtomicU64::new(0));
-    let mut index = FlatIndex::open_with_epoch(
-        "scope",
-        2,
-        tmp.path(),
-        WalMode::Off,
-        Arc::new(CpuComputeBackend),
-        Arc::clone(&epoch),
-    )
-    .unwrap();
-    let old_ref = vector_ref(7, 1);
-    let new_ref = vector_ref(7, 2);
-    let first = payload(&[1.0, 0.0]);
-    let second = payload(&[0.0, 1.0]);
+fn overwrite_advances_generation_and_delete_removes_key() {
+    pollster::block_on(async {
+        let (tmp, mut engine) = open_engine().await;
+        let mut indices = VectorIndexManager::new(tmp.path().to_path_buf(), WalMode::Off);
+        let first = indices
+            .put(
+                &mut engine,
+                "default",
+                "vectors",
+                "scope",
+                b"key",
+                &payload(&[1.0, 0.0]),
+            )
+            .unwrap();
+        let second = indices
+            .put(
+                &mut engine,
+                "default",
+                "vectors",
+                "scope",
+                b"key",
+                &payload(&[0.0, 1.0]),
+            )
+            .unwrap();
+        assert_eq!(second.vector_id, first.vector_id);
+        assert_eq!(second.generation, first.generation + 1);
+        assert_eq!(
+            indices
+                .get(&mut engine, "default", "vectors", "scope", b"key")
+                .unwrap(),
+            Some(payload(&[0.0, 1.0]))
+        );
+        let metadata = indices
+            .metadata("default", "vectors", "scope")
+            .expect("scope metadata");
+        assert_eq!(metadata.scope, "scope");
+        assert_eq!(metadata.algorithm, "flat");
+        assert_eq!(metadata.version, 1);
 
-    index.put(b"key", old_ref, &first).unwrap();
-    index.put(b"key", new_ref, &second).unwrap();
-    assert_eq!(index.get(old_ref).unwrap(), None);
-    assert_eq!(index.get(new_ref).unwrap(), Some(second.clone()));
-    assert!(!index.delete(old_ref).unwrap());
-    assert!(index.delete(new_ref).unwrap());
-    assert_eq!(index.get(new_ref).unwrap(), None);
-
-    let metadata = index.metadata();
-    assert_eq!(metadata.scope, "scope");
-    assert_eq!(metadata.algorithm, "flat");
-    assert_eq!(metadata.version, 1);
+        assert!(
+            indices
+                .delete(&mut engine, "default", "vectors", "scope", b"key")
+                .unwrap()
+        );
+        assert!(
+            !indices
+                .delete(&mut engine, "default", "vectors", "scope", b"key")
+                .unwrap()
+        );
+        assert_eq!(
+            indices
+                .get(&mut engine, "default", "vectors", "scope", b"key")
+                .unwrap(),
+            None
+        );
+        engine.close().await.unwrap();
+    });
 }
 
 struct EpochBumpingBackend {
@@ -514,180 +559,183 @@ impl ComputeBackend for EpochBumpingBackend {
 
 #[test]
 fn search_retries_once_then_returns_typed_stale() {
-    let epoch = Arc::new(AtomicU64::new(0));
-    let backend = Arc::new(EpochBumpingBackend {
-        epoch: Arc::clone(&epoch),
-        calls: AtomicUsize::new(0),
+    pollster::block_on(async {
+        let epoch = Arc::new(AtomicU64::new(0));
+        let backend = Arc::new(EpochBumpingBackend {
+            epoch: Arc::clone(&epoch),
+            calls: AtomicUsize::new(0),
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let mut engine = open_engine_at(tmp.path()).await;
+        let mut indices = VectorIndexManager::with_backend_and_epoch(
+            tmp.path().to_path_buf(),
+            WalMode::Off,
+            backend.clone(),
+            Arc::clone(&epoch),
+        );
+        indices
+            .put(
+                &mut engine,
+                "default",
+                "vectors",
+                "scope",
+                b"a",
+                &payload(&[1.0, 0.0]),
+            )
+            .unwrap();
+        engine.flush().await.unwrap();
+        epoch.store(10, Ordering::SeqCst);
+        let request = IndexSearchRequest::new("scope".into(), vec![1.0, 0.0], VectorMetric::L2, 1);
+        let result = indices.search(&mut engine, "default", "vectors", &request);
+        assert!(matches!(
+            result,
+            Err(IndexError::Stale {
+                start_epoch: 11,
+                end_epoch: 12
+            })
+        ));
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 2);
+        engine.close().await.unwrap();
     });
-    let tmp = tempfile::tempdir().unwrap();
-    let mut index = FlatIndex::open_with_epoch(
-        "scope",
-        2,
-        tmp.path(),
-        WalMode::Off,
-        backend.clone(),
-        Arc::clone(&epoch),
-    )
-    .unwrap();
-    index
-        .put(b"a", vector_ref(1, 1), &payload(&[1.0, 0.0]))
-        .unwrap();
-
-    let request = IndexSearchRequest::new("scope".into(), vec![1.0, 0.0], VectorMetric::L2, 1);
-    let result = index.search_stable(&request);
-    assert!(matches!(
-        result,
-        Err(IndexError::Stale {
-            start_epoch: 2,
-            end_epoch: 3
-        })
-    ));
-    assert_eq!(backend.calls.load(Ordering::SeqCst), 2);
 }
 
 #[test]
 fn top_k_breaks_distance_ties_by_key_byte_order() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut index = FlatIndex::open(
-        "scope",
-        2,
-        tmp.path(),
-        WalMode::Off,
-        Arc::new(CpuComputeBackend),
-    )
-    .unwrap();
-    // Insert in reverse key order and give the keys reverse id order.
-    index
-        .put(b"z", vector_ref(1, 1), &payload(&[1.0, 0.0]))
-        .unwrap();
-    index
-        .put(b"a", vector_ref(2, 1), &payload(&[1.0, 0.0]))
-        .unwrap();
+    pollster::block_on(async {
+        let (tmp, mut engine) = open_engine().await;
+        let mut indices = VectorIndexManager::new(tmp.path().to_path_buf(), WalMode::Off);
+        // Insert in reverse key order.
+        indices
+            .put(
+                &mut engine,
+                "default",
+                "vectors",
+                "scope",
+                b"z",
+                &payload(&[1.0, 0.0]),
+            )
+            .unwrap();
+        indices
+            .put(
+                &mut engine,
+                "default",
+                "vectors",
+                "scope",
+                b"a",
+                &payload(&[1.0, 0.0]),
+            )
+            .unwrap();
+        engine.flush().await.unwrap();
 
-    let hits = index
-        .search(&IndexSearchRequest::new(
-            "scope".into(),
-            vec![1.0, 0.0],
-            VectorMetric::L2,
-            2,
-        ))
-        .unwrap();
-    assert_eq!(keys(&hits), vec![b"a".to_vec(), b"z".to_vec()]);
-    assert_eq!(hits[0].distance, 0.0);
-    assert_eq!(hits[1].distance, 0.0);
+        let hits = indices
+            .search(
+                &mut engine,
+                "default",
+                "vectors",
+                &IndexSearchRequest::new("scope".into(), vec![1.0, 0.0], VectorMetric::L2, 2),
+            )
+            .unwrap();
+        assert_eq!(keys(&hits), vec![b"a".to_vec(), b"z".to_vec()]);
+        assert_eq!(hits[0].distance, 0.0);
+        assert_eq!(hits[1].distance, 0.0);
+        engine.close().await.unwrap();
+    });
+}
+
+async fn open_engine() -> (tempfile::TempDir, StorageEngine) {
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = open_engine_at(tmp.path()).await;
+    (tmp, engine)
+}
+
+async fn open_engine_at(root: &std::path::Path) -> StorageEngine {
+    let mut engine = StorageEngine::open(OpenOptions {
+        block_root: root.to_path_buf(),
+        block_dir: Some(root.to_path_buf()),
+        create_if_missing: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    engine.create_db("default").await.unwrap();
+    engine.create_table("default", "vectors").await.unwrap();
+    engine
 }
 
 #[test]
 fn cpu_flat_search_matches_reference_distances_and_top_k() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut index = FlatIndex::open(
-        "scope",
-        2,
-        tmp.path(),
-        WalMode::Off,
-        Arc::new(CpuComputeBackend),
-    )
-    .unwrap();
-    index
-        .put(b"a", vector_ref(1, 1), &payload(&[1.0, 0.0]))
-        .unwrap();
-    index
-        .put(b"b", vector_ref(2, 1), &payload(&[0.0, 1.0]))
-        .unwrap();
-    index
-        .put(b"c", vector_ref(3, 1), &payload(&[2.0, 0.0]))
-        .unwrap();
+    use storage::vector_table::VectorIndexType;
 
-    let l2 = index
-        .search(&IndexSearchRequest::new(
-            "scope".into(),
-            vec![1.0, 0.0],
-            VectorMetric::L2,
-            3,
-        ))
-        .unwrap();
-    assert_eq!(keys(&l2), vec![b"a".to_vec(), b"c".to_vec(), b"b".to_vec()]);
-
-    let inner_tmp = tempfile::tempdir().unwrap();
-    let mut inner_index = FlatIndex::open(
-        "scope",
-        2,
-        inner_tmp.path(),
-        WalMode::Off,
-        Arc::new(CpuComputeBackend),
-    )
-    .unwrap();
-    for (key, id, values) in [
-        (b"a".as_slice(), 1, [1.0, 0.0]),
-        (b"b".as_slice(), 2, [0.0, 1.0]),
-        (b"c".as_slice(), 3, [2.0, 0.0]),
-    ] {
-        inner_index
-            .put(
-                key,
-                vector_ref(id, 1),
-                &payload_with_metric(&values, VectorMetric::InnerProduct),
-            )
+    pollster::block_on(async {
+        for (metric, expected) in [
+            (
+                VectorMetric::L2,
+                vec![b"a".to_vec(), b"c".to_vec(), b"b".to_vec()],
+            ),
+            (
+                VectorMetric::InnerProduct,
+                vec![b"c".to_vec(), b"a".to_vec(), b"b".to_vec()],
+            ),
+            (
+                VectorMetric::Cosine,
+                vec![b"a".to_vec(), b"c".to_vec(), b"b".to_vec()],
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut engine = StorageEngine::open(OpenOptions {
+                block_root: tmp.path().to_path_buf(),
+                block_dir: Some(tmp.path().to_path_buf()),
+                create_if_missing: true,
+                ..Default::default()
+            })
+            .await
             .unwrap();
-    }
-    let inner = inner_index
-        .search(&IndexSearchRequest::new(
-            "scope".into(),
-            vec![1.0, 0.0],
-            VectorMetric::InnerProduct,
-            3,
-        ))
-        .unwrap();
-    assert_eq!(
-        keys(&inner),
-        vec![b"c".to_vec(), b"a".to_vec(), b"b".to_vec()]
-    );
+            engine.create_db("default").await.unwrap();
+            engine
+                .create_vector_table("default", "vecs", VectorIndexType::Flat)
+                .await
+                .unwrap();
+            let mut indices = VectorIndexManager::new(tmp.path().to_path_buf(), WalMode::Off);
+            for (key, values) in [
+                (b"a".as_slice(), [1.0, 0.0]),
+                (b"b".as_slice(), [0.0, 1.0]),
+                (b"c".as_slice(), [2.0, 0.0]),
+            ] {
+                indices
+                    .put(
+                        &mut engine,
+                        "default",
+                        "vecs",
+                        "scope",
+                        key,
+                        &payload_with_metric(&values, metric),
+                    )
+                    .unwrap();
+            }
+            engine.flush().await.unwrap();
+            let hits = indices
+                .search(
+                    &mut engine,
+                    "default",
+                    "vecs",
+                    &IndexSearchRequest::new("scope".into(), vec![1.0, 0.0], metric, 3),
+                )
+                .unwrap();
+            assert_eq!(keys(&hits), expected, "metric {metric:?}");
+            engine.close().await.unwrap();
+        }
 
-    let cosine_tmp = tempfile::tempdir().unwrap();
-    let mut cosine_index = FlatIndex::open(
-        "scope",
-        2,
-        cosine_tmp.path(),
-        WalMode::Off,
-        Arc::new(CpuComputeBackend),
-    )
-    .unwrap();
-    for (key, id, values) in [
-        (b"a".as_slice(), 1, [1.0, 0.0]),
-        (b"b".as_slice(), 2, [0.0, 1.0]),
-        (b"c".as_slice(), 3, [2.0, 0.0]),
-    ] {
-        cosine_index
-            .put(
-                key,
-                vector_ref(id, 1),
-                &payload_with_metric(&values, VectorMetric::Cosine),
-            )
-            .unwrap();
-    }
-    let cosine = cosine_index
-        .search(&IndexSearchRequest::new(
-            "scope".into(),
-            vec![1.0, 0.0],
-            VectorMetric::Cosine,
-            3,
-        ))
-        .unwrap();
-    assert_eq!(
-        keys(&cosine),
-        vec![b"a".to_vec(), b"c".to_vec(), b"b".to_vec()]
-    );
-
-    let backend = CpuComputeBackend;
-    let manual = (3.0_f32 - 1.0).powi(2) + (4.0_f32 - 0.0).powi(2);
-    assert!(
-        (backend
-            .distance(&[1.0, 0.0], &[3.0, 4.0], VectorMetric::L2)
-            .unwrap()
-            - manual.sqrt())
-        .abs()
-            < 1e-6
-    );
+        let backend = CpuComputeBackend;
+        let manual = (3.0_f32 - 1.0).powi(2) + (4.0_f32 - 0.0).powi(2);
+        assert!(
+            (backend
+                .distance(&[1.0, 0.0], &[3.0, 4.0], VectorMetric::L2)
+                .unwrap()
+                - manual.sqrt())
+            .abs()
+                < 1e-6
+        );
+    });
 }
 
 fn keys(candidates: &[Candidate]) -> Vec<Vec<u8>> {

@@ -129,6 +129,44 @@ impl DbHandle {
         Ok(vpid)
     }
 
+    /// Create a dedicated vector table with a fixed index type.
+    pub async fn create_table_vector(
+        &mut self,
+        pager: &mut Pager,
+        name: &str,
+        page_size: u16,
+        index_type: crate::vector_table::VectorIndexType,
+    ) -> Result<Vpid, RegistryError> {
+        let vpid = self
+            .table_dir
+            .create_table_vector(pager, name, page_size, index_type)
+            .await?;
+        self.tables.insert(name.to_string(), vpid);
+        self.table_entries.insert(
+            name.to_string(),
+            TableEntry::vector(vpid, page_size, index_type),
+        );
+        Ok(vpid)
+    }
+
+    /// Persist a replaced table descriptor and mirror it into the cache.
+    pub async fn replace_table_entry(
+        &mut self,
+        pager: &mut Pager,
+        name: &str,
+        entry: TableEntry,
+    ) -> Result<bool, RegistryError> {
+        let updated = self
+            .table_dir
+            .update_table_entry(pager, name, entry)
+            .await?;
+        if updated {
+            self.tables.insert(name.to_string(), entry.root_vpid);
+            self.table_entries.insert(name.to_string(), entry);
+        }
+        Ok(updated)
+    }
+
     /// 删除 db 中一张表. 返回 true 表示存在并删除.
     pub async fn drop_table(
         &mut self,
