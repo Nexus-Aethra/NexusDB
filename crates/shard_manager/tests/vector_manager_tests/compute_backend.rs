@@ -146,3 +146,28 @@ fn cpu_flat_search_matches_reference_distances_and_top_k() {
         );
     });
 }
+
+#[test]
+fn cpu_backend_preserves_empty_and_mismatch_error_semantics() {
+    let backend = CpuComputeBackend;
+    assert_eq!(backend.distance(&[], &[], VectorMetric::L2).unwrap(), 0.0);
+    assert_eq!(
+        backend
+            .distance(&[], &[], VectorMetric::InnerProduct)
+            .unwrap()
+            .to_bits(),
+        (-0.0_f32).to_bits()
+    );
+    assert!(matches!(
+        backend.distance(&[], &[], VectorMetric::Cosine),
+        Err(IndexError::ZeroNormCosine)
+    ));
+    let mismatch = backend
+        .distance(&[1.0, 0.0], &[1.0], VectorMetric::L2)
+        .unwrap_err();
+    assert!(
+        mismatch
+            .to_string()
+            .contains("vector lengths differ: 2 != 1")
+    );
+}

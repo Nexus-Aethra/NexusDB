@@ -90,6 +90,30 @@ impl StorageEngine {
         table: &str,
         default_index_type: VectorIndexType,
     ) -> Result<(), RegistryError> {
+        self.ensure_vector_table_loaded_inner(db, table, default_index_type, true)
+            .await
+    }
+
+    /// Read/search/delete accessor that never converts an existing segment_v2
+    /// table into a vector table. Only PUTVEC (or explicit create_vector_table)
+    /// may upgrade an empty legacy table.
+    pub async fn ensure_vector_table_loaded_read_only(
+        &mut self,
+        db: &str,
+        table: &str,
+        default_index_type: VectorIndexType,
+    ) -> Result<(), RegistryError> {
+        self.ensure_vector_table_loaded_inner(db, table, default_index_type, false)
+            .await
+    }
+
+    async fn ensure_vector_table_loaded_inner(
+        &mut self,
+        db: &str,
+        table: &str,
+        default_index_type: VectorIndexType,
+        allow_segment_upgrade: bool,
+    ) -> Result<(), RegistryError> {
         let key = Self::vector_key(db, table);
         if self.vector_tables.contains_key(&key) {
             return Ok(());
@@ -99,6 +123,9 @@ impl StorageEngine {
             db_handle.open_table_entry(&mut self.pager, table).await?
         };
         let Some(entry) = existing else {
+            if !allow_segment_upgrade {
+                return Ok(());
+            }
             self.create_vector_table(db, table, default_index_type)
                 .await?;
             return Ok(());
@@ -113,6 +140,9 @@ impl StorageEngine {
                     return Err(RegistryError::TableOp(format!(
                         "table {db}.{table} contains non-vector segment data"
                     )));
+                }
+                if !allow_segment_upgrade {
+                    return Ok(());
                 }
                 let page = initial_vector_meta_page(entry.page_size as usize, default_index_type);
                 let new_root = self

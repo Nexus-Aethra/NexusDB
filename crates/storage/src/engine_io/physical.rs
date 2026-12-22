@@ -74,6 +74,7 @@ impl StorageEngine {
                 .await?
                 .ok_or_else(|| RegistryError::TableNotFound(db.to_string(), table.to_string()))?
         };
+        crate::engine::ensure_segment_table_for_kv(db, table, &entry)?;
         let table_vpid = entry.root_vpid;
         let open_table_ns = open_start
             .map(|start| start.elapsed().as_nanos() as u64)
@@ -154,6 +155,7 @@ impl StorageEngine {
                 .await?
                 .ok_or_else(|| RegistryError::TableNotFound(db.to_string(), table.to_string()))?
         };
+        crate::engine::ensure_segment_table_for_kv(db, table, &entry)?;
         self.ensure_segment_backend(db)?;
         let Self {
             pager,
@@ -178,6 +180,7 @@ impl StorageEngine {
                 .await?
                 .ok_or_else(|| RegistryError::TableNotFound(db.to_string(), table.to_string()))?
         };
+        crate::engine::ensure_segment_table_for_kv(db, table, &entry)?;
         self.ensure_segment_backend(db)?;
         let Self {
             pager,
@@ -211,6 +214,7 @@ impl StorageEngine {
                 .await?
                 .ok_or_else(|| RegistryError::TableNotFound(db.to_string(), table.to_string()))?
         };
+        crate::engine::ensure_segment_table_for_kv(db, table, &entry)?;
         self.ensure_segment_backend(db)?;
         let Self {
             pager,
@@ -273,6 +277,7 @@ impl StorageEngine {
                 .await?
                 .ok_or_else(|| RegistryError::TableNotFound(db.to_string(), table.to_string()))?
         };
+        crate::engine::ensure_segment_table_for_kv(db, table, &entry)?;
         self.ensure_segment_backend(db)?;
         let Self {
             pager,

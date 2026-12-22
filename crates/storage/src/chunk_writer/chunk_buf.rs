@@ -134,20 +134,6 @@ impl ChunkBuf {
     }
 }
 
-/// NowChunks: 多 chunk 的写缓冲.
-///
-/// ⭐ 数组化重构 (2026-07-26): chunk 地址空间天然连续
-/// (`file_id × 256 chunk × 64 page`), 用二级数组索引替代 BTreeMap:
-/// - 外层 `Vec<FileBuf>` 按 file_id 线性查 (单 shard 几乎永远 1 项)
-/// - 内层 `Vec<Option<ChunkBuf>>` 索引 = chunk_idx, O(1) 直查
-///
-/// **无 dirty 标记**: 驻留即待写. 满 chunk swap = take 移出 (不回插),
-/// 之后该 chunk 内 vpid 更新走纯 COW alloc 新 pid (meta 是 source of truth).
-/// (旧版用 BTreeMap 是为规避 hashbrown SSE2 UB, 数组无此问题.)
-pub struct NowChunks {
-    files: Vec<FileBuf>,
-}
-
 pub(super) struct FileBuf {
     pub(super) file_id: u32,
     /// 索引 = chunk_idx (0..256), 懒扩容到写到的最大 idx.

@@ -258,6 +258,12 @@ impl StorageEngine {
                 table.to_string(),
             ));
         };
+        if matches!(
+            entry.table_format(),
+            Some(crate::table_directory::TableFormat::Vector { .. })
+        ) {
+            return Ok(0);
+        }
         self.ensure_segment_backend(db)?;
         let handles_to_free = {
             let Self {
@@ -368,6 +374,12 @@ impl StorageEngine {
                 rec.table.clone(),
             ));
         };
+        if matches!(
+            entry.table_format(),
+            Some(crate::table_directory::TableFormat::Vector { .. })
+        ) {
+            return Ok(());
+        }
         if rec.data_id == 0 {
             return Err(RegistryError::TableOp(
                 "segment WAL put/delete record is missing data_id".to_string(),

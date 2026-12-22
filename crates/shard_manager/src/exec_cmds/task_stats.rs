@@ -153,14 +153,22 @@ pub(super) fn dispatch(
             };
             let mut out = Vec::with_capacity(tables.len());
             for t in tables {
-                let schema = match block_on_io(e.get_schema(&db, &t)) {
-                    Ok(Some(sc)) => sc.encode(),
-                    Ok(None) => continue, // 无 schema 的纯 KV 表不入 catalog
-                    Err(err) => return crate::request::BatchResult::Error(err.to_string()),
-                };
                 let entry = match block_on_io(e.table_entry(&db, &t)) {
                     Ok(Some(entry)) => entry,
                     Ok(None) => continue,
+                    Err(err) => return crate::request::BatchResult::Error(err.to_string()),
+                };
+                if matches!(
+                    entry.table_format(),
+                    Some(storage::TableFormat::Vector { .. })
+                ) {
+                    // Vector tables are not SQL schemas; skip them instead of
+                    // routing through the SQL segment B-tree guard.
+                    continue;
+                }
+                let schema = match block_on_io(e.get_schema(&db, &t)) {
+                    Ok(Some(sc)) => sc.encode(),
+                    Ok(None) => continue, // 无 schema 的纯 KV 表不入 catalog
                     Err(err) => return crate::request::BatchResult::Error(err.to_string()),
                 };
                 out.push(crate::request::CatalogTable {

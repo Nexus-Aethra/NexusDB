@@ -1,7 +1,7 @@
 // Batch 请求 BatchOp 执行入口（按变体族分发）。
 use super::*;
 
-pub(crate) fn exec_batch_op(
+pub(super) fn exec_batch_op(
     e: &mut storage::StorageEngine,
     vector_indices: &mut crate::vector_manager::VectorIndexManager,
     op: BatchOp,

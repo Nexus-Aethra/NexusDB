@@ -186,8 +186,8 @@ impl VectorIndexManager {
         let full_key = Self::directory_key(scope, key);
         let reference = block_on_io(engine.vector_table_put(db, table, &full_key, payload))
             .map_err(storage_error)?;
-        self.record_metadata(db, table, scope, engine);
         self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.record_metadata(db, table, scope, engine);
         Ok(reference)
     }
 
@@ -272,6 +272,7 @@ impl VectorIndexManager {
     {
         self.sync_epoch(engine.commit_epoch().get());
         let prefix = format!("vec:{}:", request.scope).into_bytes();
+        let start_epoch = self.epoch();
         let snapshot_result = block_on_io(engine.vector_table_snapshot(db, table, &prefix));
         let request = request.clone();
         let backend = Arc::clone(&self.backend);
@@ -280,9 +281,15 @@ impl VectorIndexManager {
         async move {
             let snapshot = snapshot_result.map_err(storage_error)?;
             let Some(snapshot) = snapshot else {
+                let end_epoch = epoch.load(Ordering::Acquire);
+                if start_epoch != end_epoch {
+                    return Err(IndexError::Stale {
+                        start_epoch,
+                        end_epoch,
+                    });
+                }
                 return Ok(Vec::new());
             };
-            let start_epoch = epoch.load(Ordering::Acquire);
             let result = search_snapshot(&snapshot, &request, backend, cache).await?;
             let end_epoch = epoch.load(Ordering::Acquire);
             if start_epoch != end_epoch {
