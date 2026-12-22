@@ -145,7 +145,7 @@ routing_separator = 58         # ':' 的字节值
 - `put_physical_many` / `table_put_many`（`engine_io.rs`）—— 每条成功发布的记录推进一次
 - `delete_physical`（`engine_io.rs`）—— 仅当真正删掉行（`existed`）才推进
 - `apply_segment_txn`（`segment_txn.rs`）—— 每个成功发布的操作推进一次
-- `create_db` / `create_table` / `drop_db` / `drop_table`（`engine.rs`）—— 成功变更后推进
+- `create_db` / `create_table` / `drop_db` / `drop_table`（`engine.rs`）—— 在可能修改可见状态前保守推进；失败也推进，避免 MetaPage 写失败造成“假稳定”
 - 代际推进位于逻辑变更点，而不是 WAL/root 回写之后，避免“已变更但返回失败”的漏报
 
 **语义边界（已写死）**：
@@ -226,7 +226,7 @@ if before.is_stable_until(&after) {
 
 - `cargo fmt --all -- --check` 干净
 - `cargo clippy --workspace --all-targets -- -D warnings` 0 warning
-- 新增测试：路由 23 个 + 守卫 12 个 + 配置 2 个
+- 新增测试：路由 23 个 + 守卫 14 个 + 配置 2 个 + 路由集成 2 个
 - 端到端实测（真实 release 二进制）：
   - 首次启动正确写入 `route.mode`
   - 改用 `affinity` 启动被拒绝，错误信息可操作，标记文件未被篡改
@@ -235,7 +235,7 @@ if before.is_stable_until(&after) {
 
 ### P1（稳定读视图）
 
-- 新增测试：`crates/storage/tests/snapshot_epoch_tests.rs` 7 个（空库为 0 / 写入 +1 / 单调递增 / 只读不失效 / 写入后失效 / 删除失效 / 令牌代际）
+- 新增测试：`crates/storage/tests/snapshot_epoch_tests.rs` 14 个（空库为 0 / 写入 +1 / 单调递增 / 只读不失效 / 写入后失效 / 删除失效 / 空删除不推进 / 批量写 / DDL / DDL 失败保守推进 / 事务 Put / 事务 Delete / 令牌代际）
 - 新增测试：`crates/shard_manager/tests/cluster_snapshot_tests.rs` 6 个（覆盖全部 shard / 无写入稳定 / 写入失效并定位 shard / 只读不失效 / 无效快照不判稳定 / 长度不一致不判稳定）
 - 单元测试：`snapshot.rs` 内 4 个
 - 测试驱动发现的真实缺口（两个）：
@@ -244,6 +244,6 @@ if before.is_stable_until(&after) {
 
 ### 汇总（P0 + P1）
 
-- `cargo test --workspace --no-fail-fast`：**1461 passed / 0 failed**
+- `cargo test --workspace --no-fail-fast`：**1472 passed / 0 failed**
 - `cargo clippy --workspace --all-targets -- -D warnings`：0 warning
 - `cargo fmt --all -- --check`：干净

@@ -778,10 +778,12 @@ impl StorageEngine {
         name: &str,
         page_size: u16,
     ) -> Result<(), RegistryError> {
+        // DDL 在 registry 内部可能先改内存视图再写 MetaPage. 采用保守推进:
+        // 即使后续写失败, 也不能让快照误判为稳定.
+        self.commit_epoch.advance();
         self.registry
             .create_db_with_page_size(&mut self.pager, name, page_size)
             .await?;
-        self.commit_epoch.advance();
         Ok(())
     }
 
@@ -793,8 +795,9 @@ impl StorageEngine {
     /// 删除一个 db，并同步清理 segment 数据目录。
     pub async fn drop_db(&mut self, name: &str) -> Result<(), RegistryError> {
         self.checkpoint_wal_before_handle_reuse().await?;
-        self.registry.drop_db(&mut self.pager, name).await?;
+        // registry 可能先移除内存视图再写 MetaPage; 写失败也必须视为视图可能已变.
         self.commit_epoch.advance();
+        self.registry.drop_db(&mut self.pager, name).await?;
         // Persist db metadata deletion before removing segment/handle state.
         self.flush().await.map_err(RegistryError::Io)?;
         self.drop_segment_db_cleanup(name);
@@ -880,10 +883,10 @@ impl StorageEngine {
             )));
         }
         let db_handle = self.registry.open_db(db)?;
+        self.commit_epoch.advance();
         let root = db_handle
             .create_table_segment(&mut self.pager, table, page_size)
             .await?;
-        self.commit_epoch.advance();
         Ok(root)
     }
 
@@ -894,11 +897,13 @@ impl StorageEngine {
             .table_entry(db, table)
             .await?
             .map(|entry| entry.root_vpid);
-        let db_handle = self.registry.open_db(db)?;
-        let dropped = db_handle.drop_table(&mut self.pager, table).await?;
-        if dropped {
-            self.commit_epoch.advance();
+        if root.is_none() {
+            return Ok(false);
         }
+        let db_handle = self.registry.open_db(db)?;
+        self.commit_epoch.advance();
+        let dropped = db_handle.drop_table(&mut self.pager, table).await?;
+        debug_assert!(dropped);
         // Directory deletion must be durable before handles can be recycled.
         self.flush().await.map_err(RegistryError::Io)?;
         if dropped && let Some(root) = root {

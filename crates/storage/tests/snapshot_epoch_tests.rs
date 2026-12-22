@@ -136,6 +136,30 @@ fn delete_advances_epoch() {
 }
 
 #[test]
+fn empty_delete_does_not_advance_epoch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut engine = open_engine(tmp.path());
+    let before = engine.commit_epoch();
+    let deleted =
+        block_on(engine.table_delete("default", "default", b"missing")).expect("delete missing");
+    assert!(!deleted);
+    assert_eq!(engine.commit_epoch(), before);
+}
+
+#[test]
+fn failed_ddl_is_conservatively_counted_as_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut engine = open_engine(tmp.path());
+    let before = engine.commit_epoch();
+    let err = block_on(engine.create_db("default")).expect_err("duplicate db");
+    assert!(!err.to_string().is_empty());
+    assert!(
+        engine.commit_epoch().get() > before.get(),
+        "DDL 失败也不能产生假稳定"
+    );
+}
+
+#[test]
 fn table_put_many_advances_epoch_per_item() {
     let tmp = tempfile::tempdir().unwrap();
     let mut engine = open_engine(tmp.path());
@@ -201,6 +225,22 @@ fn segment_transaction_advances_epoch_per_operation() {
         .unwrap();
     assert_eq!(n, 2);
     assert_eq!(engine.commit_epoch().get(), before.get() + 2);
+}
+
+#[test]
+fn segment_transaction_delete_advances_epoch() {
+    use storage::segment_txn::TxnWriteOp;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut engine = open_engine(tmp.path());
+    block_on(engine.table_put("default", "default", b"tx-del", b"v")).expect("put");
+    let before = engine.commit_epoch();
+    let ops = vec![TxnWriteOp::Delete {
+        db: "default".into(),
+        table: "default".into(),
+        key: b"tx-del".to_vec(),
+    }];
+    block_on(engine.apply_segment_txn(&ops)).expect("txn delete");
+    assert_eq!(engine.commit_epoch().get(), before.get() + 1);
 }
 
 #[test]

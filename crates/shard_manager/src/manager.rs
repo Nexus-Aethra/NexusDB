@@ -268,6 +268,9 @@ impl ShardManager {
         // 表现为"数据还在但查不到". 这里在拉起任何 shard 线程之前显式拒绝,
         // 不静默降级.
         let routing = crate::router::active_routing();
+        // open 时锁定生效配置: 若调用方之后尝试改成不同路由, 必须显式失败,
+        // 否则 manager 保留旧 router 而 worker 读新全局配置, 会再次写读分叉.
+        crate::router::set_active_routing(routing).map_err(ShardError::StorageError)?;
         crate::route_guard::guard_route_identity(
             &opts.block_root,
             crate::route_guard::RouteIdentity::new(routing, num_shards),

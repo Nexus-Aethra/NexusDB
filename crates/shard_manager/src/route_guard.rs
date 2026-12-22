@@ -191,12 +191,22 @@ impl RouteIdentity {
 /// 就说明这个目录已被写入过数据, 不能当作全新目录处理.
 fn has_existing_shard_data(block_root: &Path) -> Result<bool, RouteGuardError> {
     match std::fs::read_dir(block_root) {
-        Ok(entries) => Ok(entries.flatten().any(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with("shard_"))
-        })),
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(|e| RouteGuardError::Io {
+                    path: block_root.display().to_string(),
+                    reason: e.to_string(),
+                })?;
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("shard_"))
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(RouteGuardError::Io {
             path: block_root.display().to_string(),
