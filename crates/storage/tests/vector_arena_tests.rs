@@ -308,6 +308,32 @@ fn strict_ack_survives_simulated_crash() {
 }
 
 #[test]
+fn complete_wal_record_crc_corruption_is_a_hard_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let arena_key = key(2);
+    let vector_meta = meta(2);
+    let mut arena = VectorArena::open(tmp.path(), arena_key.clone(), WalMode::Strict).unwrap();
+    arena.put(1, 1, &vector_meta, &[1.0, 0.0]).unwrap();
+    arena.put(2, 1, &vector_meta, &[0.0, 1.0]).unwrap();
+    let wal_path = arena.wal_path();
+    let mut wal = fs::read(&wal_path).unwrap();
+    wal[32] ^= 1;
+    fs::write(&wal_path, &wal).unwrap();
+    let wal_len = wal.len();
+    drop(arena);
+
+    let error = match VectorArena::open(tmp.path(), arena_key, WalMode::Strict) {
+        Ok(_) => panic!("corrupt WAL must fail to open"),
+        Err(error) => error,
+    };
+    assert!(matches!(
+        error,
+        VectorArenaError::Wal(storage::vector_arena_wal::WalError::ChecksumMismatch { .. })
+    ));
+    assert_eq!(fs::metadata(wal_path).unwrap().len(), wal_len as u64);
+}
+
+#[test]
 fn torn_wal_tail_is_truncated_on_recover() {
     let tmp = tempfile::tempdir().unwrap();
     let arena_key = key(1);
@@ -362,6 +388,24 @@ fn arena_key_partitions_are_isolated() {
     assert_ne!(first.arena_id(), second.arena_id());
     assert_vector(&first, &first_location, &vector_meta, &first_values);
     assert_vector(&second, &second_location, &vector_meta, &second_values);
+}
+
+#[test]
+fn overwrite_and_single_extent_delete_mark_compaction_dirty() {
+    let tmp = tempfile::tempdir().unwrap();
+    let arena_key = key(2);
+    let vector_meta = meta(2);
+    let mut arena = VectorArena::open(tmp.path(), arena_key, WalMode::Strict).unwrap();
+    arena.put(1, 1, &vector_meta, &[1.0, 0.0]).unwrap();
+    arena.put(1, 2, &vector_meta, &[0.0, 1.0]).unwrap();
+    assert!(arena.should_compact());
+    arena.compact().unwrap();
+    assert!(!arena.should_compact());
+    arena.delete(1, 2).unwrap();
+    assert!(arena.should_compact());
+    arena.compact().unwrap();
+    assert!(arena.is_empty());
+    assert!(!arena.should_compact());
 }
 
 #[test]

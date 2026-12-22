@@ -412,6 +412,7 @@ impl WalWriter {
         table: &str,
         pkey: &[u8],
         vector_id: u64,
+        generation: u64,
         seq: u64,
     ) -> io::Result<()> {
         encode_record_v2(
@@ -422,7 +423,7 @@ impl WalWriter {
             pkey,
             None,
             vector_id,
-            0,
+            generation,
             seq,
         )
     }
@@ -604,6 +605,17 @@ mod tests {
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].kind, WalRecordKind::VectorPut);
         assert_eq!(recs[0].txn_id, 77);
+    }
+
+    #[test]
+    fn vector_delete_record_roundtrip_preserves_identity() {
+        let mut buf = Vec::new();
+        encode_record_v2(&mut buf, OP_VECTOR_DEL, "db", "t", b"key", None, 42, 7, 99).unwrap();
+        let recs = decode_records(&buf);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].kind, WalRecordKind::VectorDelete);
+        assert_eq!(recs[0].data_id, 42);
+        assert_eq!(recs[0].txn_id, 7);
     }
 
     #[test]

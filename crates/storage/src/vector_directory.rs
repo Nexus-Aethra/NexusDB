@@ -90,8 +90,14 @@ impl StorageEngine {
         if existed {
             self.commit_epoch.advance();
             if let Some(wal) = self.wal.as_mut()
-                && let Err(error) =
-                    wal.append_vector_del(db, table, &pkey, 0, self.commit_epoch.get())
+                && let Err(error) = wal.append_vector_del(
+                    db,
+                    table,
+                    &pkey,
+                    old_ref.map(|reference| reference.vector_id).unwrap_or(0),
+                    old_ref.map(|reference| reference.generation).unwrap_or(0),
+                    self.commit_epoch.get(),
+                )
             {
                 if let Some(old) = old_ref {
                     put_vector_ref_raw(&mut self.pager, root, &pkey, old).await?;
@@ -148,7 +154,13 @@ impl StorageEngine {
                 }
             }
             WalRecordKind::VectorDelete => {
-                delete_vector_ref_raw(&mut self.pager, root, &record.pkey).await?;
+                if let Some(current) =
+                    lookup_vector_ref_raw(&mut self.pager, root, &record.pkey).await?
+                    && current.vector_id == record.data_id
+                    && current.generation == record.txn_id
+                {
+                    delete_vector_ref_raw(&mut self.pager, root, &record.pkey).await?;
+                }
             }
             _ => return Err(RegistryError::TableOp("not a vector WAL record".into())),
         }

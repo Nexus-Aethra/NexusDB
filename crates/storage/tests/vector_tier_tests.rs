@@ -443,6 +443,57 @@ fn chunk_cache_generation_is_extent_scoped_not_vector_scoped() {
 }
 
 #[test]
+fn direct_arena_recreate_does_not_reuse_shared_cache_bytes() {
+    use storage::vector::{ArenaKey, DTYPE_F32, LAYOUT_ID_CODE, VectorMeta};
+    use storage::vector_arena::VectorArena;
+    use storage::wal::WalMode;
+
+    let directory = tempfile::tempdir().unwrap();
+    let key = ArenaKey {
+        scope: "incarnation".to_owned(),
+        layout_id: LAYOUT_ID_CODE,
+        dim: 2,
+        dtype: DTYPE_F32,
+    };
+    let cache = HostVectorCache::with_budget(budget(
+        8 * 1024 * 1024,
+        0,
+        8 * 1024 * 1024,
+        4,
+        8 * 1024 * 1024,
+    ));
+    let reference = VectorRef {
+        vector_id: 42,
+        generation: 1,
+    };
+    let mut arena = VectorArena::open(directory.path(), key.clone(), WalMode::Off).unwrap();
+    arena.put(42, 1, &VectorMeta::new(2), &[1.0, 0.0]).unwrap();
+    drop(arena);
+    let arena = Arc::new(VectorArena::open(directory.path(), key.clone(), WalMode::Off).unwrap());
+    let store = ShardVectorStore::new_with_cache(arena.clone(), arena, cache.clone());
+    let located = store.locate(reference).unwrap();
+    let descriptor = store.chunk_descriptor(located, 0);
+    read_now(&store, descriptor);
+    read_now(&store, descriptor);
+    drop(store);
+
+    let mut arena = VectorArena::open(directory.path(), key, WalMode::Off).unwrap();
+    arena.put(42, 1, &VectorMeta::new(2), &[9.0, 9.0]).unwrap();
+    let arena = Arc::new(arena);
+    let store = ShardVectorStore::new_with_cache(arena.clone(), arena, cache);
+    let located = store.locate(reference).unwrap();
+    let descriptor = store.chunk_descriptor(located, 0);
+    let handle = read_now(&store, descriptor);
+    let start = located.offset as usize;
+    let end = start + located.len as usize;
+    let expected: Vec<u8> = [9.0f32, 9.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    assert_eq!(&handle.as_slice()[start..end], expected.as_slice());
+}
+
+#[test]
 fn real_arena_chunk_read_uses_synchronous_extent_io() {
     use storage::vector::{ArenaKey, DTYPE_F32, LAYOUT_ID_CODE, VectorMeta};
     use storage::vector_arena::VectorArena;

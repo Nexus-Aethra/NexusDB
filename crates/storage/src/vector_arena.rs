@@ -11,6 +11,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::file_at::FileAt;
 use crate::vector::{
@@ -35,6 +36,8 @@ pub const PAGE_VERSION: u16 = 1;
 pub const PAGE_TYPE_VECTOR: u16 = 1;
 pub const PAGE_TYPE_DELTA: u16 = 2;
 pub const PAGE_TYPE_TOMBSTONE: u16 = 3;
+
+static NEXT_ARENA_INCARNATION: AtomicU64 = AtomicU64::new(1);
 
 const INITIAL_PAYLOAD_PADDING: usize = PAGE_SLOT_BASE - PAGE_HEADER_LEN;
 
@@ -96,6 +99,7 @@ pub struct VectorArena {
     poisoned: bool,
     manifest_dirty: bool,
     compaction_dirty: bool,
+    incarnation: u64,
 }
 
 impl VectorArena {
@@ -153,6 +157,7 @@ impl VectorArena {
             poisoned: false,
             manifest_dirty: false,
             compaction_dirty: false,
+            incarnation: NEXT_ARENA_INCARNATION.fetch_add(1, Ordering::Relaxed),
         };
 
         let records = if let Some(wal) = &arena.wal {
@@ -251,6 +256,10 @@ impl VectorArena {
             generation,
         )?;
 
+        if self.manifest.vectors.contains_key(&vector_id) {
+            self.mark_compaction_dirty()?;
+            self.compaction_dirty = true;
+        }
         if self.wal_mode != WalMode::Off
             && let Some(wal) = &mut self.wal
         {
@@ -642,6 +651,10 @@ impl VectorArena {
         self.arena_id
     }
 
+    pub fn incarnation(&self) -> u64 {
+        self.incarnation
+    }
+
     pub fn epoch(&self) -> u64 {
         self.manifest.epoch
     }
@@ -754,7 +767,7 @@ impl VectorArena {
 
     /// Reports whether compaction is likely to reclaim meaningful space.
     pub fn should_compact(&self) -> bool {
-        self.compaction_dirty && self.manifest.extents.len() > 1
+        self.compaction_dirty
     }
 
     pub fn manifest_path(&self) -> PathBuf {

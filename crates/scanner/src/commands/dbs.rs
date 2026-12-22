@@ -162,7 +162,7 @@ pub fn run<W: Write>(globals: &Globals, mut out: W) -> Result<u8> {
                         .field(entry.name.clone())
                         .field(format_vpid(root_vpid, globals.hex_vpid))
                         .field(root_type)
-                        .field("segment_v2")
+                        .field(entry.format.as_str())
                         .field(db_page_size.to_string())
                         .field(entry.page_size.to_string());
                     human_row(&mut out, &row)?;
@@ -192,7 +192,7 @@ pub fn run<W: Write>(globals: &Globals, mut out: W) -> Result<u8> {
                                 .map(|r| format!("{:?}", r.page_type))
                                 .unwrap_or_else(|| "?".to_string()),
                         )
-                        .field("format", "segment_v2")
+                        .field("format", entry.format.as_str())
                         .field("db_page_size", *db_page_size as u64)
                         .field("page_size", entry.page_size as u64);
                     json_row(&mut out, &obj)?;

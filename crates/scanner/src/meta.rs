@@ -44,6 +44,22 @@ pub fn decode_meta_page(page: &[u8]) -> Result<Vec<(String, u64)>, MetaError> {
         .collect())
 }
 
+/// Table storage format decoded by the offline scanner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableFormat {
+    SegmentV2,
+    VectorArena,
+}
+
+impl TableFormat {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SegmentV2 => "segment_v2",
+            Self::VectorArena => "vector_arena",
+        }
+    }
+}
+
 /// TableDirectory entry decoded by the scanner. The 16-byte segment_v2
 /// and vector_arena forms are accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +67,7 @@ pub struct TableDirEntry {
     pub name: String,
     pub root_vpid: u64,
     pub page_size: u16,
+    pub format: TableFormat,
 }
 
 /// Open a single leaf page as a table directory and list every (table_name,
@@ -83,13 +100,14 @@ fn walk_meta_entries(page: &[u8], item_start: usize) -> Result<Vec<TableDirEntry
                 return Err("expected empty sentinel at item 0".into());
             }
         } else {
-            let (root_vpid, page_size) = decode_table_value(item.value, i)?;
+            let (root_vpid, page_size, format) = decode_table_value(item.value, i)?;
             let name = String::from_utf8(full_key.clone())
                 .map_err(|_| format!("non-utf8 name at item {i}: {full_key:?}"))?;
             out.push(TableDirEntry {
                 name,
                 root_vpid,
                 page_size,
+                format,
             });
         }
         prev_key = full_key;
@@ -97,7 +115,7 @@ fn walk_meta_entries(page: &[u8], item_start: usize) -> Result<Vec<TableDirEntry
     Ok(out)
 }
 
-fn decode_table_value(value: &[u8], item_idx: usize) -> Result<(u64, u16), String> {
+fn decode_table_value(value: &[u8], item_idx: usize) -> Result<(u64, u16, TableFormat), String> {
     if value.len() != TABLE_ENTRY_SEGMENT_V2_LEN {
         return Err(format!(
             "table value at item {item_idx} should be 16 bytes, got {}",
@@ -105,19 +123,22 @@ fn decode_table_value(value: &[u8], item_idx: usize) -> Result<(u64, u16), Strin
         ));
     }
     let root_vpid = u64::from_le_bytes(value[0..8].try_into().expect("8B"));
-    let format = value[8];
-    if !matches!(format, TABLE_FORMAT_SEGMENT_V2 | TABLE_FORMAT_VECTOR_ARENA) {
-        return Err(format!(
-            "unsupported table format {format} at item {item_idx}"
-        ));
-    }
+    let format = match value[8] {
+        TABLE_FORMAT_SEGMENT_V2 => TableFormat::SegmentV2,
+        TABLE_FORMAT_VECTOR_ARENA => TableFormat::VectorArena,
+        format => {
+            return Err(format!(
+                "unsupported table format {format} at item {item_idx}"
+            ));
+        }
+    };
     let page_size = u16::from_le_bytes(value[9..11].try_into().expect("2B"));
     if !page::SUPPORTED_PAGE_SIZES.contains(&(page_size as usize)) {
         return Err(format!(
             "unsupported table page size {page_size} at item {item_idx}"
         ));
     }
-    Ok((root_vpid, page_size))
+    Ok((root_vpid, page_size, format))
 }
 
 /// Walk a MetaPage leaf (sentinel at item 0, then db entries).
@@ -260,10 +281,10 @@ mod tests {
         let mut value = vectors;
         value[8] = TABLE_FORMAT_VECTOR_ARENA;
         let page = synth_leaf_with(&[(b"vectors", &value)]);
-        assert_eq!(
-            list_table_dir_leaf(&page).unwrap(),
-            vec![("vectors".to_string(), 42)]
-        );
+        let entries = list_table_dir_entries(&page).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].format, TableFormat::VectorArena);
+        assert_eq!(entries[0].format.as_str(), "vector_arena");
     }
 
     #[test]

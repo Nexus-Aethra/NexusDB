@@ -69,7 +69,7 @@ impl VectorDirectory for VectorArena {
     }
 
     fn cache_namespace(&self) -> u64 {
-        self.arena_id()
+        self.incarnation()
     }
 }
 

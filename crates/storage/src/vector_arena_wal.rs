@@ -96,6 +96,8 @@ pub enum WalError {
     UnsupportedVersion { actual: u16 },
     #[error("invalid VectorArena WAL record: {0}")]
     InvalidRecord(String),
+    #[error("VectorArena WAL checksum mismatch: stored {stored:#010x}, computed {computed:#010x}")]
+    ChecksumMismatch { stored: u32, computed: u32 },
     #[error("VectorArena WAL record is too large: {actual} bytes")]
     RecordTooLarge { actual: u32 },
 }
@@ -204,17 +206,11 @@ fn scan(path: &Path) -> Result<(Vec<WalRecord>, u64), WalError> {
         }
         let magic = read_u32(&header, 0);
         if magic != WAL_MAGIC {
-            if offset == 0 {
-                return Err(WalError::InvalidMagic { actual: magic });
-            }
-            break;
+            return Err(WalError::InvalidMagic { actual: magic });
         }
         let version = read_u16(&header, 4);
         if version != WAL_VERSION {
-            if offset == 0 {
-                return Err(WalError::UnsupportedVersion { actual: version });
-            }
-            break;
+            return Err(WalError::UnsupportedVersion { actual: version });
         }
         let record_type = read_u16(&header, 6);
         let record_len = read_u32(&header, 8);
@@ -243,8 +239,12 @@ fn scan(path: &Path) -> Result<(Vec<WalRecord>, u64), WalError> {
         record_bytes.extend_from_slice(&payload);
         let stored_crc = read_u32(&record_bytes, 24);
         record_bytes[24..28].fill(0);
-        if crc32(&record_bytes) != stored_crc {
-            break;
+        let computed_crc = crc32(&record_bytes);
+        if computed_crc != stored_crc {
+            return Err(WalError::ChecksumMismatch {
+                stored: stored_crc,
+                computed: computed_crc,
+            });
         }
         let record = decode_record(record_type, read_u64(&header, 16), &payload)?;
         records.push(record);
