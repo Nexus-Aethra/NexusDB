@@ -205,7 +205,11 @@ impl StorageEngine {
         table: &str,
     ) -> Result<Option<u64>, RegistryError> {
         let db_handle = self.registry.open_db(db)?;
-        db_handle.open_table(&mut self.pager, table).await
+        let entry = db_handle.open_table_entry(&mut self.pager, table).await?;
+        if let Some(entry) = &entry {
+            ensure_segment_table_for_kv(db, table, entry)?;
+        }
+        Ok(entry.map(|entry| entry.root_vpid))
     }
 }
 
@@ -214,7 +218,7 @@ impl StorageEngine {
     /// 不存在则本 shard 本地创建 (幂等; shard 间物理隔离, 无需 2PC 协调).
     /// RESP 冒号前缀路由的自动建表入口, 由 shard 数据面在 op 执行前调用.
     pub async fn ensure_table(&mut self, db: &str, table: &str) -> Result<(), RegistryError> {
-        if self.open_table(db, table).await?.is_some() {
+        if self.table_entry(db, table).await?.is_some() {
             return Ok(());
         }
         match self.create_table(db, table).await {

@@ -33,16 +33,18 @@ impl MetaCache {
                 "flush_dirty requires no in-flight meta snapshots (drain the async backlog first)",
             ));
         }
-        let mut wrote_any = false;
+        let mut written: Vec<(usize, usize, usize)> = Vec::new();
         for (w, sub_start, sub_len) in self.dirty_runs() {
             let bytes = self.window_bytes_range(w, sub_start, sub_len);
             let offset = w as u64 * META_WINDOW_SIZE as u64 + sub_start as u64 * SUB_SIZE as u64;
             self.mate_file.write_at(&bytes, offset)?;
-            bit_range_clear(&mut self.dirty_sub[w], sub_start, sub_len);
-            wrote_any = true;
+            written.push((w, sub_start, sub_len));
         }
-        if wrote_any {
+        if !written.is_empty() {
             self.mate_file.sync_all()?;
+        }
+        for (w, sub_start, sub_len) in written {
+            bit_range_clear(&mut self.dirty_sub[w], sub_start, sub_len);
         }
         Ok(())
     }

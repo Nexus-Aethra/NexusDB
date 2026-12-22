@@ -148,3 +148,85 @@ fn legacy_tag_vec_get_is_unchanged_and_non_vector_tables_are_not_converted() {
     assert_eq!(results[5], BatchResult::GetVecValue(Some(canonical)));
     mgr.close().unwrap();
 }
+
+#[test]
+fn read_only_vector_ops_do_not_upgrade_segment_table() {
+    let (_tmp, mgr) = setup();
+    mgr.create_table("default", "cold").unwrap();
+    let cold: Arc<str> = Arc::from("cold");
+    let results = mgr.batch_ops(&[
+        BatchOp::GetVec {
+            db: db(),
+            table: cold.clone(),
+            scope: "scope".into(),
+            key: b"missing".to_vec(),
+        },
+        BatchOp::VecSearch {
+            db: db(),
+            table: cold.clone(),
+            scope: "scope".into(),
+            prefix: b"vec:scope:".to_vec(),
+            query: vec![1.0, 0.0],
+            metric: VectorMetric::L2,
+            k: 2,
+        },
+        BatchOp::DeleteVec {
+            db: db(),
+            table: cold.clone(),
+            scope: "scope".into(),
+            key: b"missing".to_vec(),
+        },
+        BatchOp::Put {
+            db: db(),
+            table: cold,
+            key: b"kv".to_vec(),
+            val: vec![TAG_VEC],
+        },
+    ]);
+    assert_eq!(results[0], BatchResult::GetVecValue(None));
+    assert_eq!(results[1], BatchResult::VecSearchResults(Vec::new()));
+    assert_eq!(results[2], BatchResult::DeleteExisted(false));
+    assert_eq!(results[3], BatchResult::PutOk);
+    mgr.close().unwrap();
+}
+
+#[test]
+fn vector_table_rejects_scan_keys_and_table_scan() {
+    let (_tmp, mgr) = setup();
+    assert!(matches!(
+        mgr.batch_ops(&[put_vec(b"a", "scope", payload(&[1.0, 0.0]))])[0],
+        BatchResult::PutVecOk(_)
+    ));
+    let results = mgr.batch_ops(&[
+        BatchOp::TableScan {
+            db: db(),
+            table: table(),
+            limit: 0,
+        },
+        BatchOp::ScanKeys {
+            db: db(),
+            table: table(),
+            start: Vec::new(),
+            end: Vec::new(),
+            prefix: Vec::new(),
+            limit: 0,
+            with_values: false,
+        },
+        get_vec(b"missing", "scope"),
+        search("missing", &[1.0, 0.0], 10),
+        delete_vec(b"missing", "scope"),
+    ]);
+    for result in &results[..2] {
+        let BatchResult::Error(msg) = result else {
+            panic!("expected vector-table format error, got {result:?}");
+        };
+        assert!(
+            msg.contains("vector table") && !msg.contains("bad page type"),
+            "unexpected scan error: {msg}"
+        );
+    }
+    assert_eq!(results[2], BatchResult::GetVecValue(None));
+    assert_eq!(results[3], BatchResult::VecSearchResults(Vec::new()));
+    assert_eq!(results[4], BatchResult::DeleteExisted(false));
+    mgr.close().unwrap();
+}

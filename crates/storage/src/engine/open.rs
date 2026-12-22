@@ -201,23 +201,25 @@ impl StorageEngine {
             )))
         })?;
         // ⭐ WAL (F60): 重放现存段 (填补上次 crash 的刷盘窗口), 完成后删段并
-        // 启用新 WalWriter. 段目录: 直达目录模式用 block_dir, 否则 block_root 根.
+        // 启用新 WalWriter. 即使本次以 Off 打开, 也要吸收并清理上一次运行残留的
+        // WAL 段, 否则之后切回 Strict/Periodic 会重放陈旧记录.
+        let wal_dir = if let Some(bd) = &opts.block_dir {
+            bd.clone()
+        } else {
+            block_root.clone()
+        };
+        let segs = crate::wal::WalWriter::existing_segments(&wal_dir, shard_id);
+        if !segs.is_empty() {
+            let replay_result = engine.replay_wal_segments(&segs).await;
+            // 无论重放是否完整, 已成功的产物先落盘, 保证重试幂等。
+            engine.flush_vector_tables().await?;
+            engine.pager.flush().await?;
+            engine.mark_vector_free_extents_durable();
+            engine.sync_segment_backends()?;
+            replay_result?;
+            crate::wal::WalWriter::purge_replayed(&segs);
+        }
         if opts.wal_mode != crate::wal::WalMode::Off {
-            let wal_dir = if let Some(bd) = &opts.block_dir {
-                bd.clone()
-            } else {
-                block_root.clone()
-            };
-            let segs = crate::wal::WalWriter::existing_segments(&wal_dir, shard_id);
-            if !segs.is_empty() {
-                let replay_result = engine.replay_wal_segments(&segs).await;
-                // 无论重放是否完整, 已成功的产物先落盘, 保证重试幂等。
-                engine.flush_vector_tables().await?;
-                engine.pager.flush().await?;
-                engine.sync_segment_backends()?;
-                replay_result?;
-                crate::wal::WalWriter::purge_replayed(&segs);
-            }
             engine.wal = Some(
                 crate::wal::WalWriter::open(
                     &wal_dir,

@@ -122,6 +122,23 @@ impl ComputeBackend for CpuComputeBackend {
         right: &[f32],
         metric: VectorMetric,
     ) -> Result<f32, IndexError> {
+        if left.len() != right.len() {
+            return Err(IndexError::InvalidComputeRequest(format!(
+                "vector lengths differ: {} != {}",
+                left.len(),
+                right.len()
+            )));
+        }
+        if left.iter().chain(right).any(|value| !value.is_finite()) {
+            return Err(IndexError::NonFiniteInput);
+        }
+        if left.is_empty() {
+            return match metric {
+                VectorMetric::L2 => Ok(0.0),
+                VectorMetric::InnerProduct => Ok(-0.0),
+                VectorMetric::Cosine => Err(IndexError::ZeroNormCosine),
+            };
+        }
         let request = ComputeRequest {
             op: ComputeOp::DistanceBatch,
             queries: VectorBatchView::new(left, left.len(), 1),

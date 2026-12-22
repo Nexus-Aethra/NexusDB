@@ -218,6 +218,9 @@ impl VectorTable {
         key: &[u8],
         payload: &[u8],
     ) -> Result<(VectorRef, bool), VectorTableError> {
+        if self.record_len_for(key, payload) > self.remaining_capacity() {
+            return Err(VectorTableError::ActiveFull);
+        }
         let _view = self.validate_payload(payload)?;
         let old = self.live.get(key).cloned();
         let vector_ref = match &old {

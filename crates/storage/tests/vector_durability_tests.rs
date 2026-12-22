@@ -117,7 +117,7 @@ fn sealed_wal_is_not_dropped_before_vector_checkpoint() {
 }
 
 #[test]
-fn stale_wal_replay_does_not_overwrite_new_vector_incarnation() {
+fn stale_wal_replay_does_not_overwrite_checkpointed_new_incarnation() {
     pollster::block_on(async {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -133,7 +133,8 @@ fn stale_wal_replay_does_not_overwrite_new_vector_incarnation() {
 
         let key = vector_key("docs", "a");
         let old_payload = payload(&[1.0, 0.0]);
-        let new_payload = payload(&[0.0, 1.0]);
+        let new_payload = payload(&[0.5, 0.5]);
+        // Old incarnation id=1, generations 1 and 2.
         engine
             .vector_table_put("default", "vectors", &key, &old_payload)
             .await
@@ -143,8 +144,11 @@ fn stale_wal_replay_does_not_overwrite_new_vector_incarnation() {
             .await
             .unwrap();
         engine.wal_barrier().await.unwrap();
-        engine.flush().await.unwrap();
+        let wal_path = root.join("shard_0.wal.000001");
+        let old_wal = std::fs::read(&wal_path).unwrap();
+        assert!(!old_wal.is_empty());
 
+        // New incarnation id=2, generation 1, checkpointed to disk.
         engine
             .vector_table_delete("default", "vectors", &key)
             .await
@@ -155,8 +159,9 @@ fn stale_wal_replay_does_not_overwrite_new_vector_incarnation() {
             .unwrap();
         engine.wal_barrier().await.unwrap();
         engine.flush().await.unwrap();
-        // WAL still contains old vector_id/gen records; replay must not let the
-        // older incarnation overwrite the checkpointed new incarnation.
+        // Drop the newer WAL tail on purpose: disk meta is newer than the only
+        // surviving WAL records, which must not overwrite it on replay.
+        std::fs::write(&wal_path, &old_wal).unwrap();
         std::mem::forget(engine);
 
         let mut engine = StorageEngine::open(options(root, WalMode::Strict))
