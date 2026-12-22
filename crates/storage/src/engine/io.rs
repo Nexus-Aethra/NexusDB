@@ -1,0 +1,155 @@
+use std::io;
+
+use crate::meta_cache::MetaCache;
+use crate::pager::Pager;
+use crate::registry::{DbHandle, DbRegistry, RegistryError};
+use crate::types::PAGE_SIZE;
+
+use super::types::StorageEngine;
+
+impl StorageEngine {
+    /// 写一个 page. 分配新 vpid, 走 nowchunks.
+    pub async fn put(&mut self, data: [u8; PAGE_SIZE]) -> io::Result<u64> {
+        self.pager
+            .create(crate::page_pool::PageBuf::from_array(data))
+            .await
+    }
+
+    /// 读 page 数据. 三源查找.
+    pub async fn get(&mut self, vpid: u64) -> io::Result<crate::page_pool::PageBuf> {
+        self.pager.read(vpid).await
+    }
+
+    /// 显式 flush: nowchunks → .block (pwrite + fsync) → chunk_list → meta flush.
+    pub async fn flush(&mut self) -> io::Result<()> {
+        self.sync_segment_backends()?;
+        self.flush_vector_tables().await?;
+        self.pager.flush().await?;
+        // ⭐ M3-1b: 统计随 flush 持久化 (重启后保留近似统计)
+        self.save_stats();
+        Ok(())
+    }
+
+    /// 隐式 flush 后 drop. **不**保证 fsync (调用方应先调 flush).
+    pub async fn close(mut self) -> io::Result<()> {
+        // ⭐ 退出完整性 (2026-07-26): 顺序必须是 **先 flush 后 drive**.
+        // flush 写 nowchunks 最新视图并清除同 key 的 stale pending (防回滚);
+        // drive_write_queue 再写剩余 pending (nowchunks 中无新版本的 chunk).
+        // 两步内部都保证 "chunk data 全部写完才刷 meta".
+        self.sync_segment_backends()?;
+        self.flush_vector_tables().await?;
+        self.pager.flush().await?;
+        self.pager.drive_write_queue().await?;
+        // ⭐ M3-1b: 统计落盘 (close 直调 pager.flush 绕过 engine.flush, 需显式 save)
+        self.save_stats();
+        // ⭐ WAL (F60): 正常关闭 = 全量已落盘, 全部段可删 (重启免重放)
+        if let Some(mut w) = self.wal.take() {
+            w.purge_all();
+        }
+        Ok(())
+    }
+
+    /// 暴露 meta cache (高级用法: 调试, 直接读写映射).
+    pub fn meta(&mut self) -> &mut MetaCache {
+        self.pager.meta()
+    }
+
+    // =================================================================
+    // ⭐ WAL (F60): shard 主循环接线面
+    // =================================================================
+
+    /// 当前 WAL 档位 (Off = 未启用).
+    pub fn wal_mode(&self) -> crate::wal::WalMode {
+        self.wal
+            .as_ref()
+            .map_or(crate::wal::WalMode::Off, |w| w.mode())
+    }
+
+    /// 有未持久化的 WAL 内容 (strict 档回复前判断是否需 barrier).
+    pub fn wal_needs_sync(&self) -> bool {
+        self.wal.as_ref().is_some_and(|w| w.needs_sync())
+    }
+
+    /// WAL 持久化屏障: buf 落盘 + fsync (strict 档回复前 / 显式 flush 前).
+    pub async fn wal_barrier(&mut self) -> io::Result<()> {
+        match self.wal.as_mut() {
+            Some(w) => w.flush_and_sync().await,
+            None => Ok(()),
+        }
+    }
+
+    /// Periodic 档心跳: 距上次 sync ≥ 1s 且有内容 → 落盘+fsync.
+    pub async fn wal_periodic_tick(&mut self) -> io::Result<()> {
+        const WAL_SYNC_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
+        match self.wal.as_mut() {
+            Some(w)
+                if w.mode() == crate::wal::WalMode::Periodic && w.periodic_due(WAL_SYNC_PERIOD) =>
+            {
+                w.flush_and_sync().await
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// 刷盘快照触发时调用 (同轮内无并发写): seal 当前段.
+    pub fn wal_seal(&mut self) {
+        if let Some(w) = self.wal.as_mut()
+            && let Err(e) = w.seal()
+        {
+            eprintln!("[storage] WAL seal failed (segment kept): {e}");
+        }
+    }
+
+    /// meta 全部持久化后调用: 删除 sealed 段 (其记录已由 chunk+meta 覆盖).
+    ///
+    /// ⭐ P0: 还必须无 nowchunks 驻留页 — meta 持久 ≠ 数据页持久; 若页面仅
+    /// 在 RAM, 删段后 crash 会丢已确认写. 驻留页由 128MB 上限触发的全量
+    /// flush 清理 (见 shard 主循环).
+    pub fn wal_drop_sealed_if_meta_flushed(&mut self) {
+        if self.pager.meta_all_flushed()
+            && !self.pager.has_dirty_nowchunks()
+            && self.segments_clean()
+            && let Some(w) = self.wal.as_mut()
+        {
+            w.drop_sealed();
+        }
+    }
+
+    /// sealed WAL 段总字节数 (保留上限判据).
+    pub fn wal_sealed_bytes(&self) -> u64 {
+        self.wal.as_ref().map_or(0, |w| w.sealed_bytes())
+    }
+
+    /// chunk_list 缓存大小 (测试 helper).
+    pub fn chunk_cache_len(&mut self) -> usize {
+        self.pager.chunk_cache_len()
+    }
+
+    /// 暴露内部 Pager (T10/T11 catalog 集成: 用于构造 TableDirectory / DbRegistry).
+    ///
+    /// **生命周期**: 返回的 `&mut Pager` 与 engine 内部 pager 同一生命周期.
+    /// 调用方不能在持此借用期间调 `engine.put/get/flush/close` (会双重 &mut).
+    pub fn pager_mut(&mut self) -> &mut Pager {
+        &mut self.pager
+    }
+
+    /// **辅助**: 同时拿 `&mut Pager` 和 `&mut DbRegistry`, 解决 caller 既要操作
+    /// pager 又要拿 DbHandle 的 split borrow 问题.
+    ///
+    /// **为什么需要**: `&mut self` 借整个 engine, `pager_mut()` 和 `registry_mut()`
+    /// 不能同时存在. 此方法用 destructure 借分开字段, 绕过 borrow checker.
+    pub fn split_pager_and_registry(&mut self) -> (&mut Pager, &mut DbRegistry) {
+        (&mut self.pager, &mut self.registry)
+    }
+
+    /// **辅助**: 同时拿 `&mut Pager` 和 `&mut DbHandle<db>`, 解决 split borrow.
+    /// db 不存在返回 `RegistryError::DbNotFound`.
+    pub fn pager_and_db(
+        &mut self,
+        db_name: &str,
+    ) -> Result<(&mut Pager, &mut DbHandle), RegistryError> {
+        let (pager, registry) = self.split_pager_and_registry();
+        let db_handle = registry.open_db(db_name)?;
+        Ok((pager, db_handle))
+    }
+}
