@@ -301,6 +301,7 @@ fn collect_block_files(block_dir: &Path) -> io::Result<Vec<(u32, std::path::Path
                 .parse::<u32>()
                 .ok()
                 .map(|n| (n.saturating_sub(1), e.path()))
+                .filter(|(file_id, _)| *file_id < crate::extent::EXTENT_FILE_ID_BASE)
         })
         .collect();
     files.sort_by_key(|(fid, _)| *fid);

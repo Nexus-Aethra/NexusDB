@@ -329,13 +329,14 @@ Probe with `NLOG_PROBE=1` → inspect `flush_coroutine_total_ns` / `drive_async_
 | Async flush depth | ≤ 8 chunks (`MAX_INFLIGHT_CHUNKS`) | overflow degrades to sync write |
 | Key / value caps | 1 KB / 1 MB | protocol layer; values > ~4 KB become overflow chains |
 
-### Packed vector arena (Phase 1)
+### Single-layer vector tables (Phase 1)
 
-- **Canonical vector bytes** live in packed, aligned `VectorArena` extents; the B+Tree leaf stores only a fixed 16B `VectorRef { vector_id, generation }`.
-- **CPU Flat exact search** supports `L2`, `IP`, and `COSINE`; the metric is immutable per scope. IVF/PQ/HNSW and GPU execution are later phases.
-- **Bounded tiering** shares one Host RAM budget per shard across scopes, uses arena-incarnation cache keys, and performs NVMe reads on lazy worker threads. `VECSEARCH` runs as a scheduler coroutine, yields on cold reads, and preserves per-connection pipeline order.
-- **Incremental WAL** appends arena/directory changes in Periodic/Strict mode; full manifests are checkpointed periodically, while `WalMode::Off` persists immediately.
-- **Recovery** replays the arena WAL and the VectorRef directory WAL, then rebuilds per-scope key mappings and the next vector id on shard startup.
+- **Dedicated vector tables** are created with a fixed `VectorIndexType` (`Flat` now; `Ivf`/`Hnsw` are reserved). The DB TableDirectory stores only table metadata and the `VectorMeta` root; there is no per-vector B+Tree. An empty `segment_v2` table is upgraded on first `PUTVEC` for backwards compatibility.
+- **Packed extents in existing `.block` files** — vector records live in contiguous 4 MiB chunk runs allocated by `ExtentAllocator` (4 × 1 MiB chunks, never crossing a file). Small metadata is COW-updated in `VectorMeta` pages, spilling to `VectorBlock` chains. The active buffer is sealed into immutable extents.
+- **Soft delete + incremental compaction** — deletes publish tombstones; only extents whose dead ratio crosses the threshold are rewritten, and freed runs are reused after checkpoint.
+- **CPU Flat exact search** supports `L2`, `IP`, and `COSINE`; table schema/metric is fixed on first insert. IVF/PQ/HNSW and GPU execution are later phases.
+- **Bounded tiering** shares one Host RAM budget per shard, keys cached extents by table incarnation, and reads whole extents on lazy worker threads. `VECSEARCH` runs as a scheduler coroutine, yields on cold reads, and preserves per-connection pipeline order.
+- **Shared WAL and recovery** — vector puts/deletes use the existing per-shard `VectorPut`/`VectorDelete` WAL records; recovery replays unflushed records and rebuilds the live key map from `VectorMeta` + extents. `WalMode::Off` persists on flush/close.
 - **Legacy `TAG_VEC`** data is not migrated; generic `GET` still rejects it with `ERR vector value requires GETVEC`.
 
 <details>
@@ -412,7 +413,7 @@ Implementation: [`crates/storage/src/overflow.rs`](./crates/storage/src/overflow
 | List | `LPUSH/RPUSH/LPOP/RPOP` (with count), `LLEN/LRANGE/LINDEX/LSET`, `LREM/LTRIM/LPOS/LINSERT` |
 | ZSet | `ZADD/ZREM/ZSCORE/ZMSCORE/ZCARD/ZCOUNT/ZINCRBY`, `ZRANGE/ZREVRANGE/ZRANGEBYSCORE/ZRANK/ZREVRANK`, `ZPOPMIN/ZPOPMAX`, `ZINTERSTORE/ZUNIONSTORE` |
 | Geo / Bitmap | `GEOADD/GEOPOS/GEODIST/GEOSEARCH` (52-bit geohash reusing ZSet dual index); `SETBIT/GETBIT/BITCOUNT/BITPOS` |
-| Vector | `PUTVEC/GETVEC/VECSEARCH/DELVEC` (packed canonical arena + CPU Flat exact Top-K) |
+| Vector | `PUTVEC/GETVEC/VECSEARCH/DELVEC` (single-layer vector table + packed block extents + CPU Flat exact Top-K) |
 | Connection | `PING/ECHO/AUTH/QUIT/HELLO/SELECT/COMMAND` (pipeline FIFO reordering, TCP_NODELAY) |
 
 > Not supported (recorded): TTL family, cross-key atomics (`BITOP/SMOVE/LMOVE/BLPOP`), ZSTORE `WEIGHTS/AGGREGATE`, Stream, HyperLogLog; MSETNX / Set algebra / `*STORE` are non-atomic across shards.

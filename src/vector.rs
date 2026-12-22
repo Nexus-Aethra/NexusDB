@@ -7,6 +7,7 @@ use shard_manager::{ComputeBackend, CpuComputeBackend, IndexError};
 use storage::vector::VectorError as CodecError;
 
 pub use storage::vector::{OwnedVector, VectorDtype, VectorMeta, VectorMetric};
+pub use storage::vector_table::VectorIndexType;
 
 /// One exact-search hit.  `id` is the point-key suffix without `vec:{scope}:`.
 #[derive(Debug, Clone, PartialEq)]

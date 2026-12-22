@@ -329,13 +329,14 @@ adaptive_lb = true             # 新连接 least-loaded 分发
 | 异步刷盘深度 | ≤ 8 chunk（`MAX_INFLIGHT_CHUNKS`） | 超限退化为同步写 |
 | key / value 上限 | 1 KB / 1 MB | 协议层；value > ~4 KB 自动切溢出页链 |
 
-### Packed VectorArena（Phase 1）
+### 单层向量表（Phase 1）
 
-- **向量 canonical 字节**存放在连续、对齐的 `VectorArena` extent 中；B+Tree leaf 只保存固定 16B 的 `VectorRef { vector_id, generation }`。
-- **CPU Flat 精确检索**支持 `L2`、`IP`、`COSINE`，同一 scope 的 metric 不可变；IVF/PQ/HNSW 与 GPU 执行属于后续阶段。
-- **有界分层**同一 shard 的所有 scope 共享一份 Host RAM 预算，缓存键包含 arena incarnation，NVMe 读取由懒创建 worker 线程执行；`VECSEARCH` 运行在 scheduler 协程中，冷读时让出 shard，并保持同连接 pipeline 顺序。
-- **增量 WAL**在 Periodic/Strict 模式追加 arena 与目录变更，全量 manifest 周期 checkpoint；`WalMode::Off` 立即持久化。
-- **恢复流程**重放 arena WAL 与 VectorRef 目录 WAL，然后在 shard 启动时重建各 scope 的 key 映射和下一个 vector id。
+- **专用向量表**建表时固定 `VectorIndexType`（当前支持 `Flat`，`Ivf`/`Hnsw` 预留）。DB TableDirectory 只保存表元数据与 `VectorMeta` 根页，不再为每个向量维护 B+Tree；首次 `PUTVEC` 时可将空的 `segment_v2` 表升级为向量表以兼容旧调用。
+- **复用现有 `.block` 的连续 extent** —— 向量记录存放在由 `ExtentAllocator` 分配的 4 MiB 连续 chunk run 中（4 × 1 MiB，不跨文件）。小元数据在 `VectorMeta` 页中 COW 更新，溢出时写入 `VectorBlock` 链；active buffer 满后封存为不可变 extent。
+- **软删除 + 增量 compaction** —— 删除写入 tombstone；只重写死记录比例超过阈值的 extent，释放的 chunk run 在 checkpoint 后复用。
+- **CPU Flat 精确检索**支持 `L2`、`IP`、`COSINE`，表 schema/metric 在首次写入时固定；IVF/PQ/HNSW 与 GPU 执行属于后续阶段。
+- **有界分层**同一 shard 共享一份 Host RAM 预算，缓存键包含表 incarnation，整块 extent 读取由懒创建 worker 线程执行；`VECSEARCH` 运行在 scheduler 协程中，冷读时让出 shard，并保持同连接 pipeline 顺序。
+- **复用现有 WAL 与恢复** —— 向量 put/delete 使用 per-shard WAL 的 `VectorPut`/`VectorDelete` 记录；恢复时重放未刷盘记录，并从 `VectorMeta` + extent 重建 live key 映射。`WalMode::Off` 在 flush/close 时持久化。
 - **旧 `TAG_VEC` 数据不迁移**；通用 `GET` 仍返回 `ERR vector value requires GETVEC`。
 
 <details>
@@ -412,7 +413,7 @@ Overflow 数据页:
 | List | `LPUSH/RPUSH/LPOP/RPOP`（含 count）、`LLEN/LRANGE/LINDEX/LSET`、`LREM/LTRIM/LPOS/LINSERT` |
 | ZSet | `ZADD/ZREM/ZSCORE/ZMSCORE/ZCARD/ZCOUNT/ZINCRBY`、`ZRANGE/ZREVRANGE/ZRANGEBYSCORE/ZRANK/ZREVRANK`、`ZPOPMIN/ZPOPMAX`、`ZINTERSTORE/ZUNIONSTORE` |
 | Geo / Bitmap | `GEOADD/GEOPOS/GEODIST/GEOSEARCH`（52-bit geohash 复用 ZSet 双索引）；`SETBIT/GETBIT/BITCOUNT/BITPOS` |
-| Vector | `PUTVEC/GETVEC/VECSEARCH/DELVEC`（packed canonical arena + CPU Flat 精确 Top-K） |
+| Vector | `PUTVEC/GETVEC/VECSEARCH/DELVEC`（单层向量表 + .block 连续 extent + CPU Flat 精确 Top-K） |
 | 连接 | `PING/ECHO/AUTH/QUIT/HELLO/SELECT/COMMAND`（pipeline FIFO 重排，TCP_NODELAY） |
 
 > 未支持（记录在案）：TTL 族、跨 key 原子（`BITOP/SMOVE/LMOVE/BLPOP`）、ZSTORE 的 `WEIGHTS/AGGREGATE`、Stream、HyperLogLog；MSETNX / Set 代数 / `*STORE` 跨 shard 非原子。

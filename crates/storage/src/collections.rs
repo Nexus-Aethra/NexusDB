@@ -967,9 +967,18 @@ impl StorageEngine {
         for db in dbs {
             let tables = self.list_tables(&db)?;
             for table in tables {
-                let Some(root) = self.open_table(&db, &table).await? else {
+                let Some(entry) = self.table_entry(&db, &table).await? else {
                     continue;
                 };
+                // Vector tables have their own root page format and no segment
+                // composite rows; never scan them with the B+Tree walker.
+                if !matches!(
+                    entry.table_format(),
+                    Some(crate::table_directory::TableFormat::SegmentV2)
+                ) {
+                    continue;
+                }
+                let root = entry.root_vpid;
                 // ⭐ Y1: 顺路重建 SQL 表的索引 bloom — 探 [$] schema 行,
                 // 有则扫全部 [I] 索引行喂 bloom (重启后剪枝照样生效, 无假阴性)
                 if self

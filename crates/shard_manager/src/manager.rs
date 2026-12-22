@@ -1321,7 +1321,7 @@ impl ShardManager {
 
     /// **2PC**: 创建表 (跨所有 shard), 固定使用 segment_v2.
     pub fn create_table(&self, db: &str, table: &str) -> ShardResult<u64> {
-        self.create_table_inner(db, table, None)
+        self.create_table_inner(db, table, None, None)
     }
 
     /// **2PC**: 创建指定页大小的表, 固定使用 segment_v2.
@@ -1331,7 +1331,17 @@ impl ShardManager {
         table: &str,
         page_size: u16,
     ) -> ShardResult<u64> {
-        self.create_table_inner(db, table, Some(page_size))
+        self.create_table_inner(db, table, Some(page_size), None)
+    }
+
+    /// **2PC**: 跨所有 shard 创建固定 index_type 的专用向量表.
+    pub fn create_vector_table(
+        &self,
+        db: &str,
+        table: &str,
+        index_type: storage::vector_table::VectorIndexType,
+    ) -> ShardResult<u64> {
+        self.create_table_inner(db, table, None, Some(index_type.code()))
     }
 
     fn create_table_inner(
@@ -1339,6 +1349,7 @@ impl ShardManager {
         db: &str,
         table: &str,
         page_size: Option<u16>,
+        vector_index_type: Option<u8>,
     ) -> ShardResult<u64> {
         let num_shards = self.num_shards;
         if num_shards == 0 {
@@ -1357,6 +1368,7 @@ impl ShardManager {
                 db: db.to_string(),
                 table: table.to_string(),
                 page_size,
+                vector_index_type,
                 txn_id,
                 reply: tx,
             };
@@ -1577,7 +1589,7 @@ impl ShardManager {
 
     /// 异步 2PC create_table, 固定使用 segment_v2.
     pub async fn create_table_async(&self, db: &str, table: &str) -> ShardResult<u64> {
-        self.create_table_async_inner(db, table, None).await
+        self.create_table_async_inner(db, table, None, None).await
     }
 
     /// 异步 2PC create_table (显式页大小), 固定使用 segment_v2.
@@ -1587,7 +1599,18 @@ impl ShardManager {
         table: &str,
         page_size: u16,
     ) -> ShardResult<u64> {
-        self.create_table_async_inner(db, table, Some(page_size))
+        self.create_table_async_inner(db, table, Some(page_size), None)
+            .await
+    }
+
+    /// 异步 2PC: 创建固定 index_type 的专用向量表.
+    pub async fn create_vector_table_async(
+        &self,
+        db: &str,
+        table: &str,
+        index_type: storage::vector_table::VectorIndexType,
+    ) -> ShardResult<u64> {
+        self.create_table_async_inner(db, table, None, Some(index_type.code()))
             .await
     }
 
@@ -1596,6 +1619,7 @@ impl ShardManager {
         db: &str,
         table: &str,
         page_size: Option<u16>,
+        vector_index_type: Option<u8>,
     ) -> ShardResult<u64> {
         let num_shards = self.num_shards;
         if num_shards == 0 {
@@ -1613,6 +1637,7 @@ impl ShardManager {
                 db: db.to_string(),
                 table: table.to_string(),
                 page_size,
+                vector_index_type,
                 txn_id,
                 reply: tx,
             };

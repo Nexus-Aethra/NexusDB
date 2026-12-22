@@ -313,6 +313,18 @@ impl Database {
             .create_table_with_options(&self.name, &name, page_size)?;
         Ok(self.table(name))
     }
+
+    /// Creates a dedicated single-layer vector table with a fixed index family.
+    pub fn create_vector_table(
+        &self,
+        name: impl Into<Arc<str>>,
+        index_type: crate::vector::VectorIndexType,
+    ) -> EmbeddedResult<Table> {
+        let name = name.into();
+        self.manager
+            .create_vector_table(&self.name, &name, index_type)?;
+        Ok(self.table(name))
+    }
 }
 
 impl Table {

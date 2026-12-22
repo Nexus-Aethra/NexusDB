@@ -139,6 +139,8 @@ pub enum ShardRequest {
         table: String,
         /// 显式页大小 (None = 继承所属 DB 的页大小).
         page_size: Option<u16>,
+        /// Some = 创建向量表并固定索引类型；None = segment_v2 表.
+        vector_index_type: Option<u8>,
         txn_id: TxnId,
         reply: ReplySender,
     },

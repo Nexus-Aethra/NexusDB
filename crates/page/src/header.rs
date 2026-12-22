@@ -58,6 +58,12 @@ pub enum PageType {
     Overflow = 4,
     /// ⭐ 大 value 溢出索引页: header + count + vpid 数组 (storage 层管理).
     OverflowIndex = 5,
+    /// Vector table root metadata page.
+    VectorMeta = 6,
+    /// Vector table metadata/catalog chain page.
+    VectorBlock = 7,
+    /// Vector packed extent header page (first 4 KiB of a contiguous chunk run).
+    VectorExtent = 8,
 }
 
 impl PageType {
@@ -68,6 +74,9 @@ impl PageType {
             3 => Some(PageType::Leaf),
             4 => Some(PageType::Overflow),
             5 => Some(PageType::OverflowIndex),
+            6 => Some(PageType::VectorMeta),
+            7 => Some(PageType::VectorBlock),
+            8 => Some(PageType::VectorExtent),
             _ => None,
         }
     }
