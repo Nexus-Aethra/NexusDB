@@ -803,6 +803,9 @@ pub(crate) fn shard_thread_main(
                                         }
                                     },
                                     crate::request::BatchOp::SegmentStats { .. } => Ok(()),
+                                    // ⭐ 推理地基 P1: 代际查询不涉及表, 跳过惰性建表
+                                    // (它的 locator 是空 db/table, ensure_table 必失败)
+                                    crate::request::BatchOp::CommitEpoch => Ok(()),
                                     _ => {
                                         let (db, table, _) = op.locator();
                                         block_on_io(e.ensure_table(db, table))
@@ -822,6 +825,10 @@ pub(crate) fn shard_thread_main(
                                 BatchOp::EstimateRowCount { db, table } => BatchResult::RowCount(
                                     e.estimate_row_count(&db, &table).unwrap_or(0),
                                 ),
+                                // ⭐ 推理地基 P1: 本 shard 提交代际 (只读)
+                                BatchOp::CommitEpoch => {
+                                    BatchResult::CommitEpochValue(e.commit_epoch().get())
+                                }
                                 // ⭐ M3-4: distinct 估计 (只读)
                                 BatchOp::EstimateDistinct { db, table, iids } => {
                                     BatchResult::DistinctCounts(

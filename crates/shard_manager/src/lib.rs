@@ -50,6 +50,7 @@ pub mod latency_probe;
 pub mod manager;
 pub mod reply;
 pub mod request;
+pub mod route_guard;
 pub mod router;
 pub mod shard_thread;
 pub mod task_inbox;
@@ -61,7 +62,7 @@ pub use latency_probe::PROBE;
 pub use coordinator::TwoPhaseCoordinator;
 pub use error::{ShardError, ShardResult};
 pub use inbox::{ShardInbox, SharedInbox};
-pub use manager::{DbDirView, ReplySink, ShardManager, ShardManagerOptions};
+pub use manager::{ClusterSnapshot, DbDirView, ReplySink, ShardManager, ShardManagerOptions};
 pub use reply::{PendingReply, ReplyFuture, ReplySender};
 pub use request::IndexHint;
 pub use request::KeySetHint;
@@ -69,6 +70,11 @@ pub use request::{
     BatchOp, BatchResult, ShardId, ShardReply, ShardRequest, ShardResponse, ShardTask, TaskResult,
 };
 pub use request::{PredOp, ScanPred};
-pub use router::{HashRouter, Router, route_hash};
+pub use route_guard::{ROUTE_MODE_FILE, RouteGuardError, RouteIdentity, guard_route_identity};
+pub use router::{
+    ConfigRouter, FNV1A64_OFFSET, FNV1A64_PRIME, Fnv1a64, HashAlgorithm, HashRouter, Router,
+    RoutingConfig, RoutingPolicy, active_routing, fnv1a64, route_active, route_hash,
+    route_hash_with, route_with, set_active_routing,
+};
 pub use task_inbox::{SharedTaskInbox, TaskInbox};
 pub use task_reply_bus::{ReplyBusSet, SharedTaskReplyBus, TaskReplyBus};

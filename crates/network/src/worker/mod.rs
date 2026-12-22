@@ -677,6 +677,7 @@ pub(crate) fn batch_result_to_response(result: &BatchResult) -> Response {
         BatchResult::SegmentStats(_) => Response::PutOk, // segment stats 不走 Binary
         BatchResult::ProjRows(_) => Response::PutOk, // JOIN 不走 Binary
         BatchResult::RowCount(_) => Response::PutOk, // M3-2 行数估计不走 Binary
+        BatchResult::CommitEpochValue(_) => Response::PutOk, // P1 代际查询不走 Binary
         BatchResult::DistinctCounts(_) => Response::PutOk, // M3-4 distinct 不走 Binary
         BatchResult::RangeBounds(_) => Response::PutOk, // M3-5 min/max 不走 Binary
         // ⭐ Phase Scan: 列表扫描只暴露给嵌入式 API, Binary 门面不会触发

@@ -196,6 +196,11 @@ pub struct StorageEngine {
     /// the single-threaded engine so normal hot-path operation pays nothing.
     pub(crate) put_trace_enabled: bool,
     pub(crate) last_put_trace: Option<PutPathTrace>,
+    /// ⭐ 推理地基 P1: 提交代际计数 (单调递增, 每次物理写入 +1).
+    ///
+    /// 只用于「单次推导过程内」判定数据是否变动 —— 推理需要在稳定视图上
+    /// 迭代到不动点, 否则结论不可复现. 进程内计数, 不持久化, 不跨重启比较.
+    pub(crate) commit_epoch: crate::snapshot::CommitEpoch,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -213,6 +218,41 @@ pub struct PutPathTrace {
 pub(crate) type SchemaSlot = Option<std::sync::Arc<crate::schema::TableSchema>>;
 
 impl StorageEngine {
+    // =================================================================
+    // ⭐ 推理地基 P1: 稳定读视图 (提交代际 + 快照令牌)
+    // =================================================================
+
+    /// 当前提交代际.
+    ///
+    /// 单调递增, 每次物理写入 +1. 进程内计数, 不持久化, 不跨重启比较.
+    pub fn commit_epoch(&self) -> crate::snapshot::CommitEpoch {
+        self.commit_epoch
+    }
+
+    /// 取一份快照令牌 (当前代际的句柄).
+    ///
+    /// 推理迭代开始时取令牌, 结束时用 [`Self::snapshot_status`] 判定视图是否
+    /// 在迭代期间发生变动 —— 未变动则结论可复现, 否则需重算.
+    pub fn snapshot_token(&self) -> crate::snapshot::SnapshotToken {
+        crate::snapshot::SnapshotToken::new(self.commit_epoch)
+    }
+
+    /// 判定自令牌以来视图是否稳定.
+    pub fn snapshot_status(
+        &self,
+        token: crate::snapshot::SnapshotToken,
+    ) -> crate::snapshot::SnapshotStatus {
+        let token_epoch = token.epoch();
+        if token_epoch == self.commit_epoch {
+            crate::snapshot::SnapshotStatus::Stable
+        } else {
+            crate::snapshot::SnapshotStatus::Stale {
+                token_epoch: token_epoch.get(),
+                current_epoch: self.commit_epoch.get(),
+            }
+        }
+    }
+
     /// ⭐ Q1: schema 镜像读 (外层 None = 未加载过, 内层 None = 确认无 schema).
     pub(crate) fn schema_cache_get(&self, db: &str, table: &str) -> Option<&SchemaSlot> {
         self.schemas.get(&(db.to_string(), table.to_string()))
@@ -418,6 +458,7 @@ impl StorageEngine {
             stats_path,
             put_trace_enabled: std::env::var("NLOG_PROBE").is_ok_and(|value| value == "1"),
             last_put_trace: None,
+            commit_epoch: crate::snapshot::CommitEpoch::ZERO,
         };
         // ⭐ M3-1b: 加载持久化统计 (缺失/损坏 → 空统计, 无碍)
         engine.load_stats();
@@ -737,9 +778,13 @@ impl StorageEngine {
         name: &str,
         page_size: u16,
     ) -> Result<(), RegistryError> {
+        // DDL 在 registry 内部可能先改内存视图再写 MetaPage. 采用保守推进:
+        // 即使后续写失败, 也不能让快照误判为稳定.
+        self.commit_epoch.advance();
         self.registry
             .create_db_with_page_size(&mut self.pager, name, page_size)
-            .await
+            .await?;
+        Ok(())
     }
 
     /// Immutable page size recorded for a db.
@@ -750,6 +795,8 @@ impl StorageEngine {
     /// 删除一个 db，并同步清理 segment 数据目录。
     pub async fn drop_db(&mut self, name: &str) -> Result<(), RegistryError> {
         self.checkpoint_wal_before_handle_reuse().await?;
+        // registry 可能先移除内存视图再写 MetaPage; 写失败也必须视为视图可能已变.
+        self.commit_epoch.advance();
         self.registry.drop_db(&mut self.pager, name).await?;
         // Persist db metadata deletion before removing segment/handle state.
         self.flush().await.map_err(RegistryError::Io)?;
@@ -836,9 +883,11 @@ impl StorageEngine {
             )));
         }
         let db_handle = self.registry.open_db(db)?;
-        db_handle
+        self.commit_epoch.advance();
+        let root = db_handle
             .create_table_segment(&mut self.pager, table, page_size)
-            .await
+            .await?;
+        Ok(root)
     }
 
     /// 删除指定 db 中的一张表.
@@ -848,8 +897,13 @@ impl StorageEngine {
             .table_entry(db, table)
             .await?
             .map(|entry| entry.root_vpid);
+        if root.is_none() {
+            return Ok(false);
+        }
         let db_handle = self.registry.open_db(db)?;
+        self.commit_epoch.advance();
         let dropped = db_handle.drop_table(&mut self.pager, table).await?;
+        debug_assert!(dropped);
         // Directory deletion must be durable before handles can be recycled.
         self.flush().await.map_err(RegistryError::Io)?;
         if dropped && let Some(root) = root {

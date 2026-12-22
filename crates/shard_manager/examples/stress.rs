@@ -221,6 +221,7 @@ fn main() {
                                     | BatchResult::RangeBounds(_)
                                     | BatchResult::Keys(_)
                                     | BatchResult::KeysWithValues(_)
+                                    | BatchResult::CommitEpochValue(_)
                                     | BatchResult::MultiPutOk => {
                                         match op_type {
                                             0 => {

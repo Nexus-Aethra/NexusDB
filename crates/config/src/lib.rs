@@ -240,6 +240,77 @@ pub struct StorageConfig {
     /// Default index page size for new tables (Phase 1/2 supports 16384 only).
     #[serde(default = "default_page_size")]
     pub page_size: u16,
+    /// 路由哈希算法: "fnv1a64" (默认, 自制固定算法) | "legacy-siphash13" (旧数据兼容).
+    ///
+    /// 标准库 DefaultHasher 明确不保证跨版本稳定, 因此新数据一律用 fnv1a64;
+    /// legacy 仅用于读取历史数据目录.
+    #[serde(default = "default_hash_algorithm")]
+    pub hash_algorithm: String,
+    /// 路由模式: "hash" (默认) | "affinity".
+    ///
+    /// `affinity` 让同一域前缀的 key 落在同一 shard —— 递归/图遍历类负载
+    /// 需要邻接物理相邻. 切换会改变既有数据的可达性, 由 route_guard 在启动时
+    /// 校验并显式拒绝不一致的配置.
+    #[serde(default = "default_routing")]
+    pub routing: String,
+    /// 域前缀段数 (仅 routing = "affinity" 生效).
+    #[serde(default = "default_routing_domain_depth")]
+    pub routing_domain_depth: u8,
+    /// 域分隔字节 (仅 routing = "affinity" 生效); 缺省 ':'.
+    #[serde(default = "default_routing_separator")]
+    pub routing_separator: u8,
+}
+
+impl StorageConfig {
+    /// 校验 routing 配置 (不构造路由类型 —— config 不依赖 shard_manager).
+    ///
+    /// 未知模式显式报错 (不静默回退到 hash —— 静默降级会让用户以为亲和已生效,
+    /// 而实际仍是哈希, 递归负载的局部性假设悄悄失效).
+    pub fn validate_routing(&self) -> Result<(), String> {
+        match self.hash_algorithm.trim().to_ascii_lowercase().as_str() {
+            "" | "fnv1a64" | "fnv1a" | "legacy-siphash13" | "siphash13" => {}
+            other => {
+                return Err(format!(
+                    "storage.hash_algorithm invalid: {other:?} (fnv1a64|legacy-siphash13)"
+                ));
+            }
+        }
+        match self.routing.trim().to_ascii_lowercase().as_str() {
+            "" | "hash" | "affinity" => {}
+            other => {
+                return Err(format!(
+                    "storage.routing invalid: {other:?} (hash|affinity)"
+                ));
+            }
+        }
+        if self.routing_domain_depth == 0 {
+            return Err("storage.routing_domain_depth must be >= 1".to_string());
+        }
+        if self.routing_separator == 0 {
+            return Err("storage.routing_separator must be a non-zero byte".to_string());
+        }
+        Ok(())
+    }
+}
+
+/// ⭐ 路由哈希算法缺省: fnv1a64 (自制固定算法).
+fn default_hash_algorithm() -> String {
+    "fnv1a64".to_string()
+}
+
+/// ⭐ 路由模式缺省: hash.
+fn default_routing() -> String {
+    "hash".to_string()
+}
+
+/// ⭐ 域深度缺省: 2 (如 `person:1000:name` → 域 `person:1000`).
+fn default_routing_domain_depth() -> u8 {
+    2
+}
+
+/// ⭐ 域分隔缺省: ':'.
+fn default_routing_separator() -> u8 {
+    b':'
 }
 
 /// ⭐ 页大小缺省: 16 KiB.
@@ -265,6 +336,10 @@ impl Default for StorageConfig {
             wal_mode: default_wal_mode(),
             page_size: default_page_size(),
             precreate_dbs: 0,
+            hash_algorithm: default_hash_algorithm(),
+            routing: default_routing(),
+            routing_domain_depth: default_routing_domain_depth(),
+            routing_separator: default_routing_separator(),
         }
     }
 }
@@ -340,6 +415,7 @@ impl NexusConfig {
         if self.storage.num_shards == 0 {
             return Err("storage.num_shards must be >= 1".to_string());
         }
+        self.storage.validate_routing()?;
         if self.server.worker_count == 0 {
             return Err("server.worker_count must be >= 1".to_string());
         }
@@ -504,6 +580,60 @@ num_shards = 2
         bad.storage.page_size = 12 * 1024;
         let err = bad.validate().unwrap_err();
         assert!(err.contains("unsupported"), "{err}");
+    }
+
+    #[test]
+    fn routing_defaults_and_validation() {
+        let cfg = NexusConfig::default();
+        assert_eq!(cfg.storage.hash_algorithm, "fnv1a64");
+        assert_eq!(cfg.storage.routing, "hash");
+        assert_eq!(cfg.storage.routing_domain_depth, 2);
+        assert_eq!(cfg.storage.routing_separator, b':');
+        cfg.validate().unwrap();
+
+        // affinity 合法
+        let mut aff = cfg.clone();
+        aff.storage.routing = "affinity".to_string();
+        aff.validate().unwrap();
+
+        // legacy 算法合法 (旧数据目录用)
+        let mut legacy = cfg.clone();
+        legacy.storage.hash_algorithm = "legacy-siphash13".to_string();
+        legacy.validate().unwrap();
+
+        // 未知模式显式报错, 不静默降级为 hash
+        let mut bad_mode = cfg.clone();
+        bad_mode.storage.routing = "consistent".to_string();
+        let err = bad_mode.validate().unwrap_err();
+        assert!(err.contains("storage.routing invalid"), "{err}");
+
+        // 未知算法同样显式报错
+        let mut bad_algo = cfg.clone();
+        bad_algo.storage.hash_algorithm = "murmur".to_string();
+        let err = bad_algo.validate().unwrap_err();
+        assert!(err.contains("storage.hash_algorithm invalid"), "{err}");
+
+        // 域深度 0 非法
+        let mut bad_depth = cfg.clone();
+        bad_depth.storage.routing_domain_depth = 0;
+        let err = bad_depth.validate().unwrap_err();
+        assert!(err.contains("routing_domain_depth"), "{err}");
+    }
+
+    #[test]
+    fn routing_parses_from_toml() {
+        let text = r#"
+[storage]
+routing = "affinity"
+routing_domain_depth = 3
+routing_separator = 47
+hash_algorithm = "fnv1a64"
+"#;
+        let cfg: NexusConfig = toml::from_str(text).unwrap();
+        assert_eq!(cfg.storage.routing, "affinity");
+        assert_eq!(cfg.storage.routing_domain_depth, 3);
+        assert_eq!(cfg.storage.routing_separator, b'/');
+        cfg.validate().unwrap();
     }
 
     #[test]
