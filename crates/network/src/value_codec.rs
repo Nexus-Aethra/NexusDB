@@ -3,7 +3,7 @@
 //! 多协议数据互联的统一 value 编码约定: 存储格式 = `[type_tag u8][payload]`.
 //! 网络门面 (Binary/RESP) 的原始写入打 `TAG_RAW`; ⭐ 数值 RMW (INCR/
 //! INCRBYFLOAT) 产出**原生二进制数值** (`TAG_I64`/`TAG_F64`, LE bytes),
-//! RESP 读回经 `render` 按 tag 渲染为字符串.
+//! RESP 读回经 `try_render` 按 tag 渲染为字符串; vector 仅允许 GETVEC 读取.
 //!
 //! **tag 常量与数值编解码的唯一定义源在 `shard_manager::value_num`**
 //! (shard 端 RMW 也要用, 而 network 依赖 shard_manager) — 这里 re-export.
@@ -11,8 +11,9 @@
 //! **作用域**: 仅网络门面写入的数据; 直连 API (submit_tasks) 不经过此层.
 
 pub use shard_manager::value_num::{
-    NumValue, TAG_DOC, TAG_F32, TAG_F64, TAG_I64, TAG_RAW, TAG_STR, encode_f32, encode_f64,
-    encode_i64, is_known_tag, parse_num, render,
+    NumValue, TAG_DOC, TAG_F32, TAG_F64, TAG_I64, TAG_RAW, TAG_STR, TAG_VEC, VECTOR_GET_ERROR,
+    encode_f32, encode_f64, encode_i64, is_known_tag, is_vector_value, parse_num, render,
+    try_render,
 };
 
 /// 编码: 在 payload 前附加 1 字节 type tag.
@@ -77,8 +78,18 @@ mod tests {
     }
 
     #[test]
+    fn vector_roundtrip_and_safe_render() {
+        let payload = b"NXV1\x01\x00\x08\x00";
+        let stored = encode_value(TAG_VEC, payload);
+        let (tag, out) = decode_value(&stored);
+        assert_eq!(tag, TAG_VEC);
+        assert_eq!(out, payload);
+        assert_eq!(try_render(&stored), Err(VECTOR_GET_ERROR));
+    }
+
+    #[test]
     fn reserved_tags_recognized() {
-        for t in [TAG_I64, TAG_F64, TAG_STR, TAG_DOC] {
+        for t in [TAG_I64, TAG_F64, TAG_F32, TAG_STR, TAG_DOC, TAG_VEC] {
             let stored = encode_value(t, b"x");
             let (tag, out) = decode_value(&stored);
             assert_eq!(tag, t);

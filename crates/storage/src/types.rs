@@ -25,6 +25,9 @@ pub const DEFAULT_DB_ID: DbId = 0;
 /// 默认 db 名称 (向后兼容, 单 db 测试用).
 pub const DEFAULT_DB_NAME: &str = "default";
 
+/// KV value tag: canonical vector payload. 与 shard_manager::value_num::TAG_VEC 同源.
+pub const KV_TAG_VEC: u8 = 0x07;
+
 /// ⭐ T12.12 ShardId: 单 ShardManager 内部多 shard 标识.
 ///
 /// **T12 引入**: 取代之前"无 shard 概念"的状态. 每个 shard 持一个独立

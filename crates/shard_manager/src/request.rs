@@ -41,7 +41,10 @@
 //! 时, shard 端会**同时**写入 reply_bus (用于 worker 异步路由), 原有
 //! `reply.send(...)` 仍然调用, 但**不阻塞**任何线程.
 
+use std::borrow::Cow;
+
 use crate::reply::ReplySender;
+use crate::vector_index::{Candidate, VectorRef};
 
 /// Shard ID = `[0, num_shards)`.
 pub type ShardId = usize;
@@ -190,6 +193,40 @@ pub enum BatchOp {
     Delete {
         db: std::sync::Arc<str>,
         table: std::sync::Arc<str>,
+        key: Vec<u8>,
+    },
+    /// Canonical vector upsert. `val` is a `storage::vector` payload without
+    /// the legacy TAG_VEC prefix.
+    PutVec {
+        db: std::sync::Arc<str>,
+        table: std::sync::Arc<str>,
+        scope: String,
+        key: Vec<u8>,
+        val: Vec<u8>,
+    },
+    /// Canonical vector point read.
+    GetVec {
+        db: std::sync::Arc<str>,
+        table: std::sync::Arc<str>,
+        scope: String,
+        key: Vec<u8>,
+    },
+    /// Exact flat search. `prefix` is the complete search prefix (for
+    /// example `vec:docs:`) and is also the affinity routing key.
+    VecSearch {
+        db: std::sync::Arc<str>,
+        table: std::sync::Arc<str>,
+        scope: String,
+        prefix: Vec<u8>,
+        query: Vec<f32>,
+        metric: storage::VectorMetric,
+        k: usize,
+    },
+    /// Delete a canonical vector ref and its arena tombstone.
+    DeleteVec {
+        db: std::sync::Arc<str>,
+        table: std::sync::Arc<str>,
+        scope: String,
         key: Vec<u8>,
     },
     /// ⭐ MGET (单 shard 分片): worker 已按 key 路由分好组,
@@ -808,7 +845,7 @@ pub enum BatchOp {
 impl BatchOp {
     /// ⭐ T1: (db, table, 路由 key) 单源提取 — 路由 hash 与 shard 端惰性建表共用.
     /// Multi op 按第一个 key (worker 已预分组, 批内同 shard 同表).
-    pub fn locator(&self) -> (&str, &str, &[u8]) {
+    pub fn locator(&self) -> (&str, &str, Cow<'_, [u8]>) {
         use BatchOp::*;
         match self {
             Put { db, table, key, .. }
@@ -862,7 +899,9 @@ impl BatchOp {
             | LTrim { db, table, key, .. }
             | LPos { db, table, key, .. }
             | LInsert { db, table, key, .. }
-            | SetBit { db, table, key, .. } => (db.as_ref(), table.as_ref(), key.as_slice()),
+            | SetBit { db, table, key, .. } => {
+                (db.as_ref(), table.as_ref(), Cow::Borrowed(key.as_slice()))
+            }
             // ⭐ Q5: row op 以 PK 为路由 key (索引行与 row co-location 的根基);
             // IndexScan 是广播 op 不走 locator 路由, 兜底返回空 key.
             RowPut { db, table, pk, .. }
@@ -873,27 +912,68 @@ impl BatchOp {
             | RowUnset { db, table, pk, .. }
             | RowSetNx { db, table, pk, .. }
             | RowPatchUpsert { db, table, pk, .. }
-            | RowIncr { db, table, pk, .. } => (db.as_ref(), table.as_ref(), pk.as_slice()),
+            | RowIncr { db, table, pk, .. } => {
+                (db.as_ref(), table.as_ref(), Cow::Borrowed(pk.as_slice()))
+            }
+            PutVec {
+                db,
+                table,
+                scope,
+                key,
+                ..
+            }
+            | GetVec {
+                db,
+                table,
+                scope,
+                key,
+                ..
+            }
+            | DeleteVec {
+                db,
+                table,
+                scope,
+                key,
+                ..
+            } => {
+                let mut route = Vec::with_capacity(4 + scope.len() + 1 + key.len());
+                route.extend_from_slice(b"vec:");
+                route.extend_from_slice(scope.as_bytes());
+                route.push(b':');
+                route.extend_from_slice(key);
+                (db.as_ref(), table.as_ref(), Cow::Owned(route))
+            }
             IndexScan { db, table, .. }
             | DropTableOp { db, table }
-            | TableScan { db, table, .. } => (db.as_ref(), table.as_ref(), &[]),
+            | TableScan { db, table, .. } => (db.as_ref(), table.as_ref(), Cow::Borrowed(&[])),
+            VecSearch {
+                db, table, prefix, ..
+            } => (
+                db.as_ref(),
+                table.as_ref(),
+                Cow::Borrowed(prefix.as_slice()),
+            ),
             // ⭐ F67 (JOIN): 广播 op, 不走 locator 路由 (兵底空 key)
-            ScanFiltered { db, table, .. } => (db.as_ref(), table.as_ref(), &[]),
+            ScanFiltered { db, table, .. } => (db.as_ref(), table.as_ref(), Cow::Borrowed(&[])),
             // ⭐ DML phase1 范围扫 (2026-08): 广播 op, 不走 locator 路由
-            ScanFilteredRows { db, table, .. } => (db.as_ref(), table.as_ref(), &[]),
+            ScanFilteredRows { db, table, .. } => (db.as_ref(), table.as_ref(), Cow::Borrowed(&[])),
             // ⭐ M3-2: 行数估计广播 op, 不走路由 (空 key)
-            EstimateRowCount { db, table } => (db.as_ref(), table.as_ref(), &[]),
+            EstimateRowCount { db, table } => (db.as_ref(), table.as_ref(), Cow::Borrowed(&[])),
             // ⭐ 推理地基 P1: 代际查询是广播 op, 不走路由
-            CommitEpoch => ("", "", &[]),
+            CommitEpoch => ("", "", Cow::Borrowed(&[])),
             // ⭐ M3-4: distinct 估计广播 op, 不走路由
-            EstimateDistinct { db, table, .. } => (db.as_ref(), table.as_ref(), &[]),
+            EstimateDistinct { db, table, .. } => (db.as_ref(), table.as_ref(), Cow::Borrowed(&[])),
             // ⭐ M3-5: min/max 估计广播 op, 不走路由
-            EstimateRanges { db, table, .. } => (db.as_ref(), table.as_ref(), &[]),
+            EstimateRanges { db, table, .. } => (db.as_ref(), table.as_ref(), Cow::Borrowed(&[])),
             // ⭐ Phase Scan: 广播 op, 不走路由 (与 IndexScan 同模式)
-            ScanKeys { db, table, .. } => (db.as_ref(), table.as_ref(), &[]),
+            ScanKeys { db, table, .. } => (db.as_ref(), table.as_ref(), Cow::Borrowed(&[])),
             // ⭐ 事务批: 取第一个 op 的 locator (组内同 shard, 仅兼容用;
             // ensure_table 在 shard 端逐 op 处理)
-            TxnApply { ops, .. } => ops.first().map(|o| o.locator()).unwrap_or(("", "", &[])),
+            TxnApply { ops, .. } => {
+                ops.first()
+                    .map(|o| o.locator())
+                    .unwrap_or(("", "", Cow::Borrowed(&[])))
+            }
             // ⭐ F65: 占坑 op 按 enc_val 路由到 email-shard (与 pk 路由独立)
             ReserveUnique {
                 db, table, enc_val, ..
@@ -906,22 +986,26 @@ impl BatchOp {
             }
             | ReleaseUnique {
                 db, table, enc_val, ..
-            } => (db.as_ref(), table.as_ref(), enc_val.as_slice()),
+            } => (
+                db.as_ref(),
+                table.as_ref(),
+                Cow::Borrowed(enc_val.as_slice()),
+            ),
             // ⭐ F66: catalog dump 任意单 shard (空 key 路由)
-            CatalogDump { db } => (db.as_ref(), "", &[]),
-            SegmentStats { db } => (db.as_deref().unwrap_or(""), "", &[]),
+            CatalogDump { db } => (db.as_ref(), "", Cow::Borrowed(&[])),
+            SegmentStats { db } => (db.as_deref().unwrap_or(""), "", Cow::Borrowed(&[])),
             SetSchemaOp { db, table, .. } | GetSchemaOp { db, table } => {
-                (db.as_ref(), table.as_ref(), &[])
+                (db.as_ref(), table.as_ref(), Cow::Borrowed(&[]))
             }
             MultiGet { db, table, keys } => (
                 db.as_ref(),
                 table.as_ref(),
-                keys.first().map(|k| k.as_slice()).unwrap_or(&[]),
+                Cow::Borrowed(keys.first().map(|k| k.as_slice()).unwrap_or(&[])),
             ),
             MultiPut { db, table, pairs } | MultiPutNx { db, table, pairs } => (
                 db.as_ref(),
                 table.as_ref(),
-                pairs.first().map(|p| p.0.as_slice()).unwrap_or(&[]),
+                Cow::Borrowed(pairs.first().map(|p| p.0.as_slice()).unwrap_or(&[])),
             ),
         }
     }
@@ -934,6 +1018,9 @@ impl BatchOp {
             Put { table, key, .. }
             | Get { table, key, .. }
             | Delete { table, key, .. }
+            | PutVec { table, key, .. }
+            | GetVec { table, key, .. }
+            | DeleteVec { table, key, .. }
             | Incr { table, key, .. }
             | IncrFloat { table, key, .. }
             | Append { table, key, .. }
@@ -999,6 +1086,7 @@ impl BatchOp {
             | TableScan { .. } => None,
             ScanFiltered { .. } => None,
             ScanFilteredRows { .. } => None,
+            VecSearch { .. } => None,
             // ⭐ M3-2: 行数估计无 key (不参与 RESP 冒号选表)
             EstimateRowCount { .. } => None,
             // ⭐ 推理地基 P1: 代际查询无 key
@@ -1056,6 +1144,17 @@ pub enum BatchResult {
     PutOk,
     GetValue(Option<Vec<u8>>),
     DeleteExisted(bool),
+    /// Canonical vector upsert returned the published ref.
+    PutVecOk(VectorRef),
+    /// Canonical vector point read (raw codec payload, no TAG_VEC prefix).
+    GetVecValue(Option<Vec<u8>>),
+    /// Exact flat-search hits with identity and distance/score.
+    VecSearchResults(Vec<Candidate>),
+    /// Search epoch changed on both allowed attempts.
+    Stale {
+        start_epoch: u64,
+        end_epoch: u64,
+    },
     /// ⭐ MultiGet 结果 (与请求 keys 同序).
     Values(Vec<Option<Vec<u8>>>),
     /// ⭐ MultiPut 全部成功.

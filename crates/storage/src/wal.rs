@@ -48,9 +48,20 @@ impl WalMode {
     }
 }
 
+/// Logical operation carried by a WAL record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalRecordKind {
+    SegmentPut,
+    SegmentDelete,
+    TxnCommit,
+    VectorPut,
+    VectorDelete,
+}
+
 /// 单条重放记录.
 #[derive(Debug, PartialEq, Eq)]
 pub struct WalRecord {
+    pub kind: WalRecordKind,
     pub db: String,
     pub table: String,
     pub pkey: Vec<u8>,
@@ -67,6 +78,8 @@ pub struct WalRecord {
 const OP_PUT_V2: u8 = 3;
 const OP_DEL_V2: u8 = 4;
 const OP_TXN_COMMIT: u8 = 5;
+const OP_VECTOR_PUT: u8 = 6;
+const OP_VECTOR_DEL: u8 = 7;
 
 /// CRC32 (IEEE) 查表实现 (零依赖; ⭐ v2/F62 pub — OCC 读集指纹复用).
 pub fn crc32(data: &[u8]) -> u32 {
@@ -190,6 +203,7 @@ fn decode_payload(p: &[u8]) -> Option<WalRecord> {
     let val = p.get(pos..pos + val_len)?.to_vec();
     match op {
         OP_PUT_V2 => Some(WalRecord {
+            kind: WalRecordKind::SegmentPut,
             db,
             table,
             pkey,
@@ -200,6 +214,7 @@ fn decode_payload(p: &[u8]) -> Option<WalRecord> {
             txn_commit: false,
         }),
         OP_DEL_V2 => Some(WalRecord {
+            kind: WalRecordKind::SegmentDelete,
             db,
             table,
             pkey,
@@ -210,6 +225,7 @@ fn decode_payload(p: &[u8]) -> Option<WalRecord> {
             txn_commit: false,
         }),
         OP_TXN_COMMIT => Some(WalRecord {
+            kind: WalRecordKind::TxnCommit,
             db,
             table,
             pkey,
@@ -218,6 +234,28 @@ fn decode_payload(p: &[u8]) -> Option<WalRecord> {
             txn_id,
             seq,
             txn_commit: true,
+        }),
+        OP_VECTOR_PUT => Some(WalRecord {
+            kind: WalRecordKind::VectorPut,
+            db,
+            table,
+            pkey,
+            value: Some(val),
+            data_id,
+            txn_id,
+            seq,
+            txn_commit: false,
+        }),
+        OP_VECTOR_DEL => Some(WalRecord {
+            kind: WalRecordKind::VectorDelete,
+            db,
+            table,
+            pkey,
+            value: None,
+            data_id,
+            txn_id,
+            seq,
+            txn_commit: false,
         }),
         _ => None,
     }
@@ -338,6 +376,54 @@ impl WalWriter {
             None,
             data_id,
             txn_id,
+            seq,
+        )
+    }
+
+    /// WAL v2 vector-directory put. The value is a fixed 16B VectorRef.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_vector_put(
+        &mut self,
+        db: &str,
+        table: &str,
+        pkey: &[u8],
+        value: &[u8],
+        vector_id: u64,
+        new_root: Option<u64>,
+        seq: u64,
+    ) -> io::Result<()> {
+        encode_record_v2(
+            &mut self.buf,
+            OP_VECTOR_PUT,
+            db,
+            table,
+            pkey,
+            Some(value),
+            vector_id,
+            new_root.unwrap_or(0),
+            seq,
+        )
+    }
+
+    /// WAL v2 vector-directory delete.
+    pub fn append_vector_del(
+        &mut self,
+        db: &str,
+        table: &str,
+        pkey: &[u8],
+        vector_id: u64,
+        generation: u64,
+        seq: u64,
+    ) -> io::Result<()> {
+        encode_record_v2(
+            &mut self.buf,
+            OP_VECTOR_DEL,
+            db,
+            table,
+            pkey,
+            None,
+            vector_id,
+            generation,
             seq,
         )
     }
@@ -498,6 +584,38 @@ mod tests {
         assert!(recs[2].txn_commit);
         assert_eq!(recs[2].txn_id, 7);
         assert_eq!(recs[2].seq, 101);
+    }
+
+    #[test]
+    fn vector_record_roundtrip_preserves_split_root() {
+        let mut buf = Vec::new();
+        encode_record_v2(
+            &mut buf,
+            OP_VECTOR_PUT,
+            "db",
+            "t",
+            b"key",
+            Some(&[0u8; 16]),
+            42,
+            77,
+            99,
+        )
+        .unwrap();
+        let recs = decode_records(&buf);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].kind, WalRecordKind::VectorPut);
+        assert_eq!(recs[0].txn_id, 77);
+    }
+
+    #[test]
+    fn vector_delete_record_roundtrip_preserves_identity() {
+        let mut buf = Vec::new();
+        encode_record_v2(&mut buf, OP_VECTOR_DEL, "db", "t", b"key", None, 42, 7, 99).unwrap();
+        let recs = decode_records(&buf);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].kind, WalRecordKind::VectorDelete);
+        assert_eq!(recs[0].data_id, 42);
+        assert_eq!(recs[0].txn_id, 7);
     }
 
     #[test]

@@ -64,6 +64,13 @@ pub mod snapshot;
 pub mod sql_rows;
 pub mod table_directory;
 pub mod types;
+pub mod vector;
+pub mod vector_arena;
+pub mod vector_arena_wal;
+pub mod vector_cache;
+pub mod vector_directory;
+pub mod vector_manifest;
+pub mod vector_tier;
 pub mod wal;
 
 // ⭐ Scheduler 多线程契约 (storage 实施必须严格遵守):
@@ -98,6 +105,12 @@ pub use types::{
     pid_page_idx_checked, pid_page_size, pid_size_code, pid_to_chunk_offset, pid_to_offset,
     pid_with_page_size,
 };
+pub use vector::{
+    ArenaKey, ArenaLocation, ChunkId, ExtentId, LAYOUT_ID, LAYOUT_ID_CODE, OwnedVector,
+    VectorDtype, VectorError, VectorId, VectorMeta, VectorMetric, VectorRef, VectorView, decode,
+    encode, try_encode,
+};
+pub use vector_arena::{VectorArena, VectorArenaError};
 
 /// 🆕 test_support: 让 integration test 访问 crate 内部状态.
 ///

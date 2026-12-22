@@ -8,6 +8,7 @@
 //! Header slots alternate by `header_sequence` parity. Data is fsynced before
 //! the header slot is written (data-before-header commit ordering).
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind};
@@ -35,6 +36,7 @@ pub const REC_KIND_EXTENT_MANIFEST: u16 = 3;
 pub const REC_KIND_EXTENT_DATA: u16 = 4;
 pub const REC_KIND_TXN_COMMIT: u16 = 5;
 pub const REC_FLAG_PAYLOAD_CRC: u16 = 1;
+const MAX_CACHED_INACTIVE_SEGMENTS: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct RecordLoc {
@@ -291,6 +293,63 @@ fn seg_file_name(id: u32) -> String {
     format!("seg_{id:08}.dat")
 }
 
+struct CachedInactiveSegment {
+    file: std::rc::Rc<File>,
+    header: Option<SegmentHeader>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct InactiveSegmentCache {
+    entries: HashMap<u32, CachedInactiveSegment>,
+    clock: u64,
+    #[cfg(test)]
+    open_count: u64,
+}
+
+impl InactiveSegmentCache {
+    fn get_or_open(
+        &mut self,
+        dir: &Path,
+        segment_id: u32,
+    ) -> io::Result<(std::rc::Rc<File>, Option<SegmentHeader>)> {
+        self.clock = self.clock.wrapping_add(1);
+        if let Some(entry) = self.entries.get_mut(&segment_id) {
+            entry.last_used = self.clock;
+            return Ok((std::rc::Rc::clone(&entry.file), entry.header));
+        }
+
+        let file = std::rc::Rc::new(File::open(dir.join(seg_file_name(segment_id)))?);
+        let header = read_best_header(file.as_ref())?;
+        if self.entries.len() >= MAX_CACHED_INACTIVE_SEGMENTS
+            && let Some((&oldest_id, _)) =
+                self.entries.iter().min_by_key(|(_, entry)| entry.last_used)
+        {
+            self.entries.remove(&oldest_id);
+        }
+        #[cfg(test)]
+        {
+            self.open_count += 1;
+        }
+        self.entries.insert(
+            segment_id,
+            CachedInactiveSegment {
+                file,
+                header,
+                last_used: self.clock,
+            },
+        );
+        Ok((
+            std::rc::Rc::clone(&self.entries.get(&segment_id).unwrap().file),
+            self.entries.get(&segment_id).unwrap().header,
+        ))
+    }
+
+    fn remove(&mut self, segment_id: u32) {
+        self.entries.remove(&segment_id);
+    }
+}
+
 pub struct SegmentStore {
     dir: PathBuf,
     active_id: u32,
@@ -302,6 +361,7 @@ pub struct SegmentStore {
     header_seq: u64,
     epoch: u64,
     next_segment_id: u32,
+    inactive_cache: RefCell<InactiveSegmentCache>,
 }
 
 impl SegmentStore {
@@ -322,6 +382,7 @@ impl SegmentStore {
                 header_seq: 1,
                 epoch: 1,
                 next_segment_id: 2,
+                inactive_cache: RefCell::new(InactiveSegmentCache::default()),
             });
         }
         let active_id = *ids.last().unwrap();
@@ -342,6 +403,7 @@ impl SegmentStore {
             header_seq: hdr.header_sequence,
             epoch: hdr.allocation_epoch,
             next_segment_id: active_id + 1,
+            inactive_cache: RefCell::new(InactiveSegmentCache::default()),
         })
     }
 
@@ -482,9 +544,9 @@ impl SegmentStore {
         if segment_id == self.active_id {
             return Ok(Some(self.current_header()));
         }
-        let path = self.segment_path(segment_id);
-        match File::open(&path) {
-            Ok(f) => read_best_header(&f),
+        let mut cache = self.inactive_cache.borrow_mut();
+        match cache.get_or_open(&self.dir, segment_id) {
+            Ok((_file, header)) => Ok(header),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
@@ -498,6 +560,7 @@ impl SegmentStore {
             ));
         }
         let end = loc.offset as u64 + loc.len as u64;
+        let mut buf = vec![0u8; loc.len as usize];
         if loc.segment_id == self.active_id {
             if end > self.pending_end {
                 return Err(io::Error::new(
@@ -505,24 +568,20 @@ impl SegmentStore {
                     "record beyond active segment end",
                 ));
             }
+            self.active_file
+                .read_exact_at(&mut buf, loc.offset as u64)?;
         } else {
-            let hdr = self
-                .segment_header(loc.segment_id)?
-                .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "segment not found"))?;
+            let mut cache = self.inactive_cache.borrow_mut();
+            let (file, header) = cache.get_or_open(&self.dir, loc.segment_id)?;
+            let hdr =
+                header.ok_or_else(|| io::Error::new(ErrorKind::NotFound, "segment not found"))?;
             if end > hdr.committed_bytes {
                 return Err(io::Error::new(
                     ErrorKind::UnexpectedEof,
                     "record beyond committed segment end",
                 ));
             }
-        }
-        let mut buf = vec![0u8; loc.len as usize];
-        if loc.segment_id == self.active_id {
-            self.active_file
-                .read_exact_at(&mut buf, loc.offset as u64)?;
-        } else {
-            let f = File::open(self.segment_path(loc.segment_id))?;
-            f.read_exact_at(&mut buf, loc.offset as u64)?;
+            file.read_exact_at(&mut buf, loc.offset as u64)?;
         }
         let (hdr, payload) = decode_record(&buf)?;
         Ok((hdr, payload.to_vec()))
@@ -616,10 +675,15 @@ impl SegmentStore {
         if committed <= SEGMENT_DATA_START {
             return Ok(Vec::new());
         }
-        let path = self.segment_path(segment_id);
-        let f = File::open(&path)?;
         let mut data = vec![0u8; (committed - SEGMENT_DATA_START) as usize];
-        f.read_exact_at(&mut data, SEGMENT_DATA_START)?;
+        if segment_id == self.active_id {
+            self.active_file
+                .read_exact_at(&mut data, SEGMENT_DATA_START)?;
+        } else {
+            let mut cache = self.inactive_cache.borrow_mut();
+            let (file, _header) = cache.get_or_open(&self.dir, segment_id)?;
+            file.read_exact_at(&mut data, SEGMENT_DATA_START)?;
+        }
         let mut out = Vec::new();
         let mut off = 0usize;
         while off + RECORD_HEADER_SIZE <= data.len() {
@@ -649,6 +713,7 @@ impl SegmentStore {
     }
 
     fn delete_segment_file(&self, segment_id: u32) -> io::Result<()> {
+        self.inactive_cache.borrow_mut().remove(segment_id);
         let p = self.segment_path(segment_id);
         match std::fs::remove_file(&p) {
             Ok(()) => Ok(()),
@@ -925,6 +990,27 @@ mod tests {
     }
 
     #[test]
+    fn inactive_segment_reads_reuse_cached_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("segments");
+        let mut s = SegmentStore::open(&dir).unwrap();
+        let loc = s.write_value(42, 0, 1, b"cached", false).unwrap();
+        s.sync().unwrap();
+        s.rotate_segment().unwrap();
+
+        assert_eq!(s.inactive_cache.borrow().open_count, 0);
+        assert_eq!(s.read_kind_value(loc).unwrap(), Some(b"cached".to_vec()));
+        assert_eq!(s.inactive_cache.borrow().open_count, 1);
+        assert!(s.segment_header(loc.segment_id).unwrap().is_some());
+        assert_eq!(s.scan_segment(loc.segment_id).unwrap().len(), 1);
+        let (hdr, value) = s.read_record(loc).unwrap();
+        assert_eq!(hdr.kind, REC_KIND_VALUE);
+        assert_eq!(value.as_slice(), b"cached");
+        assert_eq!(s.inactive_cache.borrow().open_count, 1);
+        assert_eq!(s.inactive_cache.borrow().entries.len(), 1);
+    }
+
+    #[test]
     fn uncommitted_tail_ignored_after_reopen() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("segments");
@@ -984,12 +1070,19 @@ mod tests {
         for &(id, _) in &locs[1..] {
             handles.free(id).unwrap();
         }
+        let cached_loc = handles.lookup(locs[0].0).unwrap().unwrap().loc();
+        assert_eq!(
+            s.read_kind_value(cached_loc).unwrap(),
+            Some(payload(0, 2048))
+        );
+        assert!(s.inactive_cache.borrow().entries.contains_key(&1));
         let stats = s.gc(&mut handles).unwrap();
         assert!(stats.segments_compacted >= 1 || stats.segments_removed >= 1);
         assert!(
             !list_segment_ids(&dir).unwrap().contains(&1),
             "segment 1 reclaimed"
         );
+        assert!(!s.inactive_cache.borrow().entries.contains_key(&1));
         let got = s
             .read_kind_value(handles.lookup(locs[0].0).unwrap().unwrap().loc())
             .unwrap()

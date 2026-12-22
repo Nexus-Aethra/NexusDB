@@ -549,7 +549,12 @@ impl StorageEngine {
                 skipped += 1;
                 continue;
             }
-            let r = self.replay_segment_wal_record(&rec).await.map(|_| ());
+            let r = match rec.kind {
+                crate::wal::WalRecordKind::VectorPut | crate::wal::WalRecordKind::VectorDelete => {
+                    self.replay_vector_wal_record(&rec).await.map(|_| ())
+                }
+                _ => self.replay_segment_wal_record(&rec).await.map(|_| ()),
+            };
             match r {
                 Ok(()) => applied += 1,
                 // db/table 已删等陈旧记录 — 预期内, 计次不刷屏

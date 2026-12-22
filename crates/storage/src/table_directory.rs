@@ -40,33 +40,45 @@ use crate::btree::BTreeError;
 use crate::pager::Pager;
 use crate::types::is_supported_page_size;
 
-/// Table storage format. Segment v2 is the only supported table format.
+/// Table storage format. Segment v2 remains the default for ordinary KV tables.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum TableFormat {
     #[default]
     SegmentV2,
+    VectorArena,
 }
 
 impl TableFormat {
     pub fn parse(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
             "" | "segment_v2" | "segmentv2" | "segment" => Some(Self::SegmentV2),
+            "vector_arena" | "vectorarena" | "vector-arena" | "vector" => Some(Self::VectorArena),
             _ => None,
         }
     }
 
     pub fn as_str(self) -> &'static str {
-        "segment_v2"
+        match self {
+            Self::SegmentV2 => "segment_v2",
+            Self::VectorArena => "vector_arena",
+        }
     }
 
     /// Numeric marker stored in `TableEntry::format`.
     pub fn code(self) -> u8 {
-        TABLE_FORMAT_SEGMENT_V2
+        match self {
+            Self::SegmentV2 => TABLE_FORMAT_SEGMENT_V2,
+            Self::VectorArena => TABLE_FORMAT_VECTOR_ARENA,
+        }
     }
 
     /// Decode a stored `TableEntry::format` marker.
     pub fn from_code(code: u8) -> Option<Self> {
-        (code == TABLE_FORMAT_SEGMENT_V2).then_some(Self::SegmentV2)
+        match code {
+            TABLE_FORMAT_SEGMENT_V2 => Some(Self::SegmentV2),
+            TABLE_FORMAT_VECTOR_ARENA => Some(Self::VectorArena),
+            _ => None,
+        }
     }
 }
 
@@ -75,8 +87,9 @@ pub const TABLE_DEFAULT_PAGE_SIZE: u16 = 16 * 1024;
 /// Page sizes currently supported at runtime.
 pub const SUPPORTED_PAGE_SIZES: &[u16] = &[4 * 1024, 8 * 1024, 16 * 1024, 32 * 1024];
 
-/// Table storage format marker stored in the TableDirectory BTree value.
+/// Table storage format markers stored in the TableDirectory BTree value.
 pub const TABLE_FORMAT_SEGMENT_V2: u8 = 1;
+pub const TABLE_FORMAT_VECTOR_ARENA: u8 = 2;
 /// TableDirectory value: root vpid(8) + format(1) + page_size(2) + reserved(5).
 pub const TABLE_ENTRY_V2_LEN: usize = 16;
 
@@ -97,6 +110,14 @@ impl TableEntry {
         }
     }
 
+    pub fn vector_arena(root_vpid: Vpid, page_size: u16) -> Self {
+        Self {
+            root_vpid,
+            format: TABLE_FORMAT_VECTOR_ARENA,
+            page_size,
+        }
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut v = vec![0u8; TABLE_ENTRY_V2_LEN];
         v[0..8].copy_from_slice(&self.root_vpid.to_le_bytes());
@@ -112,7 +133,7 @@ impl TableEntry {
         let root_vpid = u64::from_le_bytes(v[0..8].try_into().unwrap());
         let format = v[8];
         let page_size = u16::from_le_bytes(v[9..11].try_into().unwrap());
-        if format != TABLE_FORMAT_SEGMENT_V2 {
+        if TableFormat::from_code(format).is_none() {
             return Err(TableDirError::UnknownFormat(format));
         }
         if !is_supported_page_size(page_size as usize) {
@@ -296,6 +317,31 @@ impl TableDirectory {
         name: &str,
         page_size: u16,
     ) -> Result<Vpid, TableDirError> {
+        self.create_table_with_format(pager, name, page_size, TableFormat::SegmentV2)
+            .await
+    }
+
+    /// Create a `vector_arena` table whose B+Tree leaf values are 16B VectorRefs.
+    ///
+    /// The table index inherits the owning db's immutable page size. Arena IO is
+    /// intentionally not part of table creation.
+    pub async fn create_table_vector_arena(
+        &mut self,
+        pager: &mut Pager,
+        name: &str,
+    ) -> Result<Vpid, TableDirError> {
+        let page_size = self.page_size;
+        self.create_table_with_format(pager, name, page_size, TableFormat::VectorArena)
+            .await
+    }
+
+    async fn create_table_with_format(
+        &mut self,
+        pager: &mut Pager,
+        name: &str,
+        page_size: u16,
+        format: TableFormat,
+    ) -> Result<Vpid, TableDirError> {
         use crate::btree::btree_insert;
         if !is_supported_page_size(page_size as usize) {
             return Err(TableDirError::UnsupportedPageSize(page_size));
@@ -314,7 +360,10 @@ impl TableDirectory {
                 self.page_size as usize,
             )))
             .await?;
-        let entry = TableEntry::segment(table_root_vpid, page_size);
+        let entry = match format {
+            TableFormat::SegmentV2 => TableEntry::segment(table_root_vpid, page_size),
+            TableFormat::VectorArena => TableEntry::vector_arena(table_root_vpid, page_size),
+        };
         if let Some(new_root) =
             btree_insert(pager, self.root_vpid, name.as_bytes(), &entry.encode()).await?
         {
@@ -508,17 +557,29 @@ mod tests {
     }
 
     #[test]
-    fn table_format_only_accepts_segment_v2() {
+    fn table_format_roundtrips_segment_and_vector_arena() {
         assert_eq!(TableFormat::default(), TableFormat::SegmentV2);
         assert_eq!(
             TableFormat::parse("segment_v2"),
             Some(TableFormat::SegmentV2)
         );
         assert_eq!(TableFormat::parse(""), Some(TableFormat::SegmentV2));
+        assert_eq!(
+            TableFormat::parse("vector_arena"),
+            Some(TableFormat::VectorArena)
+        );
         assert_eq!(TableFormat::parse("legacy"), None);
+        assert_eq!(TableFormat::SegmentV2.as_str(), "segment_v2");
+        assert_eq!(TableFormat::VectorArena.as_str(), "vector_arena");
+        assert_eq!(TableFormat::SegmentV2.code(), TABLE_FORMAT_SEGMENT_V2);
+        assert_eq!(TableFormat::VectorArena.code(), TABLE_FORMAT_VECTOR_ARENA);
         assert_eq!(
             TableFormat::from_code(TABLE_FORMAT_SEGMENT_V2),
             Some(TableFormat::SegmentV2)
+        );
+        assert_eq!(
+            TableFormat::from_code(TABLE_FORMAT_VECTOR_ARENA),
+            Some(TableFormat::VectorArena)
         );
         assert_eq!(TableFormat::from_code(0), None);
     }
@@ -529,6 +590,10 @@ mod tests {
         let encoded = entry.encode();
         assert_eq!(encoded.len(), TABLE_ENTRY_V2_LEN);
         assert_eq!(TableEntry::decode(&encoded).unwrap(), entry);
+        let vector_entry = TableEntry::vector_arena(43, 8192);
+        let vector_encoded = vector_entry.encode();
+        assert_eq!(vector_encoded[8], TABLE_FORMAT_VECTOR_ARENA);
+        assert_eq!(TableEntry::decode(&vector_encoded).unwrap(), vector_entry);
         assert!(matches!(
             TableEntry::decode(&42u64.to_le_bytes()),
             Err(TableDirError::BadValueSize(8))

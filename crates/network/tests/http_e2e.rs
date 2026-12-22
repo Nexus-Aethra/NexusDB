@@ -247,6 +247,23 @@ fn http_full_flow() {
     drop(mgr);
 }
 
+/// 通用 HTTP GET 遇到 vector 必须明确报错, 不得按字符串或 base64 返回.
+#[test]
+fn http_get_vector_requires_getvec() {
+    let (server, mgr) = start_http_server(None);
+    let vector =
+        network::value_codec::encode_value(network::value_codec::TAG_VEC, b"NXV1\x01\x00\x08\x00");
+    mgr.put("app", "kv", b"vec", &vector, 0).unwrap();
+    let mut c = HttpConn::connect(&server);
+    let r = c.request("GET", "/v1/kv/kv/vec", None, "");
+    assert_eq!(r.status, 400);
+    assert_eq!(r.json()["error"], "ERR vector value requires GETVEC");
+
+    drop(c);
+    server.shutdown().unwrap();
+    drop(mgr);
+}
+
 /// Bearer 鉴权: 401 拒绝 / 放行 / 白名单端点免鉴权.
 #[test]
 fn http_bearer_auth() {

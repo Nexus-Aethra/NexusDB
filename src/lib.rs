@@ -10,12 +10,13 @@ use shard_manager::{ShardError, ShardManager, ShardManagerOptions};
 
 pub mod orm;
 pub mod sql;
+pub mod vector;
 
 pub type EmbeddedResult<T> = Result<T, EmbeddedError>;
 
 /// ⭐ Phase Scan: 解释存储层 type tag 后的值类型.
 ///
-/// 内部存储格式为 `[tag u8][payload]`, 多种 tag 共存 (raw / i64 / f64 / f32 / str / doc);
+/// 内部存储格式为 `[tag u8][payload]`, 多种 tag 共存 (raw / i64 / f64 / f32 / str / doc / vec);
 /// 嵌入式 API 在 `list_typed` / `get_typed` 边界按 tag 解析为强类型 enum, 业务侧
 /// 拿到的是已解释的 Rust 原生值, 不必关心内部 tag 字节.
 ///
@@ -35,6 +36,8 @@ pub enum TypedValue {
     Str(Vec<u8>),
     /// 文档 (TAG_DOC, BSON/tuple 之类, payload 透传).
     Doc(Vec<u8>),
+    /// 完整 canonical vector payload (TAG_VEC, 不含外层 tag, 字节透传).
+    Vector(Vec<u8>),
     /// 未知 tag 或长度异常, 业务侧可用 `raw_bytes()` 自行解释.
     Unknown { tag: u8, raw_bytes: Vec<u8> },
 }
@@ -49,15 +52,15 @@ impl TypedValue {
             Self::Float32(_) => "float32",
             Self::Str(_) => "str",
             Self::Doc(_) => "doc",
+            Self::Vector(_) => "vector",
             Self::Unknown { .. } => "unknown",
         }
     }
 
-    /// 原始 stored bytes (含 type tag), 业务侧可重新解释.
+    /// 原始 payload bytes (`Unknown` 保留完整 stored bytes), 业务侧可重新解释.
     pub fn raw_bytes(&self) -> &[u8] {
         match self {
-            Self::Raw(v) | Self::Str(v) => v,
-            Self::Doc(v) => v,
+            Self::Raw(v) | Self::Str(v) | Self::Doc(v) | Self::Vector(v) => v,
             // 数值变体没有"原始 stored bytes"概念, 返回空 — 业务侧应优先用
             // 强类型 `as_i64()` / `as_f64()`; 真要看原值, 重新 `Table::get` 再走 `Unknown` 路径.
             Self::Int(_) | Self::Float(_) | Self::Float32(_) => &[],
@@ -86,6 +89,14 @@ impl TypedValue {
     pub fn as_bytes(&self) -> Option<&[u8]> {
         match self {
             Self::Raw(v) | Self::Str(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// 强类型 unwrap: 完整 canonical vector payload (不含外层 tag).
+    pub fn as_vector_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Vector(v) => Some(v),
             _ => None,
         }
     }
@@ -128,6 +139,9 @@ pub enum EmbeddedError {
     /// ⭐ Phase Scan: shard 端扫描聚合失败 (跨 shard 任一报错即整体报错).
     #[error("scan failed: {0}")]
     Scan(String),
+    /// Vector key, metadata, codec, or affinity validation failed.
+    #[error(transparent)]
+    Vector(#[from] crate::vector::VectorError),
 }
 
 /// Configuration for an embedded database instance.
@@ -328,6 +342,227 @@ impl Table {
     /// Deletes a key and reports whether it existed.
     pub fn del(&self, key: &[u8]) -> EmbeddedResult<bool> {
         Ok(self.manager.delete(&self.database, &self.name, key, 0)?)
+    }
+
+    /// Stores a canonical f32 vector under `vec:{scope}:{id}`.
+    pub fn put_vec(
+        &self,
+        key: &[u8],
+        dim: u32,
+        metric: crate::vector::VectorMetric,
+        model_id: &str,
+        model_version: &str,
+        values: &[f32],
+    ) -> EmbeddedResult<()> {
+        use crate::vector::{
+            VectorDtype, VectorMeta, encode_payload, parse_point_key, scope_string,
+        };
+
+        let (scope, id) = parse_point_key(key)?;
+        let scope = scope_string(scope)?;
+        let meta = VectorMeta {
+            dim,
+            dtype: VectorDtype::F32,
+            normalized: false,
+            metric: Some(metric),
+            model_id: model_id.to_owned(),
+            model_version: model_version.to_owned(),
+        };
+        let val = encode_payload(&meta, values)?;
+        let sid = self.manager.route(&self.database, &self.name, key);
+        let result = self.vector_op_on_shard(
+            sid,
+            shard_manager::BatchOp::PutVec {
+                db: self.database.clone(),
+                table: self.name.clone(),
+                scope,
+                key: id.to_vec(),
+                val,
+            },
+        )?;
+        match result {
+            shard_manager::BatchResult::PutVecOk(_) => Ok(()),
+            shard_manager::BatchResult::Error(error) => {
+                Err(EmbeddedError::Engine(ShardError::StorageError(error)))
+            }
+            _ => Err(unexpected_vector_result()),
+        }
+    }
+
+    /// Reads a canonical f32 vector.  Missing keys return `None`.
+    pub fn get_vec(&self, key: &[u8]) -> EmbeddedResult<Option<crate::vector::OwnedVector>> {
+        use crate::vector::{decode_payload, parse_point_key, scope_string};
+
+        let (scope, id) = parse_point_key(key)?;
+        let scope = scope_string(scope)?;
+        let sid = self.manager.route(&self.database, &self.name, key);
+        let result = self.vector_op_on_shard(
+            sid,
+            shard_manager::BatchOp::GetVec {
+                db: self.database.clone(),
+                table: self.name.clone(),
+                scope,
+                key: id.to_vec(),
+            },
+        )?;
+        match result {
+            shard_manager::BatchResult::GetVecValue(None) => Ok(None),
+            shard_manager::BatchResult::GetVecValue(Some(payload)) => {
+                Ok(Some(decode_payload(&payload)?))
+            }
+            shard_manager::BatchResult::Error(error) => {
+                Err(EmbeddedError::Engine(ShardError::StorageError(error)))
+            }
+            _ => Err(unexpected_vector_result()),
+        }
+    }
+
+    /// Runs exact Top-K search inside one scope.  The active route must be
+    /// colon affinity with domain depth 2; no cross-shard fallback is allowed.
+    pub fn vec_search(
+        &self,
+        prefix: &[u8],
+        dim: u32,
+        metric: crate::vector::VectorMetric,
+        k: u32,
+        query: &[f32],
+    ) -> EmbeddedResult<Vec<crate::vector::VectorMatch>> {
+        use crate::vector::{
+            VectorError, affinity_shard, parse_search_prefix, scope_string, validate_values,
+        };
+
+        let scope_bytes = parse_search_prefix(prefix)?;
+        let scope = scope_string(scope_bytes)?;
+        validate_values(dim, query)?;
+        if k == 0 {
+            return Err(VectorError::InvalidK.into());
+        }
+        let k = usize::try_from(k).map_err(|_| EmbeddedError::Vector(VectorError::InvalidK))?;
+        let sid = affinity_shard(
+            &self.database,
+            &self.name,
+            scope_bytes,
+            self.manager.num_shards(),
+        )?;
+        let result = self.vector_op_on_shard(
+            sid,
+            shard_manager::BatchOp::VecSearch {
+                db: self.database.clone(),
+                table: self.name.clone(),
+                scope: scope.clone(),
+                prefix: prefix.to_vec(),
+                query: query.to_vec(),
+                metric,
+                k,
+            },
+        )?;
+        let candidates = match result {
+            shard_manager::BatchResult::VecSearchResults(candidates) => candidates,
+            shard_manager::BatchResult::Stale {
+                start_epoch,
+                end_epoch,
+            } => {
+                return Err(VectorError::Index(shard_manager::IndexError::Stale {
+                    start_epoch,
+                    end_epoch,
+                })
+                .into());
+            }
+            shard_manager::BatchResult::Error(error) => {
+                return Err(EmbeddedError::Engine(ShardError::StorageError(error)));
+            }
+            _ => return Err(unexpected_vector_result()),
+        };
+        let mut hits = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            hits.push(crate::vector::VectorMatch {
+                id: candidate.key,
+                score: candidate.score,
+            });
+        }
+        hits.sort_by(|left, right| {
+            let ordering = left
+                .score
+                .partial_cmp(&right.score)
+                .unwrap_or(std::cmp::Ordering::Equal);
+            let ordering = match metric {
+                crate::vector::VectorMetric::L2 => ordering,
+                crate::vector::VectorMetric::InnerProduct | crate::vector::VectorMetric::Cosine => {
+                    ordering.reverse()
+                }
+            };
+            ordering.then_with(|| left.id.cmp(&right.id))
+        });
+        Ok(hits)
+    }
+
+    /// Deletes a point vector and reports whether it existed.
+    pub fn delete_vec(&self, key: &[u8]) -> EmbeddedResult<bool> {
+        use crate::vector::{parse_point_key, scope_string};
+
+        let (scope, id) = parse_point_key(key)?;
+        let scope = scope_string(scope)?;
+        let sid = self.manager.route(&self.database, &self.name, key);
+        let result = self.vector_op_on_shard(
+            sid,
+            shard_manager::BatchOp::DeleteVec {
+                db: self.database.clone(),
+                table: self.name.clone(),
+                scope,
+                key: id.to_vec(),
+            },
+        )?;
+        match result {
+            shard_manager::BatchResult::DeleteExisted(existed) => Ok(existed),
+            shard_manager::BatchResult::Error(error) => {
+                Err(EmbeddedError::Engine(ShardError::StorageError(error)))
+            }
+            _ => Err(unexpected_vector_result()),
+        }
+    }
+
+    fn vector_op_on_shard(
+        &self,
+        sid: usize,
+        op: shard_manager::BatchOp,
+    ) -> EmbeddedResult<shard_manager::BatchResult> {
+        static NEXT_CALLER: std::sync::atomic::AtomicU32 =
+            std::sync::atomic::AtomicU32::new(0x8000_0000);
+        thread_local! {
+            static CALLER: u32 = NEXT_CALLER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            static NEXT_REQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        }
+        let (caller, req_id) = CALLER.with(|caller| {
+            NEXT_REQ.with(|next_req| {
+                let req_id = next_req.get();
+                next_req.set(req_id.wrapping_add(1));
+                (*caller, req_id)
+            })
+        });
+        self.manager
+            .task_inbox(sid)
+            .push_spin(shard_manager::ShardTask {
+                conn_id: u64::from(caller),
+                req_id,
+                worker_id: caller,
+                group: 0,
+                op,
+            });
+        let bus = self.manager.reply_bus_set.get(caller);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            for result in bus.try_drain() {
+                if result.conn_id == u64::from(caller) && result.req_id == req_id {
+                    return Ok(result.result);
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(EmbeddedError::Engine(ShardError::StorageError(
+                    "vector shard reply timed out".into(),
+                )));
+            }
+            std::hint::spin_loop();
+        }
     }
 
     pub async fn set_async(&self, key: &[u8], value: &[u8]) -> EmbeddedResult<()> {
@@ -724,6 +959,12 @@ impl Table {
     }
 }
 
+fn unexpected_vector_result() -> EmbeddedError {
+    EmbeddedError::Engine(ShardError::StorageError(
+        "unexpected vector batch result".into(),
+    ))
+}
+
 fn tag_raw(value: &[u8]) -> Vec<u8> {
     let mut tagged = Vec::with_capacity(value.len() + 1);
     tagged.push(shard_manager::value_num::TAG_RAW);
@@ -746,7 +987,7 @@ fn strip_tag(value: Vec<u8>) -> Vec<u8> {
 /// - 空 stored value (key 在并发路径被删, 扫到时已不在) → `Unknown { tag: 0, raw_bytes: vec![] }`
 /// - TAG_STR 但 payload 非 UTF-8 → `Unknown { tag, raw_bytes }` (而非 silent 强转, 让业务侧感知)
 fn decode_typed(stored: Vec<u8>) -> TypedValue {
-    use shard_manager::value_num::{TAG_DOC, TAG_F32, TAG_F64, TAG_I64, TAG_RAW, TAG_STR};
+    use shard_manager::value_num::{TAG_DOC, TAG_F32, TAG_F64, TAG_I64, TAG_RAW, TAG_STR, TAG_VEC};
     let Some((&tag, payload)) = stored.split_first() else {
         return TypedValue::Unknown {
             tag: 0,
@@ -769,6 +1010,7 @@ fn decode_typed(stored: Vec<u8>) -> TypedValue {
         }
         TAG_STR if std::str::from_utf8(payload).is_ok() => TypedValue::Str(payload.to_vec()),
         TAG_DOC => TypedValue::Doc(payload.to_vec()),
+        TAG_VEC => TypedValue::Vector(payload.to_vec()),
         _ => TypedValue::Unknown {
             tag,
             raw_bytes: stored,
@@ -779,6 +1021,58 @@ fn decode_typed(stored: Vec<u8>) -> TypedValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_value_vector_preserves_canonical_payload() {
+        use shard_manager::value_num::TAG_VEC;
+        let payload = b"NXV1\x01\x00\x08\x00";
+        let mut stored = vec![TAG_VEC];
+        stored.extend_from_slice(payload);
+        let typed = decode_typed(stored);
+        assert_eq!(typed, TypedValue::Vector(payload.to_vec()));
+        assert_eq!(typed.type_name(), "vector");
+        assert_eq!(typed.as_vector_bytes(), Some(payload.as_slice()));
+        assert_eq!(typed.raw_bytes(), payload.as_slice());
+        assert_eq!(typed.as_bytes(), None);
+        assert_eq!(typed.as_i64(), None);
+        assert_eq!(typed.as_f64(), None);
+    }
+
+    #[test]
+    fn typed_value_legacy_tags_unchanged() {
+        use shard_manager::value_num::{TAG_DOC, TAG_RAW, TAG_STR};
+        assert_eq!(
+            decode_typed(vec![TAG_RAW, b'x']),
+            TypedValue::Raw(b"x".to_vec())
+        );
+        assert_eq!(
+            decode_typed(shard_manager::value_num::encode_i64(-7)),
+            TypedValue::Int(-7)
+        );
+        assert_eq!(
+            decode_typed(shard_manager::value_num::encode_f64(1.25)),
+            TypedValue::Float(1.25)
+        );
+        assert_eq!(
+            decode_typed(shard_manager::value_num::encode_f32(2.5)),
+            TypedValue::Float32(2.5)
+        );
+        assert_eq!(
+            decode_typed(vec![TAG_STR, b'y']),
+            TypedValue::Str(b"y".to_vec())
+        );
+        assert_eq!(
+            decode_typed(vec![TAG_DOC, b'z']),
+            TypedValue::Doc(b"z".to_vec())
+        );
+        assert_eq!(
+            decode_typed(vec![0xAB, b'x']),
+            TypedValue::Unknown {
+                tag: 0xAB,
+                raw_bytes: vec![0xAB, b'x']
+            }
+        );
+    }
 
     #[test]
     fn io_backend_selection_maps_to_storage_backend() {

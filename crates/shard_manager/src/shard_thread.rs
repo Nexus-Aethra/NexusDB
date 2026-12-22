@@ -3,11 +3,12 @@
 use crate::exec_cmds::*;
 use crate::manager::{FlushDone, FlushDoneSlot, ReplySink, block_on_io};
 use crate::request::{
-    BatchOp, BatchResult, ShardErrorKind, ShardReply, ShardRequest, ShardResponse,
+    BatchOp, BatchResult, ShardErrorKind, ShardReply, ShardRequest, ShardResponse, ShardTask,
 };
 use crate::router::Router;
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex as StdMutex};
+use crate::vector_manager::VectorIndexManager;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex as StdMutex, mpsc};
 use storage::{OpenOptions, StorageEngine};
 
 /// Upper bound for one shard-local ordinary SET micro-batch.
@@ -26,6 +27,37 @@ struct PutReply {
     req_id: u64,
     worker_id: u32,
     group: u32,
+}
+
+struct PendingVectorSearch {
+    worker_id: u32,
+    conn_id: u64,
+    receiver: mpsc::Receiver<crate::request::TaskResult>,
+}
+
+fn drain_pending_vector_searches(
+    pending: &mut Vec<PendingVectorSearch>,
+    reply_bus_set: &crate::task_reply_bus::ReplyBusSet,
+    blocked_tasks: &mut HashMap<u64, VecDeque<(u64, ShardTask)>>,
+) -> Vec<(u64, ShardTask)> {
+    let mut released = Vec::new();
+    pending.retain(|search| match search.receiver.try_recv() {
+        Ok(result) => {
+            reply_bus_set.get(search.worker_id).push(result);
+            if let Some(waiting) = blocked_tasks.remove(&search.conn_id) {
+                released.extend(waiting);
+            }
+            false
+        }
+        Err(mpsc::TryRecvError::Empty) => true,
+        Err(mpsc::TryRecvError::Disconnected) => {
+            if let Some(waiting) = blocked_tasks.remove(&search.conn_id) {
+                released.extend(waiting);
+            }
+            false
+        }
+    });
+    released
 }
 
 /// Per-shard adaptive foreground quantum.  This is deliberately an AIMD
@@ -143,6 +175,9 @@ pub(crate) fn drive_async_flush(
 ) {
     // ⭐ DIAG: NLOG_NO_FLUSH=1 禁用异步落盘 (定位数据丢失根因)
     if std::env::var("NLOG_NO_FLUSH").is_ok_and(|v| v == "1") {
+        // Keep scheduler-only work (for example async vector search) moving
+        // while flush admission remains disabled.
+        rt.clone().drive_until_idle(16);
         return;
     }
     let round_start = std::time::Instant::now();
@@ -560,6 +595,19 @@ pub(crate) fn shard_thread_main(
     use std::cell::RefCell;
     use std::rc::Rc;
 
+    // VectorArena files live beside this shard's .block files.
+    let vector_wal_mode = storage_opts.wal_mode;
+    let vector_root = storage_opts.block_dir.clone().unwrap_or_else(|| {
+        let db_name = storage_opts
+            .db_name
+            .clone()
+            .unwrap_or_else(|| storage::types::DEFAULT_DB_NAME.to_string());
+        storage_opts
+            .block_root
+            .join(db_name)
+            .join(format!("shard_{}", storage_opts.shard_id))
+    });
+
     // T18c: 支持 SQPOLL (sqpoll_ms > 0 时启用内核线程轮询)
     let sqpoll_ms = storage_opts.io_config.sqpoll_ms;
     let scheduler = if sqpoll_ms > 0 {
@@ -618,6 +666,24 @@ pub(crate) fn shard_thread_main(
         nlog::info!("shard", "probes enabled (NLOG_PROBE=1)");
     }
 
+    // Per-shard canonical vector scopes.  The shard loop is single-threaded,
+    // so arena mutation and epoch publication need no additional locking.
+    let mut vector_indices = VectorIndexManager::new(vector_root, vector_wal_mode);
+    if let Some(engine) = engine.borrow_mut().as_mut()
+        && let Err(error) = vector_indices.rebuild(engine)
+    {
+        nlog::error!(
+            "shard",
+            "shard-{shard_id} vector index rebuild failed: {error}"
+        );
+        return;
+    }
+    let mut pending_vector_searches: Vec<PendingVectorSearch> = Vec::new();
+    let mut blocked_vector_tasks: HashMap<u64, VecDeque<(u64, ShardTask)>> = HashMap::new();
+    let mut last_vector_wal_sync = std::time::Instant::now();
+    let mut last_vector_checkpoint = std::time::Instant::now();
+    let mut last_vector_compact = std::time::Instant::now();
+
     // ⭐ 异步落盘完成槽
     let flush_done: FlushDoneSlot = Rc::new(RefCell::new(Vec::new()));
     // Experiment switch. Read once per shard so the normal hot path pays only
@@ -652,7 +718,7 @@ pub(crate) fn shard_thread_main(
     loop {
         // spin poll 两个 inbox, 任一有数据就退出 spin
         let mut spins = 0u32;
-        let (batch, tasks) = loop {
+        let (batch, mut tasks) = loop {
             let mut b = inbox.drain();
             let t = if deferred_tasks.is_empty() {
                 task_inbox.drain_up_to(task_window.limit())
@@ -740,6 +806,12 @@ pub(crate) fn shard_thread_main(
                 }
                 // timeout 醒来无数据: 驱动异步落盘 + 周期刷盘后继续睡
                 drive_async_flush(&engine, &rt, &flush_done, 256, usize::MAX, true);
+                let released = drain_pending_vector_searches(
+                    &mut pending_vector_searches,
+                    &reply_bus_set,
+                    &mut blocked_vector_tasks,
+                );
+                deferred_tasks.extend(released);
                 spins = 0;
                 continue;
             }
@@ -756,6 +828,36 @@ pub(crate) fn shard_thread_main(
         let mut served_task_count = 0usize;
 
         rt.clone().drive_until_idle(0);
+        let released = drain_pending_vector_searches(
+            &mut pending_vector_searches,
+            &reply_bus_set,
+            &mut blocked_vector_tasks,
+        );
+        if !released.is_empty() {
+            let mut combined = released;
+            combined.append(&mut tasks);
+            combined.sort_by_key(|(seq, _)| *seq);
+            tasks = combined;
+        }
+
+        if last_vector_wal_sync.elapsed() >= std::time::Duration::from_secs(1) {
+            if let Err(err) = vector_indices.sync_wal() {
+                nlog::error!("shard", "vector WAL sync failed: {err}");
+            }
+            last_vector_wal_sync = std::time::Instant::now();
+        }
+        if last_vector_checkpoint.elapsed() >= std::time::Duration::from_secs(30) {
+            if let Err(err) = vector_indices.checkpoint() {
+                nlog::error!("shard", "vector WAL checkpoint failed: {err}");
+            }
+            last_vector_checkpoint = std::time::Instant::now();
+        }
+        if last_vector_compact.elapsed() >= std::time::Duration::from_secs(30) {
+            if let Err(err) = vector_indices.compact() {
+                nlog::error!("shard", "vector compaction failed: {err}");
+            }
+            last_vector_compact = std::time::Instant::now();
+        }
 
         let mut should_shutdown = false;
         // deferred requests 序号最老 → 排在本轮新 drain 的请求之前 (保持全序)
@@ -772,7 +874,12 @@ pub(crate) fn shard_thread_main(
                     drain_async_flush(&engine, &rt, &flush_done);
                     let mut e_borrow = engine.borrow_mut();
                     if let Some(e) = e_borrow.as_mut() {
-                        let r = block_on_io(e.flush());
+                        let r = match block_on_io(e.flush()) {
+                            Ok(()) => vector_indices
+                                .flush()
+                                .map_err(|error| std::io::Error::other(error.to_string())),
+                            Err(error) => Err(error),
+                        };
                         let _ = reply.send(match r {
                             Ok(()) => Ok(ShardReply::FlushOk),
                             Err(err) => Err(ShardErrorKind::from_storage_display(&err)),
@@ -876,7 +983,13 @@ pub(crate) fn shard_thread_main(
                                 | BatchOp::ConfirmUnique { .. }
                                 | BatchOp::ReleaseUnique { .. }
                                 | BatchOp::CatalogDump { .. }
-                                | BatchOp::SegmentStats { .. }) => exec_task_op(e, op),
+                                | BatchOp::SegmentStats { .. }
+                                | BatchOp::PutVec { .. }
+                                | BatchOp::GetVec { .. }
+                                | BatchOp::VecSearch { .. }
+                                | BatchOp::DeleteVec { .. }) => {
+                                    exec_task_op(e, &mut vector_indices, op)
+                                }
                                 BatchOp::Put {
                                     db,
                                     table,
@@ -1477,7 +1590,10 @@ pub(crate) fn shard_thread_main(
                                 },
                                 BatchOp::DropTableOp { db, table } => {
                                     match block_on_io(e.drop_table_sql(&db, &table)) {
-                                        Ok(_) => BatchResult::PutOk,
+                                        Ok(_) => {
+                                            vector_indices.drop_table(&db, &table);
+                                            BatchResult::PutOk
+                                        }
                                         Err(err) => BatchResult::Error(err.to_string()),
                                     }
                                 }
@@ -1603,7 +1719,7 @@ pub(crate) fn shard_thread_main(
                         deferred_tasks.append(&mut pending_tasks);
                         break;
                     }
-                    let (_task_seq, task) = pending_tasks.pop_front().expect("checked non-empty");
+                    let (task_seq, task) = pending_tasks.pop_front().expect("checked non-empty");
                     served_task_count += 1;
                     let task_start = (crate::PROBE.is_enabled() || turn_budget.enabled())
                         .then(std::time::Instant::now);
@@ -1614,6 +1730,23 @@ pub(crate) fn shard_thread_main(
                         group,
                         op,
                     } = task;
+
+                    if blocked_vector_tasks.contains_key(&conn_id) {
+                        blocked_vector_tasks
+                            .get_mut(&conn_id)
+                            .expect("blocked connection exists")
+                            .push_back((
+                                task_seq,
+                                ShardTask {
+                                    conn_id,
+                                    req_id,
+                                    worker_id,
+                                    group,
+                                    op,
+                                },
+                            ));
+                        continue;
+                    }
 
                     if put_batching
                         && let crate::request::BatchOp::Put {
@@ -1639,10 +1772,14 @@ pub(crate) fn shard_thread_main(
                                 Some((
                                     _,
                                     crate::request::ShardTask {
+                                        conn_id: next_conn_id,
                                         op: crate::request::BatchOp::Put { db: next_db, table: next_table, .. },
                                         ..
                                     }
-                                )) if next_db == &db && next_table == &table
+                                )) if next_conn_id == &conn_id
+                                    && next_db == &db
+                                    && next_table == &table
+                                    && !blocked_vector_tasks.contains_key(next_conn_id)
                             );
                             if !same_table {
                                 break;
@@ -1681,6 +1818,7 @@ pub(crate) fn shard_thread_main(
                             } else {
                                 exec_task_op(
                                     e,
+                                    &mut vector_indices,
                                     crate::request::BatchOp::Put {
                                         db,
                                         table,
@@ -1783,8 +1921,51 @@ pub(crate) fn shard_thread_main(
                             }
                         }
                     }
+                    if let crate::request::BatchOp::VecSearch {
+                        db,
+                        table,
+                        scope,
+                        query,
+                        metric,
+                        k,
+                        ..
+                    } = &op
+                    {
+                        let request = crate::vector_index::IndexSearchRequest::new(
+                            scope.clone(),
+                            query.clone(),
+                            *metric,
+                            *k,
+                        );
+                        let future =
+                            vector_indices.search_future(e, db.as_ref(), table.as_ref(), &request);
+                        let (sender, receiver) = mpsc::channel();
+                        blocked_vector_tasks.entry(conn_id).or_default();
+                        let wake_inbox = task_inbox.clone();
+                        scheduler::spawn_on(&rt, async move {
+                            let result = match future.await {
+                                Ok(candidates) => {
+                                    crate::request::BatchResult::VecSearchResults(candidates)
+                                }
+                                Err(error) => vector_error(error),
+                            };
+                            let _ = sender.send(crate::request::TaskResult {
+                                conn_id,
+                                req_id,
+                                group,
+                                result,
+                            });
+                            wake_inbox.notify();
+                        });
+                        pending_vector_searches.push(PendingVectorSearch {
+                            worker_id,
+                            conn_id,
+                            receiver,
+                        });
+                        continue;
+                    }
                     let is_put = matches!(&op, crate::request::BatchOp::Put { .. });
-                    let result = exec_task_op(e, op);
+                    let result = exec_task_op(e, &mut vector_indices, op);
                     if is_put
                         && crate::PROBE.is_enabled()
                         && let Some(trace) = e.take_last_put_trace()

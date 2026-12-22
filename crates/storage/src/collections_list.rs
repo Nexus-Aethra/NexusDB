@@ -142,6 +142,53 @@ impl StorageEngine {
         Ok(out)
     }
 
+    /// 只读预览 LPOP/RPOP 即将弹出的值, 不修改列表.
+    ///
+    /// 与 `list_pop` 使用相同的空洞收缩逻辑, 但只读取边界元素, 复杂度 O(count),
+    /// 避免调用方用 `list_range(0, len-1)` 做 RPOP 预检时退化为全表扫描.
+    pub async fn list_peek_pop(
+        &mut self,
+        db: &str,
+        table: &str,
+        key: &[u8],
+        left: bool,
+        count: usize,
+    ) -> Result<Vec<Vec<u8>>, RegistryError> {
+        self.ensure_kind(db, table, key, ks::KIND_LIST).await?;
+        let Some((mut cnt, mut head, mut tail)) = self.list_meta(db, table, key).await? else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        'peek: for _ in 0..count {
+            if cnt == 0 {
+                break;
+            }
+            loop {
+                if head > tail {
+                    break 'peek;
+                }
+                let idx = if left { head } else { tail };
+                let ek = ks::encode_data(ks::KIND_LIST, key, &ks::encode_idx(idx));
+                if let Some(v) = self.get_physical(db, table, &ek).await? {
+                    out.push(v);
+                    cnt -= 1;
+                    if left {
+                        head += 1;
+                    } else {
+                        tail -= 1;
+                    }
+                    break;
+                }
+                if left {
+                    head += 1;
+                } else {
+                    tail -= 1;
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// LLEN.
     pub async fn list_len(
         &mut self,

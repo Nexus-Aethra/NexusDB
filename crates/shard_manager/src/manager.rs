@@ -397,6 +397,47 @@ impl ShardManager {
         self.router.route(db, table, key)
     }
 
+    /// Routes one batch op and enforces the single-scope affinity contract for
+    /// vector search on every public BatchOp entry point.
+    fn route_batch_op(&self, op: &BatchOp) -> Result<ShardId, String> {
+        if let BatchOp::VecSearch { scope, prefix, .. } = op {
+            if scope.is_empty() || scope.contains(':') {
+                return Err("ERR_INVALID_SCOPE".into());
+            }
+            let expected_prefix = format!("vec:{scope}:");
+            if prefix.as_slice() != expected_prefix.as_bytes() {
+                return Err("ERR_VECSEARCH_SINGLE_SCOPE".into());
+            }
+            let routing = crate::router::active_routing();
+            if routing.policy != crate::router::RoutingPolicy::Affinity
+                || routing.domain_depth != 2
+                || routing.separator != b':'
+            {
+                return Err("ERR_VECSEARCH_REQUIRES_AFFINITY".into());
+            }
+            let mut domain = b"vec:".to_vec();
+            domain.extend_from_slice(scope.as_bytes());
+            let mut probe = domain.clone();
+            probe.extend_from_slice(b":probe");
+            if routing.domain_of(&probe) != domain.as_slice() {
+                return Err("ERR_VECSEARCH_REQUIRES_AFFINITY".into());
+            }
+        }
+        let vector_scope = match op {
+            BatchOp::PutVec { scope, .. }
+            | BatchOp::GetVec { scope, .. }
+            | BatchOp::DeleteVec { scope, .. } => Some(scope),
+            _ => None,
+        };
+        if let Some(scope) = vector_scope
+            && (scope.is_empty() || scope.contains(':'))
+        {
+            return Err("ERR_INVALID_SCOPE".into());
+        }
+        let (db, table, key) = op.locator();
+        Ok(self.route_db_table_key(db, table, key.as_ref()))
+    }
+
     // =================================================================
     // 公共 API: 同步阻塞 (内部用 block_on_v2 跑 ReplyFuture)
     // =================================================================
@@ -716,12 +757,19 @@ impl ShardManager {
             return Vec::new();
         }
 
+        let mut results: Vec<BatchResult> = (0..ops.len())
+            .map(|_| BatchResult::Error("pending".into()))
+            .collect();
         // 1. 按 shard 分组, 记录原始索引
         let mut shard_groups: Vec<Vec<(usize, BatchOp)>> = vec![Vec::new(); self.num_shards];
         for (i, op) in ops.iter().enumerate() {
-            // ⭐ T1: 单源提取 (Multi op 按第一个 key; worker 已预分组)
-            let (db, table, key) = op.locator();
-            let shard_id = self.route_db_table_key(db, table, key);
+            let shard_id = match self.route_batch_op(op) {
+                Ok(shard_id) => shard_id,
+                Err(error) => {
+                    results[i] = BatchResult::Error(error);
+                    continue;
+                }
+            };
             shard_groups[shard_id].push((i, op.clone()));
         }
 
@@ -743,7 +791,6 @@ impl ShardManager {
         }
 
         // 3. 等待所有 shard 回复, 按原始索引重组结果
-        let mut results: Vec<BatchResult> = vec![BatchResult::Error("pending".into()); ops.len()];
         for (_shard_id, orig_indices, fut) in futures {
             let response = block_on_v2(fut);
             match response {
@@ -784,12 +831,19 @@ impl ShardManager {
         let worker_id = caller_id;
         let conn_id = caller_id as u64;
 
+        let mut results: Vec<BatchResult> = (0..ops.len())
+            .map(|_| BatchResult::Error("pending".into()))
+            .collect();
         // 1. 按 shard 分组 push
         let mut expected_count = 0usize;
         for (i, op) in ops.iter().enumerate() {
-            // ⭐ T1: 单源提取 (Multi op 按第一个 key; worker 已预分组)
-            let (db, table, key) = op.locator();
-            let shard_id = self.route_db_table_key(db, table, key);
+            let shard_id = match self.route_batch_op(op) {
+                Ok(shard_id) => shard_id,
+                Err(error) => {
+                    results[i] = BatchResult::Error(error);
+                    continue;
+                }
+            };
             self.shards[shard_id].task_inbox.push_spin(ShardTask {
                 conn_id,
                 req_id: i as u64,
@@ -802,7 +856,6 @@ impl ShardManager {
 
         // 2. spin-poll reply bus 直到收齐所有结果
         let bus = self.reply_bus_set.get(worker_id);
-        let mut results: Vec<BatchResult> = vec![BatchResult::Error("pending".into()); ops.len()];
         let mut received = 0usize;
         while received < expected_count {
             let batch = bus.try_drain();
@@ -1079,11 +1132,19 @@ impl ShardManager {
         if ops.is_empty() {
             return Vec::new();
         }
+        let mut results: Vec<BatchResult> = (0..ops.len())
+            .map(|_| BatchResult::Error("pending".into()))
+            .collect();
         // 按 shard 分组, 同时记录 (shard_id, orig_index) 重组回输入序.
         let mut grouped: Vec<Vec<(usize, BatchOp)>> = vec![Vec::new(); self.num_shards];
         for (i, op) in ops.iter().enumerate() {
-            let (db, table, key) = op.locator();
-            let shard_id = self.route_db_table_key(db, table, key);
+            let shard_id = match self.route_batch_op(op) {
+                Ok(shard_id) => shard_id,
+                Err(error) => {
+                    results[i] = BatchResult::Error(error);
+                    continue;
+                }
+            };
             grouped[shard_id].push((i, op.clone()));
         }
         // 准备 per-shard 异步 reply — push 后等所有回复合并.
@@ -1104,9 +1165,6 @@ impl ShardManager {
         }
         // 并发 await — 每个 shard 一次 Batch 回复含该 shard 内全部 op 的 results,
         // 按 orig_indices 顺序还原到原数组.
-        let mut results: Vec<BatchResult> = (0..ops.len())
-            .map(|_| BatchResult::Error("pending".into()))
-            .collect();
         for (orig_indices, fut) in shard_futures {
             match fut.await {
                 Ok(ShardReply::BatchResults(rs)) => {

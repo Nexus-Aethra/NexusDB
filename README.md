@@ -329,6 +329,15 @@ Probe with `NLOG_PROBE=1` → inspect `flush_coroutine_total_ns` / `drive_async_
 | Async flush depth | ≤ 8 chunks (`MAX_INFLIGHT_CHUNKS`) | overflow degrades to sync write |
 | Key / value caps | 1 KB / 1 MB | protocol layer; values > ~4 KB become overflow chains |
 
+### Packed vector arena (Phase 1)
+
+- **Canonical vector bytes** live in packed, aligned `VectorArena` extents; the B+Tree leaf stores only a fixed 16B `VectorRef { vector_id, generation }`.
+- **CPU Flat exact search** supports `L2`, `IP`, and `COSINE`; the metric is immutable per scope. IVF/PQ/HNSW and GPU execution are later phases.
+- **Bounded tiering** shares one Host RAM budget per shard across scopes, uses arena-incarnation cache keys, and performs NVMe reads on lazy worker threads. `VECSEARCH` runs as a scheduler coroutine, yields on cold reads, and preserves per-connection pipeline order.
+- **Incremental WAL** appends arena/directory changes in Periodic/Strict mode; full manifests are checkpointed periodically, while `WalMode::Off` persists immediately.
+- **Recovery** replays the arena WAL and the VectorRef directory WAL, then rebuilds per-scope key mappings and the next vector id on shard startup.
+- **Legacy `TAG_VEC`** data is not migrated; generic `GET` still rejects it with `ERR vector value requires GETVEC`.
+
 <details>
 <summary><b>GC & space reclamation · recovery · large-value overflow details</b></summary>
 
@@ -403,11 +412,21 @@ Implementation: [`crates/storage/src/overflow.rs`](./crates/storage/src/overflow
 | List | `LPUSH/RPUSH/LPOP/RPOP` (with count), `LLEN/LRANGE/LINDEX/LSET`, `LREM/LTRIM/LPOS/LINSERT` |
 | ZSet | `ZADD/ZREM/ZSCORE/ZMSCORE/ZCARD/ZCOUNT/ZINCRBY`, `ZRANGE/ZREVRANGE/ZRANGEBYSCORE/ZRANK/ZREVRANK`, `ZPOPMIN/ZPOPMAX`, `ZINTERSTORE/ZUNIONSTORE` |
 | Geo / Bitmap | `GEOADD/GEOPOS/GEODIST/GEOSEARCH` (52-bit geohash reusing ZSet dual index); `SETBIT/GETBIT/BITCOUNT/BITPOS` |
+| Vector | `PUTVEC/GETVEC/VECSEARCH/DELVEC` (packed canonical arena + CPU Flat exact Top-K) |
 | Connection | `PING/ECHO/AUTH/QUIT/HELLO/SELECT/COMMAND` (pipeline FIFO reordering, TCP_NODELAY) |
 
 > Not supported (recorded): TTL family, cross-key atomics (`BITOP/SMOVE/LMOVE/BLPOP`), ZSTORE `WEIGHTS/AGGREGATE`, Stream, HyperLogLog; MSETNX / Set algebra / `*STORE` are non-atomic across shards.
 
 **Sharding by db & table**: `SELECT n` picks a persisted db id; key colon prefix picks a table (`SET user:1000 x` → table `user`, key `1000`; only the first colon splits). Tables are lazily created by the owning shard on first read/write. `precreate_dbs = N` pre-creates `db1..dbN`.
+
+**Vector namespace**: `vec:` is reserved and is not split as a `table:key` prefix. Point keys use `vec:{scope}:{id}`; `VECSEARCH` accepts only a single-scope prefix such as `vec:docs:` and requires affinity routing with domain depth 2 and `:` as separator. Reply scores are L2 distance, positive dot product for `IP`, and cosine similarity for `COSINE`.
+
+~~~bash
+redis-cli PUTVEC vec:docs:a 3 L2 model-a v1 1 0 0
+redis-cli GETVEC vec:docs:a
+redis-cli VECSEARCH vec:docs: 3 L2 2 1 0 0
+redis-cli DELVEC vec:docs:a
+~~~
 
 ### SQL facades — MySQL + PostgreSQL wire
 

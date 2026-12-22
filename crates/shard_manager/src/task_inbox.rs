@@ -151,6 +151,18 @@ impl TaskInbox {
         batch
     }
 
+    /// Wake the shard loop without enqueuing a task. Used by asynchronous
+    /// completions that publish their result through a side channel.
+    pub fn notify(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            let val: u64 = 1;
+            unsafe {
+                libc::write(self.eventfd, &val as *const u64 as *const libc::c_void, 8);
+            }
+        }
+    }
+
     /// Shard 端: blocking wait (eventfd read).
     pub fn wait(&self) {
         #[cfg(target_os = "linux")]

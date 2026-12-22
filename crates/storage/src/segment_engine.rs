@@ -393,7 +393,7 @@ impl StorageEngine {
                     rec.data_id,
                     rec.txn_id,
                     rec.seq,
-                    false,
+                    crate::segment_table::payload_crc_required(v),
                 )
                 .await?;
             }

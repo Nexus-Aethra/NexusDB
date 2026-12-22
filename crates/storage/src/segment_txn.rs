@@ -746,9 +746,13 @@ impl StorageEngine {
                         };
                         let seq = next_seq;
                         next_seq += 1;
-                        let loc = backend
-                            .segments
-                            .write_value(data_id, txn_id, seq, val, false)?;
+                        let loc = backend.segments.write_value(
+                            data_id,
+                            txn_id,
+                            seq,
+                            val,
+                            crate::segment_table::payload_crc_required(val),
+                        )?;
                         prepared.push(Prepared {
                             db: db.clone(),
                             table: table.clone(),
@@ -911,5 +915,9 @@ impl StorageEngine {
 
 /// Helper for WAL replay: is this record part of a committed transaction?
 pub fn wal_record_committed(rec: &WalRecord, committed: &std::collections::HashSet<u64>) -> bool {
-    rec.txn_id == 0 || committed.contains(&rec.txn_id)
+    matches!(
+        rec.kind,
+        crate::wal::WalRecordKind::VectorPut | crate::wal::WalRecordKind::VectorDelete
+    ) || rec.txn_id == 0
+        || committed.contains(&rec.txn_id)
 }

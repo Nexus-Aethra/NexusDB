@@ -11,7 +11,8 @@
 //! - RESP: 无 req_id, per-conn 分配递增 seq 作为 req_id, 回复经重排缓冲严格 FIFO;
 //!   本地命令 (PING/AUTH/超限 error) 也占 seq 进同一缓冲, 保证 pipeline 顺序
 //!
-//! **value 类型标签**: Put 时统一 `encode_value(TAG_RAW, ..)`, Get 回复时剥 tag.
+//! **value 类型标签**: Put 时统一 `encode_value(TAG_RAW, ..)`, Get 回复时剥 tag;
+//! vector 需走后续 GETVEC, 通用 Get 明确报错.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
@@ -30,7 +31,7 @@ use crate::protocol::{
     BinaryProtocol, DecodeOutcome, KvLimits, Protocol, Request, RespCodec, RespCommand, Response,
     SetAlgOp, validate_kv, validate_request,
 };
-use crate::value_codec::{decode_value, render};
+use crate::value_codec::{VECTOR_GET_ERROR, decode_value, is_vector_value, try_render};
 use storage::row::ColValue;
 use storage::schema::{ColType, TableSchema};
 
@@ -630,6 +631,11 @@ enum HttpKvOp {
 /// 返回其字节长; 否则 None → 整个 key 落 default 表
 /// (防二进制 key 撞 `:` 字节产生垃圾表 + 无界建表).
 fn split_table_key(raw: &[u8]) -> Option<usize> {
+    // `vec:` is the reserved vector namespace.  Its colons separate scope/id,
+    // not a RESP table prefix, so generic commands must address the full key.
+    if raw.starts_with(b"vec:") {
+        return None;
+    }
     let pos = raw.iter().position(|&b| b == b':')?;
     if pos == 0 || pos > 64 {
         return None;
@@ -670,7 +676,11 @@ fn request_to_batch_op(
 /// Binary 非 benchmark 主路径, 借用化需改 Protocol trait, 收益不值 — 记录保留.)
 pub(crate) fn batch_result_to_response(result: &BatchResult) -> Response {
     match result {
-        BatchResult::PutOk => Response::PutOk,
+        BatchResult::PutOk | BatchResult::PutVecOk(_) => Response::PutOk,
+        BatchResult::GetVecValue(_) | BatchResult::VecSearchResults(_) => {
+            Response::Error("vector commands are not supported on binary protocol".into())
+        }
+        BatchResult::Stale { .. } => Response::Error("stale vector index".into()),
         BatchResult::TxnApplied(_) => Response::PutOk, // 事务批不走 Binary 门面
         BatchResult::ReserveOk | BatchResult::ReserveConflict { .. } => Response::PutOk, // 占坑不走 Binary
         BatchResult::Catalog(_) => Response::PutOk, // catalog 不走 Binary
@@ -684,8 +694,12 @@ pub(crate) fn batch_result_to_response(result: &BatchResult) -> Response {
         BatchResult::Keys(_) | BatchResult::KeysWithValues(_) => Response::PutOk,
         BatchResult::GetValue(None) => Response::Get(None),
         BatchResult::GetValue(Some(stored)) => {
-            let (_tag, payload) = decode_value(stored);
-            Response::Get(Some(payload.to_vec()))
+            if is_vector_value(stored) {
+                Response::Error(VECTOR_GET_ERROR.into())
+            } else {
+                let (_tag, payload) = decode_value(stored);
+                Response::Get(Some(payload.to_vec()))
+            }
         }
         BatchResult::DeleteExisted(_) => Response::DeleteOk,
         // Multi/RMW/Hash op 是 RESP 专属 (Binary 门面不会产生)
@@ -708,7 +722,7 @@ pub(crate) fn hash_route_op(op: &BatchOp, num_shards: usize) -> usize {
     // ⭐ T1: 单源提取 (Multi op 已由 dispatch 预分组定向 push, 不经此路径;
     // locator 对 Multi 取首 key, 与预分组路由一致, 兜底亦安全)
     let (db, table, key) = op.locator();
-    hash_route_key(db, table, key, num_shards)
+    hash_route_key(db, table, key.as_ref(), num_shards)
 }
 
 /// ⭐ Phase G: score 串 (fmt_score 输出) → 52-bit geohash.
@@ -845,11 +859,15 @@ fn render_bit(codec: &RespCodec, ctx: BitCtx, result: &BatchResult) -> Vec<u8> {
     if let BatchResult::Error(e) = result {
         return codec.encode_error(e);
     }
-    let data: &[u8] = match result {
-        BatchResult::GetValue(Some(stored)) => &render(stored),
-        BatchResult::GetValue(None) => &[],
+    let rendered: std::borrow::Cow<'_, [u8]> = match result {
+        BatchResult::GetValue(Some(stored)) => match try_render(stored) {
+            Ok(value) => value,
+            Err(e) => return codec.encode_error(e),
+        },
+        BatchResult::GetValue(None) => std::borrow::Cow::Borrowed(&[]),
         _ => return codec.encode_error("unexpected result"),
     };
+    let data = rendered.as_ref();
     match ctx {
         BitCtx::GetBit { offset } => {
             let byte = (offset / 8) as usize;
@@ -964,7 +982,7 @@ fn resolve_ryow(txn: &TxnState, tkey: &(String, String, Vec<u8>)) -> Option<Ryow
         .iter()
         .filter(|op| {
             let (d, t, k) = op.locator();
-            d == tkey.0 && t == tkey.1 && k == tkey.2.as_slice()
+            d == tkey.0 && t == tkey.1 && k.as_ref() == tkey.2.as_slice()
         })
         .collect();
     if ops.is_empty() {
@@ -1087,4 +1105,34 @@ fn mysql_gen_salt(conn_id: u64, worker_id: u32) -> [u8; 20] {
         *b = 0x21 + (r % 93);
     }
     salt
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_get_rejects_vector_and_preserves_legacy_tags() {
+        let vector =
+            crate::value_codec::encode_value(crate::value_codec::TAG_VEC, b"NXV1\x01\x00\x08\x00");
+        assert_eq!(
+            batch_result_to_response(&BatchResult::GetValue(Some(vector))),
+            Response::Error(VECTOR_GET_ERROR.into())
+        );
+
+        let raw = crate::value_codec::encode_value(crate::value_codec::TAG_RAW, b"hello");
+        assert_eq!(
+            batch_result_to_response(&BatchResult::GetValue(Some(raw))),
+            Response::Get(Some(b"hello".to_vec()))
+        );
+        let int = crate::value_codec::encode_i64(-42);
+        assert_eq!(
+            batch_result_to_response(&BatchResult::GetValue(Some(int))),
+            Response::Get(Some((-42i64).to_le_bytes().to_vec()))
+        );
+        assert_eq!(
+            batch_result_to_response(&BatchResult::GetValue(None)),
+            Response::Get(None)
+        );
+    }
 }
