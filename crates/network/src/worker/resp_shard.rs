@@ -1786,7 +1786,18 @@ pub(crate) fn handle_resp_shard_result(
         }
         BatchResult::Catalog(_) => codec.encode_error("unexpected catalog reply"),
         BatchResult::ProjRows(_) => codec.encode_error("unexpected join reply"),
-        BatchResult::PutOk | BatchResult::MultiPutOk => codec.encode_ok(),
+        BatchResult::PutOk | BatchResult::MultiPutOk | BatchResult::PutVecOk(_) => {
+            codec.encode_ok()
+        }
+        BatchResult::GetVecValue(None) => codec.encode_nil(),
+        BatchResult::GetVecValue(Some(payload)) => encode_getvec(&codec, payload),
+        BatchResult::VecSearchResults(candidates) => encode_vecsearch_results(&codec, candidates),
+        BatchResult::Stale {
+            start_epoch,
+            end_epoch,
+        } => codec.encode_error(&format!(
+            "ERR_STALE_VECTOR_SEARCH: start={start_epoch} end={end_epoch}"
+        )),
         BatchResult::GetValue(None) => codec.encode_nil(),
         BatchResult::GetValue(Some(stored)) => match try_render(stored) {
             // ⭐ N3: 按 tag 渲染 (RAW 借用零拷贝; 数值二进制 → 字符串)
@@ -1876,6 +1887,45 @@ pub(crate) fn handle_resp_shard_result(
         BatchResult::Error(e) => codec.encode_error(e),
     };
     conn.resp_complete(seq, bytes);
+}
+
+/// GETVEC wire reply: flat bulk array
+/// `[dim, metric, model_id, model_version, f32...]`.
+fn encode_getvec(codec: &RespCodec, payload: &[u8]) -> Vec<u8> {
+    let vector = match storage::vector::decode(payload) {
+        Ok(vector) => vector,
+        Err(error) => return codec.encode_error(&format!("ERR_CORRUPT_VECTOR: {error}")),
+    };
+    let values = vector.to_vec();
+    let metric = match vector.meta.metric {
+        Some(storage::vector::VectorMetric::L2) => "L2",
+        Some(storage::vector::VectorMetric::InnerProduct) => "IP",
+        Some(storage::vector::VectorMetric::Cosine) => "COSINE",
+        None => "NONE",
+    };
+    let mut out = format!("*{}\r\n", 4 + values.len()).into_bytes();
+    out.extend_from_slice(&codec.encode_bulk(vector.meta.dim.to_string().as_bytes()));
+    out.extend_from_slice(&codec.encode_bulk(metric.as_bytes()));
+    out.extend_from_slice(&codec.encode_bulk(vector.meta.model_id.as_bytes()));
+    out.extend_from_slice(&codec.encode_bulk(vector.meta.model_version.as_bytes()));
+    for value in values {
+        out.extend_from_slice(&codec.encode_bulk(value.to_string().as_bytes()));
+    }
+    out
+}
+
+/// VECSEARCH wire reply: an array of `[id, score]` pairs.
+fn encode_vecsearch_results(codec: &RespCodec, candidates: &[shard_manager::Candidate]) -> Vec<u8> {
+    if candidates.is_empty() {
+        return codec.encode_empty_array();
+    }
+    let mut out = format!("*{}\r\n", candidates.len()).into_bytes();
+    for candidate in candidates {
+        out.extend_from_slice(b"*2\r\n");
+        out.extend_from_slice(&codec.encode_bulk(&candidate.key));
+        out.extend_from_slice(&codec.encode_bulk(candidate.score.to_string().as_bytes()));
+    }
+    out
 }
 
 /// SQL 列值到 RESP bulk 的无损文本/字节表示。

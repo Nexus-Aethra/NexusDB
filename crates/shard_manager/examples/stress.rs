@@ -237,6 +237,12 @@ fn main() {
                                         total_ops.fetch_add(1, Ordering::Relaxed);
                                         local.push((op_type, per_op_d));
                                     }
+                                    BatchResult::PutVecOk(_)
+                                    | BatchResult::GetVecValue(_)
+                                    | BatchResult::VecSearchResults(_)
+                                    | BatchResult::Stale { .. } => {
+                                        unreachable!("stress only constructs KV batch operations")
+                                    }
                                     BatchResult::Error(_) => {
                                         total_errors.fetch_add(1, Ordering::Relaxed);
                                     }

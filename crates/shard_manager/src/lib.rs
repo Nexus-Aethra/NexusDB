@@ -56,6 +56,8 @@ pub mod shard_thread;
 pub mod task_inbox;
 pub mod task_reply_bus;
 pub mod value_num;
+pub mod vector_index;
+pub mod vector_manager;
 
 pub use latency_probe::PROBE;
 
@@ -78,3 +80,9 @@ pub use router::{
 };
 pub use task_inbox::{SharedTaskInbox, TaskInbox};
 pub use task_reply_bus::{ReplyBusSet, SharedTaskReplyBus, TaskReplyBus};
+pub use vector_index::{
+    ArenaLocation, Candidate, ComputeBackend, CpuComputeBackend, FlatIndex, IndexError,
+    IndexMetadata, IndexSearchRequest, TopKMatch, VectorId, VectorIndex, VectorRef,
+    decode_vector_ref, encode_vector_ref,
+};
+pub use vector_manager::{IndexManager, VectorIndexManager};

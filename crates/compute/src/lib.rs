@@ -4,8 +4,10 @@
 //! `f32` 切片, 通过 `dim` 与 `count` 描述逻辑布局.
 
 mod cpu;
+mod device;
 
 pub use cpu::{CPU_CAPABILITIES, CpuCompute};
+pub use device::{DeviceBuffer, DeviceError, UnsupportedDevice};
 
 /// 计算支持的数据类型.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

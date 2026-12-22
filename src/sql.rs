@@ -539,7 +539,7 @@ impl SqlSession {
         let mut grouped: BTreeMap<usize, Vec<BatchOp>> = BTreeMap::new();
         for op in ops {
             let (db, table, key) = op.locator();
-            let shard = self.manager.route(db, table, key);
+            let shard = self.manager.route(db, table, key.as_ref());
             grouped.entry(shard).or_default().push(op);
         }
         let txn_ops: Vec<BatchOp> = grouped

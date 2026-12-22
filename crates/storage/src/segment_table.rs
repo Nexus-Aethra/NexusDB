@@ -1,8 +1,9 @@
 //! Segment-format table operations (Phase 1 KV path).
 //!
-//! B+Tree index pages stay in the existing LCB-Tree (`Pager`). Leaf items store
-//! `key -> data_id (8B LE)`. The actual value lives in an append-only segment
-//! and is resolved through `HandleTable` (`data_id -> RecordLoc`).
+//! B+Tree index pages stay in the existing LCB-Tree (`Pager`). Ordinary
+//! SegmentV2 leaf items store `key -> data_id (8B LE)`; VectorArena leaf items
+//! store `key -> VectorRef (16B LE)`. Segment values are resolved through
+//! `HandleTable` (`data_id -> RecordLoc`); VectorArena body IO is out of scope.
 
 use std::io;
 use std::ops::ControlFlow;
@@ -13,13 +14,15 @@ use page::{ItemKind, PAGE_HEADER_SIZE, decode_item, page_free_off};
 
 use crate::btree::{
     btree_collect_leaves, btree_delete, btree_insert, btree_insert_replay, btree_lookup,
-    btree_scan_from,
+    btree_scan, btree_scan_from, btree_update,
 };
 use crate::handle_table::{HANDLE_ALIVE, HANDLE_TOMBSTONE, HandleTable};
 use crate::pager::Pager;
 use crate::segment_store::{
     GcStats, REC_KIND_EXTENT_MANIFEST, REC_KIND_TOMBSTONE, REC_KIND_VALUE, RecordLoc, SegmentStore,
 };
+use crate::table_directory::TableFormat;
+use crate::vector::VectorRef;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SegmentError {
@@ -27,8 +30,12 @@ pub enum SegmentError {
     Io(#[from] io::Error),
     #[error("btree error: {0}")]
     BTree(#[from] crate::btree::BTreeError),
+    #[error("vector value requires GETVEC")]
+    VectorValueRequiresGetVec,
     #[error("corrupt segment table data: {0}")]
     Corrupt(String),
+    #[error("table format {actual:?} does not support vector refs")]
+    UnsupportedTableFormat { actual: TableFormat },
 }
 
 impl From<SegmentError> for crate::registry::RegistryError {
@@ -81,6 +88,9 @@ pub struct SegPutResult {
 }
 
 fn parse_data_id(v: &[u8]) -> Result<u64, SegmentError> {
+    if v.len() == VECTOR_REF_VALUE_LEN {
+        return Err(SegmentError::VectorValueRequiresGetVec);
+    }
     if v.len() != 8 {
         return Err(SegmentError::Corrupt(format!(
             "index value should be 8B data_id, got {}",
@@ -88,6 +98,176 @@ fn parse_data_id(v: &[u8]) -> Result<u64, SegmentError> {
         )));
     }
     Ok(u64::from_le_bytes(v.try_into().unwrap()))
+}
+
+/// Fixed B+Tree leaf value width for a VectorArena table.
+pub const VECTOR_REF_VALUE_LEN: usize = 16;
+
+pub(crate) fn parse_vector_ref(value: &[u8]) -> Result<VectorRef, SegmentError> {
+    if value.len() != VECTOR_REF_VALUE_LEN {
+        return Err(SegmentError::Corrupt(format!(
+            "index value should be 16B VectorRef, got {}",
+            value.len()
+        )));
+    }
+    Ok(VectorRef {
+        vector_id: u64::from_le_bytes(value[0..8].try_into().unwrap()),
+        generation: u64::from_le_bytes(value[8..16].try_into().unwrap()),
+    })
+}
+
+pub(crate) fn encode_vector_ref(vector_ref: VectorRef) -> [u8; VECTOR_REF_VALUE_LEN] {
+    let mut value = [0u8; VECTOR_REF_VALUE_LEN];
+    value[0..8].copy_from_slice(&vector_ref.vector_id.to_le_bytes());
+    value[8..16].copy_from_slice(&vector_ref.generation.to_le_bytes());
+    value
+}
+
+fn require_vector_arena(format: TableFormat) -> Result<(), SegmentError> {
+    if format == TableFormat::VectorArena {
+        Ok(())
+    } else {
+        Err(SegmentError::UnsupportedTableFormat { actual: format })
+    }
+}
+
+/// Look up a 16B VectorRef in a VectorArena table.
+pub async fn lookup_vector_ref(
+    pager: &mut Pager,
+    root: Vpid,
+    format: TableFormat,
+    key: &[u8],
+) -> Result<Option<VectorRef>, SegmentError> {
+    require_vector_arena(format)?;
+    lookup_vector_ref_raw(pager, root, key).await
+}
+
+pub(crate) async fn lookup_vector_ref_raw(
+    pager: &mut Pager,
+    root: Vpid,
+    key: &[u8],
+) -> Result<Option<VectorRef>, SegmentError> {
+    match btree_lookup(pager, root, key).await? {
+        Some(value) => Ok(Some(parse_vector_ref(&value)?)),
+        None => Ok(None),
+    }
+}
+
+/// Insert or replace a key's 16B VectorRef in a VectorArena table.
+///
+/// Returns the new root when the insertion splits the root page. No arena IO is
+/// performed; the caller owns persistence of the referenced vector body.
+pub async fn put_vector_ref(
+    pager: &mut Pager,
+    root: Vpid,
+    format: TableFormat,
+    key: &[u8],
+    vector_ref: VectorRef,
+) -> Result<Option<Vpid>, SegmentError> {
+    require_vector_arena(format)?;
+    put_vector_ref_raw(pager, root, key, vector_ref).await
+}
+
+pub(crate) async fn put_vector_ref_raw(
+    pager: &mut Pager,
+    root: Vpid,
+    key: &[u8],
+    vector_ref: VectorRef,
+) -> Result<Option<Vpid>, SegmentError> {
+    let value = encode_vector_ref(vector_ref);
+    if btree_update(pager, root, key, &value).await? {
+        Ok(None)
+    } else {
+        Ok(btree_insert(pager, root, key, &value).await?)
+    }
+}
+
+/// Delete a key's VectorRef from a VectorArena table.
+///
+/// Returns true when an index entry was removed. Arena reclamation is left to
+/// the arena layer.
+pub async fn delete_vector_ref(
+    pager: &mut Pager,
+    root: Vpid,
+    format: TableFormat,
+    key: &[u8],
+) -> Result<bool, SegmentError> {
+    require_vector_arena(format)?;
+    delete_vector_ref_raw(pager, root, key).await
+}
+
+pub(crate) async fn delete_vector_ref_raw(
+    pager: &mut Pager,
+    root: Vpid,
+    key: &[u8],
+) -> Result<bool, SegmentError> {
+    Ok(btree_delete(pager, root, key).await?)
+}
+
+/// Scan a VectorArena table by key prefix in B+Tree key order.
+///
+/// The callback receives each matching key and its decoded 16B VectorRef.
+/// Returning `ControlFlow::Break` stops the scan early.
+pub async fn scan_vector_refs<F>(
+    pager: &mut Pager,
+    root: Vpid,
+    format: TableFormat,
+    prefix: &[u8],
+    f: &mut F,
+) -> Result<(), SegmentError>
+where
+    F: FnMut(&[u8], VectorRef) -> ControlFlow<()>,
+{
+    require_vector_arena(format)?;
+    scan_vector_refs_impl(pager, root, prefix, f, false).await
+}
+
+/// Mixed SegmentV2 tables may also contain canonical vector refs under the
+/// reserved `vec:` namespace. Non-16B values belong to ordinary KV and are
+/// skipped by this variant.
+pub(crate) async fn scan_vector_refs_mixed<F>(
+    pager: &mut Pager,
+    root: Vpid,
+    prefix: &[u8],
+    f: &mut F,
+) -> Result<(), SegmentError>
+where
+    F: FnMut(&[u8], VectorRef) -> ControlFlow<()>,
+{
+    scan_vector_refs_impl(pager, root, prefix, f, true).await
+}
+
+async fn scan_vector_refs_impl<F>(
+    pager: &mut Pager,
+    root: Vpid,
+    prefix: &[u8],
+    f: &mut F,
+    skip_non_vector: bool,
+) -> Result<(), SegmentError>
+where
+    F: FnMut(&[u8], VectorRef) -> ControlFlow<()>,
+{
+    let mut parse_error = None;
+    btree_scan(
+        pager,
+        root,
+        prefix,
+        &mut |key, value| match parse_vector_ref(value) {
+            Ok(vector_ref) => f(key, vector_ref),
+            Err(_error) if skip_non_vector && value.len() != VECTOR_REF_VALUE_LEN => {
+                ControlFlow::Continue(())
+            }
+            Err(error) => {
+                parse_error = Some(error);
+                ControlFlow::Break(())
+            }
+        },
+    )
+    .await?;
+    match parse_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 pub async fn lookup_data_id(
@@ -340,6 +520,9 @@ where
         btree_scan_from(pager, root, &cur_start, prefix, &mut |k, v| {
             if skip_first && !skipped && k == cur_start.as_slice() {
                 skipped = true;
+                return ControlFlow::Continue(());
+            }
+            if v.len() == VECTOR_REF_VALUE_LEN {
                 return ControlFlow::Continue(());
             }
             let id = match parse_data_id(v) {

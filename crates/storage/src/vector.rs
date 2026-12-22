@@ -392,3 +392,39 @@ fn read_u32(bytes: &[u8], offset: usize) -> u32 {
     value.copy_from_slice(&bytes[offset..offset + 4]);
     u32::from_le_bytes(value)
 }
+
+/// Stable vector identifier. Reuse requires a newer generation.
+pub type VectorId = u64;
+/// Packed extent identifier.
+pub type ExtentId = u64;
+/// Packed chunk identifier (v1 uses one chunk per extent).
+pub type ChunkId = u64;
+
+/// B+Tree directory value for a canonical vector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VectorRef {
+    pub vector_id: VectorId,
+    pub generation: u64,
+}
+
+/// Schema partition key for a canonical vector arena.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ArenaKey {
+    pub scope: String,
+    pub layout_id: u16,
+    pub dim: u32,
+    pub dtype: u8,
+}
+
+/// Fixed-width canonical vector location (48 bytes, little-endian on disk).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ArenaLocation {
+    pub arena_id: u64,
+    pub extent_id: ExtentId,
+    pub offset: u64,
+    pub slot: u32,
+    pub len: u32,
+    pub generation: u64,
+    pub reserved: u32,
+    pub crc32: u32,
+}

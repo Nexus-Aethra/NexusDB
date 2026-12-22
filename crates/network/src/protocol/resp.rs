@@ -49,6 +49,27 @@ pub enum RespCommand {
     GetDel { key: Vec<u8> },
     /// ⭐ GETSET key value → BatchOp::GetSet (value 带 tag), 回旧值 bulk / nil
     GetSet { key: Vec<u8>, value: Vec<u8> },
+    /// PUTVEC key dim metric model_id model_version <f32...> → BatchOp::PutVec
+    PutVec {
+        key: Vec<u8>,
+        dim: u32,
+        metric: Vec<u8>,
+        model_id: Vec<u8>,
+        model_version: Vec<u8>,
+        values: Vec<f32>,
+    },
+    /// GETVEC key → BatchOp::GetVec
+    GetVec { key: Vec<u8> },
+    /// VECSEARCH prefix dim metric k <f32...> → BatchOp::VecSearch
+    VecSearch {
+        prefix: Vec<u8>,
+        dim: u32,
+        metric: Vec<u8>,
+        k: u32,
+        query: Vec<f32>,
+    },
+    /// DELVEC key → BatchOp::DeleteVec
+    DeleteVec { key: Vec<u8> },
     /// ⭐ MSETNX key value [key value ...] → 全不存在才批量写, 回 :0|:1
     MSetNx { pairs: Vec<(Vec<u8>, Vec<u8>)> },
     // ---- ⭐ Phase H: Hash ----

@@ -631,6 +631,11 @@ enum HttpKvOp {
 /// 返回其字节长; 否则 None → 整个 key 落 default 表
 /// (防二进制 key 撞 `:` 字节产生垃圾表 + 无界建表).
 fn split_table_key(raw: &[u8]) -> Option<usize> {
+    // `vec:` is the reserved vector namespace.  Its colons separate scope/id,
+    // not a RESP table prefix, so generic commands must address the full key.
+    if raw.starts_with(b"vec:") {
+        return None;
+    }
     let pos = raw.iter().position(|&b| b == b':')?;
     if pos == 0 || pos > 64 {
         return None;
@@ -671,7 +676,11 @@ fn request_to_batch_op(
 /// Binary 非 benchmark 主路径, 借用化需改 Protocol trait, 收益不值 — 记录保留.)
 pub(crate) fn batch_result_to_response(result: &BatchResult) -> Response {
     match result {
-        BatchResult::PutOk => Response::PutOk,
+        BatchResult::PutOk | BatchResult::PutVecOk(_) => Response::PutOk,
+        BatchResult::GetVecValue(_) | BatchResult::VecSearchResults(_) => {
+            Response::Error("vector commands are not supported on binary protocol".into())
+        }
+        BatchResult::Stale { .. } => Response::Error("stale vector index".into()),
         BatchResult::TxnApplied(_) => Response::PutOk, // 事务批不走 Binary 门面
         BatchResult::ReserveOk | BatchResult::ReserveConflict { .. } => Response::PutOk, // 占坑不走 Binary
         BatchResult::Catalog(_) => Response::PutOk, // catalog 不走 Binary
@@ -713,7 +722,7 @@ pub(crate) fn hash_route_op(op: &BatchOp, num_shards: usize) -> usize {
     // ⭐ T1: 单源提取 (Multi op 已由 dispatch 预分组定向 push, 不经此路径;
     // locator 对 Multi 取首 key, 与预分组路由一致, 兜底亦安全)
     let (db, table, key) = op.locator();
-    hash_route_key(db, table, key, num_shards)
+    hash_route_key(db, table, key.as_ref(), num_shards)
 }
 
 /// ⭐ Phase G: score 串 (fmt_score 输出) → 52-bit geohash.
@@ -973,7 +982,7 @@ fn resolve_ryow(txn: &TxnState, tkey: &(String, String, Vec<u8>)) -> Option<Ryow
         .iter()
         .filter(|op| {
             let (d, t, k) = op.locator();
-            d == tkey.0 && t == tkey.1 && k == tkey.2.as_slice()
+            d == tkey.0 && t == tkey.1 && k.as_ref() == tkey.2.as_slice()
         })
         .collect();
     if ops.is_empty() {

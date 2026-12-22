@@ -31,6 +31,55 @@ pub(crate) fn args_to_command(buf: &[u8], args: &[(usize, usize)]) -> RespComman
             }
             RespCommand::Get { key: owned(1) }
         }
+        "PUTVEC" => {
+            if arity < 6 {
+                return RespCommand::WrongArity("putvec".into());
+            }
+            let Some(dim) = parse_u32(arg(2)) else {
+                return RespCommand::InvalidInt("putvec".into());
+            };
+            let Some(values) = parse_f32_values(buf, args, 6) else {
+                return RespCommand::InvalidFloat("putvec".into());
+            };
+            RespCommand::PutVec {
+                key: owned(1),
+                dim,
+                metric: owned(3),
+                model_id: owned(4),
+                model_version: owned(5),
+                values,
+            }
+        }
+        "GETVEC" => {
+            if arity != 2 {
+                return RespCommand::WrongArity("getvec".into());
+            }
+            RespCommand::GetVec { key: owned(1) }
+        }
+        "VECSEARCH" => {
+            if arity < 6 {
+                return RespCommand::WrongArity("vecsearch".into());
+            }
+            let (Some(dim), Some(k)) = (parse_u32(arg(2)), parse_u32(arg(4))) else {
+                return RespCommand::InvalidInt("vecsearch".into());
+            };
+            let Some(query) = parse_f32_values(buf, args, 5) else {
+                return RespCommand::InvalidFloat("vecsearch".into());
+            };
+            RespCommand::VecSearch {
+                prefix: owned(1),
+                dim,
+                metric: owned(3),
+                k,
+                query,
+            }
+        }
+        "DELVEC" => {
+            if arity != 2 {
+                return RespCommand::WrongArity("delvec".into());
+            }
+            RespCommand::DeleteVec { key: owned(1) }
+        }
         "DEL" => {
             if arity < 2 {
                 return RespCommand::WrongArity("del".into());
@@ -1129,5 +1178,67 @@ pub(crate) fn args_to_command(buf: &[u8], args: &[(usize, usize)]) -> RespComman
             RespCommand::Select { idx }
         }
         other => RespCommand::Unknown(other.to_ascii_lowercase()),
+    }
+}
+
+fn parse_u32(value: &[u8]) -> Option<u32> {
+    std::str::from_utf8(value).ok()?.parse::<u32>().ok()
+}
+
+fn parse_f32_values(buf: &[u8], args: &[(usize, usize)], start: usize) -> Option<Vec<f32>> {
+    args[start..]
+        .iter()
+        .map(|&(offset, len)| {
+            std::str::from_utf8(&buf[offset..offset + len])
+                .ok()?
+                .parse::<f32>()
+                .ok()
+                .filter(|value| value.is_finite())
+        })
+        .collect()
+}
+
+pub(crate) fn vector_point_parts(key: &[u8]) -> Result<(&[u8], &[u8]), String> {
+    let rest = key.strip_prefix(b"vec:").ok_or("ERR_INVALID_KEY")?;
+    let split = rest
+        .iter()
+        .position(|&byte| byte == b':')
+        .ok_or("ERR_INVALID_KEY")?;
+    let (scope, id) = rest.split_at(split);
+    let id = &id[1..];
+    if scope.is_empty() {
+        return Err("ERR_EMPTY_SCOPE".into());
+    }
+    if id.is_empty() {
+        return Err("ERR_INVALID_KEY".into());
+    }
+    Ok((scope, id))
+}
+
+pub(crate) fn vector_search_scope(prefix: &[u8]) -> Result<&[u8], String> {
+    let rest = prefix
+        .strip_prefix(b"vec:")
+        .ok_or("ERR_VECSEARCH_SINGLE_SCOPE")?;
+    let scope = rest
+        .strip_suffix(b":")
+        .ok_or("ERR_VECSEARCH_SINGLE_SCOPE")?;
+    if scope.is_empty() {
+        return Err("ERR_EMPTY_SCOPE".into());
+    }
+    if scope.contains(&b':') {
+        return Err("ERR_VECSEARCH_SINGLE_SCOPE".into());
+    }
+    Ok(scope)
+}
+
+pub(crate) fn parse_vector_metric(metric: &[u8]) -> Result<storage::vector::VectorMetric, String> {
+    if metric.eq_ignore_ascii_case(b"L2") {
+        Ok(storage::vector::VectorMetric::L2)
+    } else if metric.eq_ignore_ascii_case(b"IP") {
+        Ok(storage::vector::VectorMetric::InnerProduct)
+    } else if metric.eq_ignore_ascii_case(b"COSINE") {
+        Ok(storage::vector::VectorMetric::Cosine)
+    } else {
+        Err("ERR_UNSUPPORTED_METRIC".into())
     }
 }

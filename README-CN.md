@@ -329,6 +329,15 @@ adaptive_lb = true             # 新连接 least-loaded 分发
 | 异步刷盘深度 | ≤ 8 chunk（`MAX_INFLIGHT_CHUNKS`） | 超限退化为同步写 |
 | key / value 上限 | 1 KB / 1 MB | 协议层；value > ~4 KB 自动切溢出页链 |
 
+### Packed VectorArena（Phase 1）
+
+- **向量 canonical 字节**存放在连续、对齐的 `VectorArena` extent 中；B+Tree leaf 只保存固定 16B 的 `VectorRef { vector_id, generation }`。
+- **CPU Flat 精确检索**支持 `L2`、`IP`、`COSINE`，同一 scope 的 metric 不可变；IVF/PQ/HNSW 与 GPU 执行属于后续阶段。
+- **有界分层**同一 shard 的所有 scope 共享一份 Host RAM 预算，缓存键包含 arena incarnation，NVMe 读取由懒创建 worker 线程执行。
+- **增量 WAL**在 Periodic/Strict 模式追加 arena 与目录变更，全量 manifest 周期 checkpoint；`WalMode::Off` 立即持久化。
+- **恢复流程**重放 arena WAL 与 VectorRef 目录 WAL，然后在 shard 启动时重建各 scope 的 key 映射和下一个 vector id。
+- **旧 `TAG_VEC` 数据不迁移**；通用 `GET` 仍返回 `ERR vector value requires GETVEC`。
+
 <details>
 <summary><b>GC 与空间回收 · 恢复 · 大 value 溢出页细节</b></summary>
 
@@ -403,11 +412,21 @@ Overflow 数据页:
 | List | `LPUSH/RPUSH/LPOP/RPOP`（含 count）、`LLEN/LRANGE/LINDEX/LSET`、`LREM/LTRIM/LPOS/LINSERT` |
 | ZSet | `ZADD/ZREM/ZSCORE/ZMSCORE/ZCARD/ZCOUNT/ZINCRBY`、`ZRANGE/ZREVRANGE/ZRANGEBYSCORE/ZRANK/ZREVRANK`、`ZPOPMIN/ZPOPMAX`、`ZINTERSTORE/ZUNIONSTORE` |
 | Geo / Bitmap | `GEOADD/GEOPOS/GEODIST/GEOSEARCH`（52-bit geohash 复用 ZSet 双索引）；`SETBIT/GETBIT/BITCOUNT/BITPOS` |
+| Vector | `PUTVEC/GETVEC/VECSEARCH/DELVEC`（packed canonical arena + CPU Flat 精确 Top-K） |
 | 连接 | `PING/ECHO/AUTH/QUIT/HELLO/SELECT/COMMAND`（pipeline FIFO 重排，TCP_NODELAY） |
 
 > 未支持（记录在案）：TTL 族、跨 key 原子（`BITOP/SMOVE/LMOVE/BLPOP`）、ZSTORE 的 `WEIGHTS/AGGREGATE`、Stream、HyperLogLog；MSETNX / Set 代数 / `*STORE` 跨 shard 非原子。
 
 **分库分表**：`SELECT n` 选择持久化 db id；key 冒号前缀选表（`SET user:1000 x` → 表 `user`、key `1000`；只拆第一个冒号）。表由所属 shard 首次读写时惰性创建；`precreate_dbs = N` 预建 `db1..dbN`。
+
+**Vector 命名空间**：`vec:` 为保留前缀，不再按 `table:key` 拆分。点 key 使用 `vec:{scope}:{id}`；`VECSEARCH` 只接受 `vec:docs:` 这样的单 scope 前缀，并且要求 affinity 路由的 domain depth 为 2、分隔符为 `:`。返回分数中，L2 为距离，IP 为正点积，COSINE 为余弦相似度。
+
+~~~bash
+redis-cli PUTVEC vec:docs:a 3 L2 model-a v1 1 0 0
+redis-cli GETVEC vec:docs:a
+redis-cli VECSEARCH vec:docs: 3 L2 2 1 0 0
+redis-cli DELVEC vec:docs:a
+~~~
 
 ### SQL 门面 —— MySQL + PostgreSQL wire
 

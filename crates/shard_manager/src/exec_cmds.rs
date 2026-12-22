@@ -2,6 +2,8 @@
 // 职责: 各存储命令的 RMW/扫描/事务应用 (exec_incr/exec_append/exec_txn_apply/
 // exec_task_op 等), 操作 StorageEngine, 与 ShardManager 状态解耦.
 use crate::manager::block_on_io;
+use crate::vector_index::{IndexError, IndexSearchRequest};
+use crate::vector_manager::VectorIndexManager;
 use std::ops::ControlFlow;
 use storage::StorageEngine;
 
@@ -580,9 +582,26 @@ pub(crate) fn exec_txn_apply(
     }
 }
 
+fn vector_error(error: IndexError) -> crate::request::BatchResult {
+    match error {
+        IndexError::Stale {
+            start_epoch,
+            end_epoch,
+        } => crate::request::BatchResult::Stale {
+            start_epoch,
+            end_epoch,
+        },
+        IndexError::MetricMismatch { .. } => {
+            crate::request::BatchResult::Error("ERR_VECTOR_MISMATCH".into())
+        }
+        other => crate::request::BatchResult::Error(other.to_string()),
+    }
+}
+
 /// ⭐ 单 op 执行 — ShardTask 热路径使用；TxnApply 仅走 staged 事务路径。
 pub(crate) fn exec_task_op(
     e: &mut StorageEngine,
+    vectors: &mut VectorIndexManager,
     op: crate::request::BatchOp,
 ) -> crate::request::BatchResult {
     match op {
@@ -617,6 +636,49 @@ pub(crate) fn exec_task_op(
                 Err(err) => crate::request::BatchResult::Error(err.to_string()),
             }
         }
+        crate::request::BatchOp::PutVec {
+            ref db,
+            ref table,
+            ref scope,
+            ref key,
+            ref val,
+        } => match vectors.put(e, db, table, scope, key, val) {
+            Ok(vector_ref) => crate::request::BatchResult::PutVecOk(vector_ref),
+            Err(error) => vector_error(error),
+        },
+        crate::request::BatchOp::GetVec {
+            ref db,
+            ref table,
+            ref scope,
+            ref key,
+        } => match vectors.get(e, db, table, scope, key) {
+            Ok(value) => crate::request::BatchResult::GetVecValue(value),
+            Err(error) => vector_error(error),
+        },
+        crate::request::BatchOp::VecSearch {
+            ref db,
+            ref table,
+            ref scope,
+            ref query,
+            metric,
+            k,
+            ..
+        } => {
+            let request = IndexSearchRequest::new(scope.clone(), query.clone(), metric, k);
+            match vectors.search(e, db, table, &request) {
+                Ok(candidates) => crate::request::BatchResult::VecSearchResults(candidates),
+                Err(error) => vector_error(error),
+            }
+        }
+        crate::request::BatchOp::DeleteVec {
+            ref db,
+            ref table,
+            ref scope,
+            ref key,
+        } => match vectors.delete(e, db, table, scope, key) {
+            Ok(existed) => crate::request::BatchResult::DeleteExisted(existed),
+            Err(error) => vector_error(error),
+        },
         // ⭐ MGET/MSET 分片: shard 内 LeafGuide 区间复用批量执行
         crate::request::BatchOp::MultiGet {
             ref db,
@@ -1187,7 +1249,10 @@ pub(crate) fn exec_task_op(
         },
         crate::request::BatchOp::DropTableOp { ref db, ref table } => {
             match block_on_io(e.drop_table_sql(db, table)) {
-                Ok(_) => crate::request::BatchResult::PutOk,
+                Ok(_) => {
+                    vectors.drop_table(db, table);
+                    crate::request::BatchResult::PutOk
+                }
                 Err(err) => crate::request::BatchResult::Error(err.to_string()),
             }
         }
