@@ -1,0 +1,500 @@
+use super::super::*;
+use super::{JOIN_OVER_CAP_MSG, hints::*, keys::*, orchestrate::*, plan::*};
+
+/// ⭐ F67 (JOIN): handle_resp 认领 — 按 phase 推进. 返回 true = 已处理此 seq.
+/// `group` 仅 EstimateRows 行数批使用 (0=tables[0], 1=tables[1]).
+// JOIN reply routing keeps its protocol resources explicit at this module boundary.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sql_join_drive(
+    conn: &mut ConnState,
+    conn_id: u64,
+    seq: u64,
+    worker_id: u32,
+    group: u32,
+    result: &BatchResult,
+    shard_inboxes: &[SharedTaskInbox],
+    num_shards: usize,
+) -> bool {
+    if !conn.sql_join.contains_key(&seq) {
+        return false;
+    }
+    // 错误: 直接终止
+    if let BatchResult::Error(e) = result {
+        let msg = e.clone();
+        conn.sql_join.remove(&seq);
+        conn.mysql_binary.remove(&seq);
+        conn.resp_complete(seq, sql_err_bytes(conn.proto, &msg));
+        return true;
+    }
+    let phase = conn.sql_join.get(&seq).unwrap().phase;
+    match phase {
+        JoinPhase::FetchSchema(idx) => {
+            let bytes = match result {
+                BatchResult::GetValue(Some(b)) => b.clone(),
+                BatchResult::GetValue(None) => {
+                    conn.sql_join.remove(&seq);
+                    conn.mysql_binary.remove(&seq);
+                    conn.resp_complete(
+                        seq,
+                        sql_err_bytes(conn.proto, "table has no schema (not a SQL table)"),
+                    );
+                    return true;
+                }
+                _ => {
+                    conn.sql_join.remove(&seq);
+                    conn.mysql_binary.remove(&seq);
+                    conn.resp_complete(seq, sql_err_bytes(conn.proto, "unexpected schema reply"));
+                    return true;
+                }
+            };
+            match TableSchema::decode(&bytes) {
+                Ok(s) => {
+                    let schema = std::sync::Arc::new(s);
+                    let (db, table) = {
+                        let c = conn.sql_join.get_mut(&seq).unwrap();
+                        c.tables[idx].schema = Some(schema.clone());
+                        (c.db.clone(), c.tables[idx].table.clone())
+                    };
+                    conn.sql_cache
+                        .borrow_mut()
+                        .schemas
+                        .insert((db.to_string(), table.to_string()), schema);
+                    // 继续补下一个或进 gather
+                    sql_join_kickoff(conn, conn_id, seq, worker_id, shard_inboxes, num_shards);
+                }
+                Err(e) => {
+                    conn.sql_join.remove(&seq);
+                    conn.mysql_binary.remove(&seq);
+                    conn.resp_complete(seq, sql_err_bytes(conn.proto, &format!("bad schema: {e}")));
+                }
+            }
+            true
+        }
+        // ⭐ M3-2/M3-4/M3-5 + 方案 A (调优): 统计收集 — 批次 0=两表行数 (合并一轮,
+        // group 0=t0, 1=t1), 1=两表 distinct (合并一轮), 2=两表 ranges (合并一轮).
+        // 候选索引空表不入批; 行数批收齐后两表均 ≤ EST_SKIP_STATS_ROWS → 直接决策.
+        JoinPhase::EstimateRows => {
+            {
+                let c = conn.sql_join.get_mut(&seq).unwrap();
+                // 收当前批次结果 (group 区分表 0/1)
+                let ti = group as usize;
+                match c.est_phase {
+                    0 => {
+                        if let BatchResult::RowCount(n) = result
+                            && ti < 2
+                        {
+                            c.est_rows[ti] += n;
+                        }
+                    }
+                    1 => {
+                        if let BatchResult::DistinctCounts(ds) = result
+                            && ti < 2
+                        {
+                            let cand = join_candidate_eq_iids(c, ti);
+                            if let Some(map) = c.join_distinct.get_mut(ti) {
+                                for ((_, iid), d) in cand.iter().zip(ds.iter()) {
+                                    map.insert(*iid, *d);
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        if let BatchResult::RangeBounds(rbs) = result
+                            && ti < 2
+                        {
+                            let cand = join_candidate_eq_iids(c, ti);
+                            if let Some(map) = c.join_ranges.get_mut(ti) {
+                                for ((_, iid), (lo, hi)) in cand.iter().zip(rbs.iter()) {
+                                    if let (Some(lo), Some(hi)) = (lo, hi) {
+                                        map.insert(*iid, (lo.clone(), hi.clone()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                c.remaining = c.remaining.saturating_sub(1);
+                if c.remaining > 0 {
+                    return true;
+                }
+                // 本批收齐 → 推进 (跳过候选空批)
+                let mut phase = c.est_phase + 1;
+                if c.est_phase == 0
+                    && c.est_rows[0] <= EST_SKIP_STATS_ROWS
+                    && c.est_rows[1] <= EST_SKIP_STATS_ROWS
+                {
+                    // ⭐ 方案 A: 小表 JOIN — distinct/ranges 的索引选择收益可忽略,
+                    // 跳过统计直接按行数决策 (双表小 JOIN 固定只 1 轮广播).
+                    crate::metrics::SQL_JOIN_EST_SKIPPED
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    phase = 3;
+                }
+                while phase < 3 {
+                    // 仅对有候选索引列的表广播 (候选空表跳过)
+                    let mut pushes: Vec<(u32, Vec<u32>)> = Vec::new();
+                    for t in 0..2 {
+                        let cand = join_candidate_eq_iids(c, t);
+                        if !cand.is_empty() {
+                            pushes.push((t as u32, cand.iter().map(|&(_, iid)| iid).collect()));
+                        }
+                    }
+                    if pushes.is_empty() {
+                        phase += 1;
+                        continue;
+                    }
+                    c.est_phase = phase;
+                    c.remaining = pushes.len() * num_shards;
+                    let db = c.db.clone();
+                    for (t, iids) in pushes {
+                        let table = c.tables[t as usize].table.clone();
+                        for sid in 0..num_shards {
+                            let op = match phase {
+                                1 => BatchOp::EstimateDistinct {
+                                    db: db.clone(),
+                                    table: table.clone(),
+                                    iids: iids.clone(),
+                                },
+                                _ => BatchOp::EstimateRanges {
+                                    db: db.clone(),
+                                    table: table.clone(),
+                                    iids: iids.clone(),
+                                },
+                            };
+                            push_task_grouped(conn_id, seq, worker_id, t, sid, op, shard_inboxes);
+                        }
+                    }
+                    crate::metrics::SQL_JOIN_EST_ROUNDS
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return true;
+                }
+            }
+            // 全部收集齐 / 阈值跳过 → 决策驱动表 → Gather
+            sql_join_est_decide(conn, conn_id, seq, worker_id, shard_inboxes, num_shards);
+            true
+        }
+        JoinPhase::Gather(idx) => {
+            let rows = match result {
+                BatchResult::ProjRows(r) => r.clone(),
+                _ => Vec::new(),
+            };
+            let (done, overflow) = {
+                let c = conn.sql_join.get_mut(&seq).unwrap();
+                c.tables[idx].rows.extend(rows);
+                c.remaining = c.remaining.saturating_sub(1);
+                let of = c.tables[idx].rows.len() > JOIN_MAX_ROWS;
+                (c.remaining == 0, of)
+            };
+            if overflow {
+                conn.sql_join.remove(&seq);
+                conn.mysql_binary.remove(&seq);
+                conn.resp_complete(
+                    seq,
+                    sql_err_bytes(conn.proto, "JOIN input too large (row cap exceeded)"),
+                );
+                return true;
+            }
+            if done {
+                let ntables = conn.sql_join.get(&seq).unwrap().tables.len();
+                // ⭐ M3-2: 按 gather_order 推进 (默认空 = 数组序 idx+1)
+                let (next_idx, is_last) = {
+                    let c = conn.sql_join.get(&seq).unwrap();
+                    let go = &c.gather_order;
+                    if go.is_empty() {
+                        (
+                            if idx + 1 < ntables {
+                                Some(idx + 1)
+                            } else {
+                                None
+                            },
+                            idx + 1 >= ntables,
+                        )
+                    } else {
+                        let pos = go.iter().position(|&x| x == idx).unwrap();
+                        (go.get(pos + 1).copied(), pos + 1 >= go.len())
+                    }
+                };
+                if let Some(ni) = next_idx {
+                    {
+                        let c = conn.sql_join.get_mut(&seq).unwrap();
+                        c.phase = JoinPhase::Gather(ni);
+                        c.remaining = num_shards;
+                        c.tables[ni].rows.clear();
+                    }
+                    sql_join_broadcast(
+                        conn,
+                        conn_id,
+                        seq,
+                        worker_id,
+                        shard_inboxes,
+                        num_shards,
+                        ni,
+                    );
+                } else if is_last {
+                    sql_join_finish(conn, seq);
+                }
+            }
+            true
+        }
+    }
+}
+
+/// ⭐ F68 (JOIN): 各表 gather 完成 → 左深迭代 hash join (右建表、左探测) +
+/// 各 kind (Inner/Left/Right/Full/Cross) + ON 残余 + 残余 WHERE + 输出列 + ORDER/OFFSET/LIMIT.
+pub(crate) fn sql_join_finish(conn: &mut ConnState, seq: u64) {
+    let mut ctx = conn.sql_join.remove(&seq).expect("join ctx");
+    let bin = conn.mysql_binary.remove(&seq);
+    let n = ctx.tables.len();
+    // 宽行列偏移: col_offset[t] = 表 t 列在宽行的起始; 表宽 = proj.len()
+    let mut col_offset = vec![0usize; n + 1];
+    for t in 0..n {
+        col_offset[t + 1] = col_offset[t] + ctx.tables[t].proj.len();
+    }
+    // ctx 已整体取走 → 提前 move 首表行 (两条路径共享; 避免整表 clone).
+    let table0_rows = std::mem::take(&mut ctx.tables[0].rows);
+    let pos_in = |t: usize, cidx: u16| -> usize {
+        ctx.tables[t].proj.iter().position(|&c| c == cidx).unwrap()
+    };
+    let wide_pos = |t: usize, cidx: u16| -> usize { col_offset[t] + pos_in(t, cidx) };
+
+    // acc = 表 0 行 (宽度 = col_offset[1]); 逐 join 折叠
+    let mut acc: Vec<Vec<ColValue>>;
+    if ctx.swapped {
+        // ⭐ M3-2 (连接顺序): 双表 Inner 驱动交换 — 驱动=tables[1] (先 Gather),
+        // 被驱动=tables[0] (key_set 点查). 输出行 = [tables[0] 列][tables[1] 列]
+        // (col_offset 固定, 保 SELECT * 列序与通用路径一致).
+        acc = {
+            let jc = &ctx.joins[0];
+            let (d_rows, p_rows) = (&ctx.tables[1].rows, &table0_rows);
+            // ON 等值键: (tables[1] proj 位, tables[0] proj 位)
+            let mut eq_keys: Vec<(usize, usize)> = Vec::new();
+            for on in &jc.on {
+                if let sql::OnPred::Eq(l, r) = on {
+                    let (lt, li) = sql_join_resolve_on(&ctx, l, 1).unwrap();
+                    let (rt, ri) = sql_join_resolve_on(&ctx, r, 1).unwrap();
+                    if lt == 1 {
+                        eq_keys.push((pos_in(1, li), pos_in(0, ri)));
+                    } else if rt == 1 {
+                        eq_keys.push((pos_in(1, ri), pos_in(0, li)));
+                    }
+                }
+            }
+            // 被驱动 (tables[0]) 按 join 键建 hash
+            let mut hash: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+            for (ri, row) in p_rows.iter().enumerate() {
+                if let Some(k) = join_key_multi(row, eq_keys.iter().map(|&(_, p0)| p0)) {
+                    hash.entry(k).or_default().push(ri);
+                }
+            }
+            let mut out: Vec<Vec<ColValue>> = Vec::new();
+            // 探测侧复用 key 缓冲: 每行不再分配 Vec<u8>.
+            let mut probe_key = Vec::new();
+            for d_row in d_rows {
+                if join_key_multi_into(&mut probe_key, d_row, eq_keys.iter().map(|&(p1, _)| p1))
+                    && let Some(cands) = hash.get(&probe_key)
+                {
+                    for &ri in cands {
+                        // ⭐ 审计 P2 (2026-10-17): 逐行护栏 — 旧实现只在整块
+                        // 构建后查 JOIN_MAX_ROWS, 笛卡尔积/多匹配的中间积已先
+                        // 吃穿内存. 边构建边查, 内存上界 = 护栏本身.
+                        if out.len() > JOIN_MAX_ROWS {
+                            conn.resp_complete(seq, sql_err_bytes(conn.proto, JOIN_OVER_CAP_MSG));
+                            return;
+                        }
+                        let mut w = Vec::with_capacity(col_offset[2]);
+                        w.extend_from_slice(&p_rows[ri]); // tables[0] 列
+                        w.extend_from_slice(d_row); // tables[1] 列
+                        out.push(w);
+                    }
+                }
+                // Inner: 无匹配丢弃
+            }
+            out
+        };
+        if acc.len() > JOIN_MAX_ROWS {
+            conn.resp_complete(seq, sql_err_bytes(conn.proto, JOIN_OVER_CAP_MSG));
+            return;
+        }
+    } else {
+        // 原左深迭代 hash join (tables[0] 驱动, tables[1..] key_set/全量)
+        acc = table0_rows;
+        for (ji, jc) in ctx.joins.iter().enumerate() {
+            let rt = ji + 1;
+            let acc_w = col_offset[rt];
+            let right_pw = ctx.tables[rt].proj.len();
+            // ON 等值键: (acc 宽位, right proj 位); ON 非等值残余: Cmp
+            let mut eq_keys: Vec<(usize, usize)> = Vec::new();
+            for on in &jc.on {
+                if let sql::OnPred::Eq(l, r) = on {
+                    let (lt, li) = sql_join_resolve_on(&ctx, l, rt).unwrap();
+                    let (_rtt, ri) = sql_join_resolve_on(&ctx, r, rt).unwrap();
+                    if lt == rt {
+                        // l 属新表, r 属 acc
+                        eq_keys.push((wide_pos(_rtt, ri), pos_in(rt, li)));
+                    } else {
+                        // l 属 acc, r 属新表
+                        eq_keys.push((wide_pos(lt, li), pos_in(rt, ri)));
+                    }
+                }
+            }
+            // 右表建 hash: 组合键 → 右行下标
+            let right_rows = &ctx.tables[rt].rows;
+            let mut hash: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+            if !eq_keys.is_empty() {
+                for (ri, row) in right_rows.iter().enumerate() {
+                    if let Some(k) = join_key_multi(row, eq_keys.iter().map(|&(_, rp)| rp)) {
+                        hash.entry(k).or_default().push(ri);
+                    }
+                }
+            }
+            // ON 残余 Cmp 判定 (acc_row + right_row)
+            let on_cmp_pass = |acc_row: &[ColValue], right_row: &[ColValue]| -> bool {
+                for on in &jc.on {
+                    if let sql::OnPred::Cmp { left, op, right } = on {
+                        let (lt, li) = sql_join_resolve_on(&ctx, left, rt).unwrap();
+                        let (rtt, ri) = sql_join_resolve_on(&ctx, right, rt).unwrap();
+                        let lv = if lt == rt {
+                            &right_row[pos_in(rt, li)]
+                        } else {
+                            &acc_row[wide_pos(lt, li)]
+                        };
+                        let rv = if rtt == rt {
+                            &right_row[pos_in(rt, ri)]
+                        } else {
+                            &acc_row[wide_pos(rtt, ri)]
+                        };
+                        if !join_cmp_cols(lv, *op, rv) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            };
+            let extend =
+                |acc_row: &[ColValue], right_row: Option<&Vec<ColValue>>| -> Vec<ColValue> {
+                    let mut w = Vec::with_capacity(acc_w + right_pw);
+                    w.extend_from_slice(acc_row);
+                    match right_row {
+                        Some(r) => w.extend_from_slice(r),
+                        None => w.extend(std::iter::repeat_n(ColValue::Null, right_pw)),
+                    }
+                    w
+                };
+            let mut new_acc: Vec<Vec<ColValue>> = Vec::new();
+            let mut matched_right = vec![false; right_rows.len()];
+            // 探测侧复用 key 缓冲: 每条 acc 行不再分配 Vec<u8>.
+            let mut probe_key = Vec::new();
+            for acc_row in &acc {
+                if jc.kind == JoinKind::Cross {
+                    for right_row in right_rows.iter() {
+                        // ⭐ 审计 P2 (2026-10-17): 逐行护栏 (笛卡尔积中间积)
+                        if new_acc.len() > JOIN_MAX_ROWS {
+                            conn.resp_complete(seq, sql_err_bytes(conn.proto, JOIN_OVER_CAP_MSG));
+                            return;
+                        }
+                        new_acc.push(extend(acc_row, Some(right_row)));
+                    }
+                    continue;
+                }
+                let mut any = false;
+                if join_key_multi_into(&mut probe_key, acc_row, eq_keys.iter().map(|&(ap, _)| ap))
+                    && let Some(cands) = hash.get(&probe_key)
+                {
+                    for &ri in cands {
+                        if on_cmp_pass(acc_row, &right_rows[ri]) {
+                            // ⭐ 审计 P2 (2026-10-17): 逐行护栏 (同键多匹配的放大)
+                            if new_acc.len() > JOIN_MAX_ROWS {
+                                conn.resp_complete(
+                                    seq,
+                                    sql_err_bytes(conn.proto, JOIN_OVER_CAP_MSG),
+                                );
+                                return;
+                            }
+                            new_acc.push(extend(acc_row, Some(&right_rows[ri])));
+                            matched_right[ri] = true;
+                            any = true;
+                        }
+                    }
+                }
+                if !any && matches!(jc.kind, JoinKind::Left | JoinKind::Full) {
+                    new_acc.push(extend(acc_row, None));
+                }
+            }
+            // RIGHT/FULL: 未匹配右行 → NULL acc 前缀 + 右行
+            if matches!(jc.kind, JoinKind::Right | JoinKind::Full) {
+                for (ri, m) in matched_right.iter().enumerate() {
+                    if !*m {
+                        let mut w = vec![ColValue::Null; acc_w];
+                        w.extend_from_slice(&right_rows[ri]);
+                        new_acc.push(w);
+                    }
+                }
+            }
+            if new_acc.len() > JOIN_MAX_ROWS {
+                conn.resp_complete(seq, sql_err_bytes(conn.proto, JOIN_OVER_CAP_MSG));
+                return;
+            }
+            acc = new_acc;
+        }
+    }
+
+    // 残余 WHERE (全 conds 递归; null 扩展位由 NULL→false 天然过滤, 保外连接标准语义)
+    acc.retain(|row| eval_join_pred(&ctx, row, &wide_pos, &ctx.conds));
+    // ORDER BY (倒序逐键稳定排序)
+    for (qc, desc) in ctx.order.iter().rev() {
+        if let Ok((t, idx)) = sql_join_resolve(&ctx, qc) {
+            let wp = wide_pos(t, idx);
+            acc.sort_by(|a, b| {
+                let o = cmp_colvalue(&a[wp], &b[wp]);
+                if *desc { o.reverse() } else { o }
+            });
+        }
+    }
+    // OFFSET / LIMIT
+    let start = (ctx.offset.unwrap_or(0) as usize).min(acc.len());
+    let end = match ctx.limit {
+        Some(l) => (start + l as usize).min(acc.len()),
+        None => acc.len(),
+    };
+    let out_rows = &acc[start..end];
+    // 输出列计划: (列头, wide_pos)
+    let mut out_plan: Vec<(String, usize)> = Vec::new();
+    if ctx.items.is_empty() {
+        for (t, jt) in ctx.tables.iter().enumerate() {
+            let sc = jt.schema.as_ref().unwrap();
+            for (i, col) in sc.columns.iter().enumerate() {
+                // ⭐ compat: SELECT * 排除隐藏 __rowid 与已删列 (内部定位仍用全列)
+                if sc.dropped.contains(&(i as u16)) || col.name == HIDDEN_ROWID {
+                    continue;
+                }
+                out_plan.push((format!("{}.{}", jt.alias, col.name), wide_pos(t, i as u16)));
+            }
+        }
+    } else {
+        for it in &ctx.items {
+            let JoinItem::Col(qc) = it;
+            let (t, idx) = sql_join_resolve(&ctx, qc).unwrap();
+            let label = match &qc.qualifier {
+                Some(q) => format!("{}.{}", q, qc.col),
+                None => qc.col.clone(),
+            };
+            out_plan.push((label, wide_pos(t, idx)));
+        }
+    }
+    // 列类型: 由 wide_pos 反查所属表/列 (out_plan 已存 wide_pos; 再算 ty)
+    // 直接从 out_plan 重算: 找 (t,localpos) s.t. col_offset[t] <= wp < col_offset[t+1]
+    let ty_of = |wp: usize| -> ColType {
+        let t = (0..n).rev().find(|&t| col_offset[t] <= wp).unwrap();
+        let local = wp - col_offset[t];
+        let cidx = ctx.tables[t].proj[local];
+        ctx.tables[t].schema.as_ref().unwrap().columns[cidx as usize].ty
+    };
+    let cols: Vec<(&str, ColType)> = out_plan
+        .iter()
+        .map(|(label, wp)| (label.as_str(), ty_of(*wp)))
+        .collect();
+    let rows: Vec<Vec<ColValue>> = out_rows
+        .iter()
+        .map(|row| out_plan.iter().map(|(_, wp)| row[*wp].clone()).collect())
+        .collect();
+    conn.resp_complete(seq, sql_rows_bytes(conn.proto, bin, &cols, &rows));
+}
