@@ -190,6 +190,9 @@ impl StorageEngine {
             self.vector_tables
                 .remove(&(db.to_string(), table.to_string()));
         }
+        if dropped {
+            self.purge_table_state(db, table);
+        }
         // Directory deletion must be durable before handles can be recycled.
         self.flush().await.map_err(RegistryError::Io)?;
         if dropped && !is_vector {

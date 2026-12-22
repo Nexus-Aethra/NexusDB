@@ -228,5 +228,11 @@ fn vector_table_rejects_scan_keys_and_table_scan() {
     assert_eq!(results[2], BatchResult::GetVecValue(None));
     assert_eq!(results[3], BatchResult::VecSearchResults(Vec::new()));
     assert_eq!(results[4], BatchResult::DeleteExisted(false));
+    let catalog = mgr.batch_ops(&[BatchOp::CatalogDump { db: db() }]);
+    assert!(
+        matches!(catalog[0], BatchResult::Catalog(_)),
+        "CatalogDump must skip vector tables instead of failing: {:?}",
+        catalog[0]
+    );
     mgr.close().unwrap();
 }

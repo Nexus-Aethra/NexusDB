@@ -98,11 +98,18 @@ impl StorageEngine {
     /// schema 镜像 + 全部 index bloom + 复合提示位.
     /// (物理数据由 drop_table 负责; 此处只清内存缓存, 防已删表幽灵命中)
     pub(crate) fn purge_table_state(&mut self, db: &str, table: &str) {
-        self.schemas.remove(&(db.to_string(), table.to_string()));
+        let key = (db.to_string(), table.to_string());
+        self.schemas.remove(&key);
         self.index_blooms
             .retain(|(d, t, _), _| !(d == db && t == table));
         if let Some(set) = self.composite_tables.get_mut(db) {
             set.remove(table);
         }
+        self.segment_tombstone_counts.remove(&key);
+        self.row_counts.remove(&key);
+        self.distinct_counts
+            .retain(|(d, t, _), _| !(d == db && t == table));
+        self.range_counts
+            .retain(|(d, t, _), _| !(d == db && t == table));
     }
 }

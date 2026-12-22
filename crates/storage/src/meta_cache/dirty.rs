@@ -37,7 +37,7 @@ impl MetaCache {
         for (w, sub_start, sub_len) in self.dirty_runs() {
             let bytes = self.window_bytes_range(w, sub_start, sub_len);
             let offset = w as u64 * META_WINDOW_SIZE as u64 + sub_start as u64 * SUB_SIZE as u64;
-            self.mate_file.write_at(&bytes, offset)?;
+            self.mate_file.write_all_at(&bytes, offset)?;
             written.push((w, sub_start, sub_len));
         }
         if !written.is_empty() {
@@ -144,7 +144,7 @@ impl MetaCache {
         for (w, sub_start, sub_len) in runs {
             let bytes = self.window_bytes_range(w, sub_start, sub_len);
             let offset = w as u64 * META_WINDOW_SIZE as u64 + sub_start as u64 * SUB_SIZE as u64;
-            self.mate_file.write_at(&bytes, offset)?;
+            self.mate_file.write_all_at(&bytes, offset)?;
             written.push((w, sub_start, sub_len));
         }
         if !written.is_empty() {

@@ -90,6 +90,11 @@ impl StorageEngine {
                             rec.pkey.len()
                         );
                     }
+                    // Stop at the first failed record: later records must not
+                    // advance vector wal_seq beyond a record that failed, or
+                    // the retry would skip the failed record and purge the
+                    // segment. Successful prefix state is flushed by open().
+                    break;
                 }
             }
         }

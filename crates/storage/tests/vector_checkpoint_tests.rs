@@ -284,3 +284,108 @@ fn scan_paths_reject_vector_table() {
         engine.close().await.unwrap();
     });
 }
+
+#[test]
+fn vector_wal_replay_error_retains_segment_across_retries() {
+    pollster::block_on(async {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut engine = StorageEngine::open(options(root, WalMode::Strict))
+            .await
+            .unwrap();
+        engine.create_db("default").await.unwrap();
+        engine
+            .create_vector_table("default", "vectors", VectorIndexType::Flat)
+            .await
+            .unwrap();
+        engine.close().await.unwrap();
+
+        let mut wal = storage::wal::WalWriter::open(root, 0, WalMode::Strict, false).unwrap();
+        wal.append_vector_put(
+            "default",
+            "vectors",
+            &vector_key("docs", "a"),
+            &payload(&[1.0, 0.0]),
+            1,
+            Some(1),
+            1,
+        )
+        .unwrap();
+        wal.append_vector_put(
+            "default",
+            "vectors",
+            &vector_key("docs", "b"),
+            b"not-a-valid-vector",
+            2,
+            Some(1),
+            2,
+        )
+        .unwrap();
+        wal.append_vector_put(
+            "default",
+            "vectors",
+            &vector_key("docs", "c"),
+            &payload(&[0.0, 1.0]),
+            3,
+            Some(1),
+            3,
+        )
+        .unwrap();
+        wal.flush_and_sync().await.unwrap();
+        drop(wal);
+        let segments = storage::wal::WalWriter::existing_segments(root, 0);
+        assert!(!segments.is_empty());
+
+        let first = StorageEngine::open(options(root, WalMode::Off)).await;
+        assert!(first.is_err(), "corrupt vector WAL record must fail open");
+        assert!(
+            segments.iter().all(|path| path.exists()),
+            "failed replay must retain WAL segments"
+        );
+
+        let second = StorageEngine::open(options(root, WalMode::Off)).await;
+        assert!(
+            second.is_err(),
+            "retry must not skip the failed record or purge its segment"
+        );
+        assert!(
+            segments.iter().all(|path| path.exists()),
+            "retry failure must keep segments for a later retry"
+        );
+    });
+}
+
+#[test]
+fn dropped_segment_table_state_does_not_break_vector_recreate_maintenance() {
+    pollster::block_on(async {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut engine = StorageEngine::open(options(tmp.path(), WalMode::Off))
+            .await
+            .unwrap();
+        engine.create_db("default").await.unwrap();
+        engine.create_table("default", "mixed").await.unwrap();
+        for i in 0..65u32 {
+            engine
+                .table_put("default", "mixed", &i.to_le_bytes(), b"value")
+                .await
+                .unwrap();
+        }
+        for i in 0..65u32 {
+            engine
+                .table_delete("default", "mixed", &i.to_le_bytes())
+                .await
+                .unwrap();
+        }
+        engine.drop_table_sql("default", "mixed").await.unwrap();
+        engine
+            .create_vector_table("default", "mixed", VectorIndexType::Flat)
+            .await
+            .unwrap();
+        engine.flush().await.unwrap();
+        engine
+            .run_segment_maintenance()
+            .await
+            .expect("stale segment maintenance state must be cleared on drop");
+        engine.close().await.unwrap();
+    });
+}
