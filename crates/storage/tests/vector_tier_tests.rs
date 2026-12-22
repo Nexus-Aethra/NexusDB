@@ -267,7 +267,7 @@ impl VectorArenaReader for BlockingReader {
 }
 
 #[test]
-fn async_read_returns_before_io_completion_and_enforces_inflight_limit() {
+fn async_read_returns_before_io_completion_and_queues_excess_reads() {
     let arena = MockArena::new(&[(1, vec![1; 3]), (2, vec![2; 3])]);
     let (started_tx, started_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
@@ -295,15 +295,17 @@ fn async_read_returns_before_io_completion_and_enforces_inflight_limit() {
             .expect("read must return before synchronous extent IO completes");
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(store.inflight_reads(), 1);
-        assert!(matches!(
-            store.read(descriptor(2, 3)),
-            Err(TierError::InflightReadLimit { limit: 1 })
-        ));
+        let second = store.read(descriptor(2, 3)).unwrap();
+        assert_eq!(store.inflight_reads(), 2);
 
         release_tx.send(()).unwrap();
         let handle = pollster::block_on(future).unwrap();
         assert_eq!(handle.as_slice(), &[1, 1, 1]);
-        assert_eq!(reader.reads.load(Ordering::SeqCst), 1);
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        release_tx.send(()).unwrap();
+        let handle = pollster::block_on(second).unwrap();
+        assert_eq!(handle.as_slice(), &[2, 2, 2]);
+        assert_eq!(reader.reads.load(Ordering::SeqCst), 2);
         assert_eq!(store.inflight_reads(), 0);
     });
 }

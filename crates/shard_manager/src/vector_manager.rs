@@ -475,6 +475,35 @@ impl VectorIndexManager {
         index.search_stable(request)
     }
 
+    /// Creates an owned search future for the shard scheduler. The returned
+    /// future does not borrow the manager or engine, so NVMe waits can yield
+    /// without blocking the shard loop.
+    pub fn search_future(
+        &self,
+        engine: &StorageEngine,
+        db: &str,
+        table: &str,
+        request: &IndexSearchRequest,
+    ) -> impl std::future::Future<Output = Result<Vec<crate::vector_index::Candidate>, IndexError>>
+    + 'static {
+        self.sync_epoch(engine.commit_epoch().get());
+        let index = self
+            .scopes
+            .get(&ScopeKey {
+                db: db.into(),
+                table: table.into(),
+                scope: request.scope.clone(),
+            })
+            .cloned();
+        let request = request.clone();
+        async move {
+            let Some(index) = index else {
+                return Ok(Vec::new());
+            };
+            index.search_stable_async(&request).await
+        }
+    }
+
     /// Releases every arena belonging to a dropped table.
     pub fn drop_table(&mut self, db: &str, table: &str) {
         let directories: Vec<std::path::PathBuf> = self

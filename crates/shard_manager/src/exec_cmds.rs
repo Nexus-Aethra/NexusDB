@@ -582,7 +582,7 @@ pub(crate) fn exec_txn_apply(
     }
 }
 
-fn vector_error(error: IndexError) -> crate::request::BatchResult {
+pub(crate) fn vector_error(error: IndexError) -> crate::request::BatchResult {
     match error {
         IndexError::Stale {
             start_epoch,

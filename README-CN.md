@@ -333,7 +333,7 @@ adaptive_lb = true             # 新连接 least-loaded 分发
 
 - **向量 canonical 字节**存放在连续、对齐的 `VectorArena` extent 中；B+Tree leaf 只保存固定 16B 的 `VectorRef { vector_id, generation }`。
 - **CPU Flat 精确检索**支持 `L2`、`IP`、`COSINE`，同一 scope 的 metric 不可变；IVF/PQ/HNSW 与 GPU 执行属于后续阶段。
-- **有界分层**同一 shard 的所有 scope 共享一份 Host RAM 预算，缓存键包含 arena incarnation，NVMe 读取由懒创建 worker 线程执行。
+- **有界分层**同一 shard 的所有 scope 共享一份 Host RAM 预算，缓存键包含 arena incarnation，NVMe 读取由懒创建 worker 线程执行；`VECSEARCH` 运行在 scheduler 协程中，冷读时让出 shard，并保持同连接 pipeline 顺序。
 - **增量 WAL**在 Periodic/Strict 模式追加 arena 与目录变更，全量 manifest 周期 checkpoint；`WalMode::Off` 立即持久化。
 - **恢复流程**重放 arena WAL 与 VectorRef 目录 WAL，然后在 shard 启动时重建各 scope 的 key 映射和下一个 vector id。
 - **旧 `TAG_VEC` 数据不迁移**；通用 `GET` 仍返回 `ERR vector value requires GETVEC`。

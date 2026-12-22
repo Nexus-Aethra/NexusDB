@@ -427,11 +427,12 @@ fn tier_error(error: storage::vector_cache::TierError) -> IndexError {
 }
 
 /// Exact flat index over one scope's canonical packed arena.
+#[derive(Clone)]
 pub struct FlatIndex {
     scope: String,
     arena: SharedVectorArena,
     store: storage::vector_tier::ShardVectorStore<SharedVectorArena, SharedVectorArena>,
-    keys: HashMap<VectorId, Vec<u8>>,
+    keys: Arc<Mutex<HashMap<VectorId, Vec<u8>>>>,
     backend: Arc<dyn ComputeBackend>,
     epoch: Arc<AtomicU64>,
 }
@@ -524,7 +525,7 @@ impl FlatIndex {
             scope: scope.into(),
             arena,
             store,
-            keys: HashMap::new(),
+            keys: Arc::new(Mutex::new(HashMap::new())),
             backend,
             epoch,
         })
@@ -601,7 +602,10 @@ impl FlatIndex {
             .arena
             .put(vector_ref.vector_id, vector_ref.generation, &meta, &values)
             .map_err(arena_error)?;
-        self.keys.insert(vector_ref.vector_id, key.to_vec());
+        self.keys
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(vector_ref.vector_id, key.to_vec());
         self.epoch.fetch_add(1, Ordering::AcqRel);
         Ok(location)
     }
@@ -622,21 +626,31 @@ impl FlatIndex {
                 vector_ref.generation,
             ));
         }
-        self.keys.insert(vector_ref.vector_id, key.to_vec());
+        self.keys
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(vector_ref.vector_id, key.to_vec());
         Ok(())
     }
 
     pub(crate) fn forget_key(&mut self, vector_id: VectorId) {
-        self.keys.remove(&vector_id);
+        self.keys
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&vector_id);
     }
 
     pub(crate) fn prune_orphans(&mut self) -> Result<usize, IndexError> {
+        let keys = self
+            .keys
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let orphans: Vec<(VectorId, u64)> = self
             .arena
             .manifest()
             .vectors
             .iter()
-            .filter(|(vector_id, _)| !self.keys.contains_key(vector_id))
+            .filter(|(vector_id, _)| !keys.contains_key(vector_id))
             .map(|(&vector_id, location)| (vector_id, location.generation))
             .collect();
         for (vector_id, generation) in &orphans {
@@ -717,6 +731,13 @@ impl FlatIndex {
         &self,
         vector_ref: VectorRef,
     ) -> Result<Option<storage::vector::OwnedVector>, IndexError> {
+        crate::manager::block_on_io(self.read_owned_async(vector_ref))
+    }
+
+    async fn read_owned_async(
+        &self,
+        vector_ref: VectorRef,
+    ) -> Result<Option<storage::vector::OwnedVector>, IndexError> {
         let location = match self.arena.locate(vector_ref.vector_id) {
             Ok(location) => location,
             Err(VectorArenaError::NotFound { .. }) => return Ok(None),
@@ -728,7 +749,7 @@ impl FlatIndex {
         let located = self.store.locate(vector_ref).map_err(tier_error)?;
         let descriptor = self.store.chunk_descriptor(located, located.extent_id);
         let read = self.store.read(descriptor).map_err(tier_error)?;
-        let handle = crate::manager::block_on_io(read).map_err(tier_error)?;
+        let handle = read.await.map_err(tier_error)?;
         let owned = self
             .arena
             .get_from_extent(&located, handle.as_slice())
@@ -748,7 +769,10 @@ impl FlatIndex {
         self.arena
             .delete(vector_ref.vector_id, vector_ref.generation)
             .map_err(arena_error)?;
-        self.keys.remove(&vector_ref.vector_id);
+        self.keys
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&vector_ref.vector_id);
         self.epoch.fetch_add(1, Ordering::AcqRel);
         Ok(true)
     }
@@ -758,10 +782,18 @@ impl FlatIndex {
         &self,
         request: &IndexSearchRequest,
     ) -> Result<Vec<Candidate>, IndexError> {
+        crate::manager::block_on_io(self.search_stable_async(request))
+    }
+
+    /// Async search used by the shard scheduler. NVMe waits yield the shard.
+    pub async fn search_stable_async(
+        &self,
+        request: &IndexSearchRequest,
+    ) -> Result<Vec<Candidate>, IndexError> {
         let mut attempt = 0_u8;
         loop {
             let start_epoch = self.epoch();
-            let result = self.search(request)?;
+            let result = self.search_async(request).await?;
             let end_epoch = self.epoch();
             if start_epoch == end_epoch {
                 return Ok(result);
@@ -779,6 +811,24 @@ impl FlatIndex {
 
 impl VectorIndex for FlatIndex {
     fn search(&self, request: &IndexSearchRequest) -> Result<Vec<Candidate>, IndexError> {
+        crate::manager::block_on_io(self.search_async(request))
+    }
+
+    fn metadata(&self) -> IndexMetadata {
+        IndexMetadata {
+            scope: self.scope.clone(),
+            algorithm: FLAT_ALGORITHM.into(),
+            indexed_epoch: self.epoch(),
+            version: FLAT_INDEX_VERSION,
+        }
+    }
+}
+
+impl FlatIndex {
+    async fn search_async(
+        &self,
+        request: &IndexSearchRequest,
+    ) -> Result<Vec<Candidate>, IndexError> {
         if request.scope != self.scope {
             return Err(IndexError::SchemaMismatch(format!(
                 "index scope {} does not match request scope {}",
@@ -803,7 +853,13 @@ impl VectorIndex for FlatIndex {
         let manifest = self.arena.manifest();
         let mut best: Vec<Candidate> = Vec::with_capacity(request.k.min(manifest.vectors.len()));
         for (&vector_id, location) in manifest.vectors.iter() {
-            let Some(key) = self.keys.get(&vector_id).cloned() else {
+            let Some(key) = self
+                .keys
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&vector_id)
+                .cloned()
+            else {
                 // Body-first publication may leave an unreachable orphan after
                 // a crash. It is not part of the B+Tree directory or search.
                 continue;
@@ -812,7 +868,7 @@ impl VectorIndex for FlatIndex {
                 vector_id,
                 generation: location.generation,
             };
-            let Some(owned) = self.read_owned(vector_ref)? else {
+            let Some(owned) = self.read_owned_async(vector_ref).await? else {
                 continue;
             };
             if owned.meta.dim as usize != request.query.len() {
@@ -863,15 +919,6 @@ impl VectorIndex for FlatIndex {
             }
         }
         Ok(best)
-    }
-
-    fn metadata(&self) -> IndexMetadata {
-        IndexMetadata {
-            scope: self.scope.clone(),
-            algorithm: FLAT_ALGORITHM.into(),
-            indexed_epoch: self.epoch(),
-            version: FLAT_INDEX_VERSION,
-        }
     }
 }
 

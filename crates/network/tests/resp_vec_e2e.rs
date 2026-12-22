@@ -272,6 +272,80 @@ fn resp_vector_rejects_invalid_dimension_and_keys() {
 }
 
 #[test]
+fn resp_async_search_blocks_later_pipeline_writes() {
+    let (server, manager, _temp) = start_server();
+    let mut stream = connect(&server);
+    stream
+        .write_all(&cmd(&[
+            b"PUTVEC",
+            b"vec:docs:a",
+            b"2",
+            b"L2",
+            b"m",
+            b"v",
+            b"1",
+            b"0",
+        ]))
+        .unwrap();
+    assert_eq!(read_replies(&mut stream, 1)[0], b"+OK\r\n");
+
+    let mut pipeline = cmd(&[b"VECSEARCH", b"vec:docs:", b"2", b"L2", b"2", b"1", b"0"]);
+    pipeline.extend_from_slice(&cmd(&[
+        b"PUTVEC",
+        b"vec:docs:b",
+        b"2",
+        b"L2",
+        b"m",
+        b"v",
+        b"0",
+        b"1",
+    ]));
+    stream.write_all(&pipeline).unwrap();
+    let replies = read_replies(&mut stream, 2);
+    assert_eq!(replies[0], b"*1\r\n*2\r\n$1\r\na\r\n$1\r\n0\r\n".to_vec());
+    assert_eq!(replies[1], b"+OK\r\n");
+
+    drop(stream);
+    server.shutdown().unwrap();
+    drop(manager);
+}
+
+#[test]
+fn resp_async_search_preserves_pipeline_reply_order() {
+    let (server, manager, _temp) = start_server();
+    let mut stream = connect(&server);
+    for (key, values) in [
+        (b"vec:docs:a".as_slice(), [1.0f32, 0.0]),
+        (b"vec:docs:b".as_slice(), [0.0, 1.0]),
+    ] {
+        let mut request = vec![b"PUTVEC".as_slice(), key, b"2", b"L2", b"m", b"v"];
+        let left = values[0].to_string();
+        let right = values[1].to_string();
+        request.push(left.as_bytes());
+        request.push(right.as_bytes());
+        stream.write_all(&cmd(&request)).unwrap();
+        assert_eq!(read_replies(&mut stream, 1)[0], b"+OK\r\n");
+    }
+
+    let mut pipeline = cmd(&[b"VECSEARCH", b"vec:docs:", b"2", b"L2", b"2", b"1", b"0"]);
+    pipeline.extend_from_slice(&cmd(&[b"GETVEC", b"vec:docs:a"]));
+    stream.write_all(&pipeline).unwrap();
+    let replies = read_replies(&mut stream, 2);
+    assert_eq!(
+        replies[0],
+        b"*2\r\n*2\r\n$1\r\na\r\n$1\r\n0\r\n*2\r\n$1\r\nb\r\n$9\r\n1.4142135\r\n".to_vec()
+    );
+    assert_eq!(
+        replies[1],
+        b"*6\r\n$1\r\n2\r\n$2\r\nL2\r\n$1\r\nm\r\n$1\r\nv\r\n$1\r\n1\r\n$1\r\n0\r\n".to_vec()
+    );
+
+    drop(stream);
+    server.shutdown().unwrap();
+    drop(manager);
+}
+
+#[test]
 fn resp_vector_scores_and_metric_schema_are_consistent() {
     let (server, manager, _temp) = start_server();
     let mut stream = connect(&server);

@@ -156,6 +156,7 @@ pub trait TieredVectorStore {
 }
 
 /// Per-shard tier implementation.
+#[derive(Clone)]
 pub struct ShardVectorStore<D, R> {
     directory: D,
     reader_pool: ReaderPool<R>,
@@ -371,15 +372,13 @@ where
     }
 
     fn acquire_inflight(&self) -> Result<InflightPermit, TierError> {
+        // ReaderPool has a fixed worker count. Excess reads are queued rather
+        // than rejected, so a burst of cold searches cannot fail just because
+        // the configured concurrency watermark is temporarily reached.
         let mut count = self
             .inflight
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if *count >= self.cache.budget().max_inflight_reads {
-            return Err(TierError::InflightReadLimit {
-                limit: self.cache.budget().max_inflight_reads,
-            });
-        }
         *count += 1;
         Ok(InflightPermit(Arc::clone(&self.inflight)))
     }
@@ -472,11 +471,12 @@ struct ReaderJob {
     wake_slot: Arc<Mutex<Option<Waker>>>,
 }
 
+#[derive(Clone)]
 struct ReaderPool<R> {
     _reader: Arc<R>,
     jobs: std::sync::mpsc::Sender<ReaderJob>,
     receiver: Arc<Mutex<std::sync::mpsc::Receiver<ReaderJob>>>,
-    worker_started: AtomicBool,
+    worker_started: Arc<AtomicBool>,
 }
 
 impl<R: VectorArenaReader> ReaderPool<R> {
@@ -486,7 +486,7 @@ impl<R: VectorArenaReader> ReaderPool<R> {
             _reader: reader,
             jobs,
             receiver: Arc::new(Mutex::new(receiver)),
-            worker_started: AtomicBool::new(false),
+            worker_started: Arc::new(AtomicBool::new(false)),
         }
     }
 

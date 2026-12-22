@@ -1,62 +1,71 @@
 //! 自实现的 Waker, 用于把协程重新放回 ready queue.
 //!
-//! **设计**: 完全绕开 std::task::Waker 的 `Arc<W: Wake + Send + Sync>` 约束.
-//! 我们手写 RawWaker, vtable 内的 clone/wake/wake_by_ref/drop 都用 `Rc` 引用计数.
-//!
-//! SlotWaker 内部持有 `Rc<RefCell<VecDeque>>` (ReadyQueueHandle), 在调度线程上调用
-//! wake() 直接 push slot_id. Rc 不是 Send, 编译器保证跨线程会编译失败.
+//! ReadyQueueHandle 使用 Arc<Mutex>，因此 waker 可由 reader/IO 完成线程
+//! 安全调用；调度线程仍在 wave 开始时批量 drain。
 
-use std::rc::Rc;
+use std::sync::Arc;
 use std::task::{RawWaker, RawWakerVTable, Waker};
 
 use crate::ready::ReadyQueueHandle;
 
-/// 内部数据: 用 Rc 包, 让 vtable 函数拿到 Rc clone.
 struct SlotWakerInner {
     slot_id: usize,
     ready: ReadyQueueHandle,
 }
 
-/// vtable 4 个函数.
 unsafe fn waker_clone(data: *const ()) -> RawWaker {
     let inner_ptr = data as *const SlotWakerInner;
-    let rc = unsafe { Rc::from_raw(inner_ptr) };
-    let rc_clone = rc.clone();
-    std::mem::forget(rc);
-    RawWaker::new(Rc::into_raw(rc_clone) as *const (), &VT)
+    let inner = unsafe { Arc::from_raw(inner_ptr) };
+    let cloned = inner.clone();
+    std::mem::forget(inner);
+    RawWaker::new(Arc::into_raw(cloned) as *const (), &VT)
 }
 
 unsafe fn waker_wake(data: *const ()) {
     let inner_ptr = data as *const SlotWakerInner;
-    let rc = unsafe { Rc::from_raw(inner_ptr) };
-    rc.ready.borrow_mut().push_back(rc.slot_id);
+    let inner = unsafe { Arc::from_raw(inner_ptr) };
+    crate::ready::push(&inner.ready, inner.slot_id);
 }
 
 unsafe fn waker_wake_by_ref(data: *const ()) {
     let inner_ptr = data as *const SlotWakerInner;
-    let rc = unsafe { Rc::from_raw(inner_ptr) };
-    rc.ready.borrow_mut().push_back(rc.slot_id);
-    std::mem::forget(rc);
+    let inner = unsafe { Arc::from_raw(inner_ptr) };
+    crate::ready::push(&inner.ready, inner.slot_id);
+    std::mem::forget(inner);
 }
 
 unsafe fn waker_drop(data: *const ()) {
-    let inner_ptr = data as *const SlotWakerInner;
-    let _ = unsafe { Rc::from_raw(inner_ptr) };
+    let _ = unsafe { Arc::from_raw(data as *const SlotWakerInner) };
 }
 
 static VT: RawWakerVTable =
     RawWakerVTable::new(waker_clone, waker_wake, waker_wake_by_ref, waker_drop);
 
-/// 构造一个 Waker, 内部用 Rc<SlotWakerInner> (单线程引用计数).
 pub fn make_waker(slot_id: usize, ready: &ReadyQueueHandle) -> Waker {
-    let inner = Rc::new(SlotWakerInner {
+    let inner = Arc::new(SlotWakerInner {
         slot_id,
         ready: ready.clone(),
     });
-    let raw = Rc::into_raw(inner) as *const ();
+    let raw = Arc::into_raw(inner) as *const ();
     unsafe { Waker::from_raw(RawWaker::new(raw, &VT)) }
 }
 
 pub fn make_waker_for_test(slot_id: usize, ready: &ReadyQueueHandle) -> Waker {
     make_waker(slot_id, ready)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waker_can_be_called_from_a_worker_thread() {
+        let ready = crate::ready::new_handle();
+        let waker = make_waker(7, &ready);
+        std::thread::spawn(move || waker.wake()).join().unwrap();
+        assert_eq!(
+            crate::ready::drain(&ready).into_iter().collect::<Vec<_>>(),
+            vec![7]
+        );
+    }
 }

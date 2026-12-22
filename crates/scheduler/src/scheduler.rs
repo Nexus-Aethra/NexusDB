@@ -6,7 +6,7 @@
 //! - 跨线程 stop 信号通过 `StopHandle` (克隆出 `Arc<AtomicBool>`, 直接 store).
 //! - 其他内部状态全部 owned, 无 Mutex:
 //!   - pool: Pool
-//!   - ready: Rc<RefCell<VecDeque>> (让 SlotWaker 持有引用)
+//!   - ready: Arc<Mutex<VecDeque>> (让 SlotWaker 与 IO 线程共享)
 //!   - registry: IoRegistry
 //!   - ring: IoUring
 //!
@@ -29,7 +29,6 @@
 use std::cell::Cell;
 use std::collections::{HashSet, VecDeque};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
@@ -380,9 +379,9 @@ impl Scheduler {
 
         // === Phase 3: 把 ready 里的 future 全部 poll ===
         // 关键: poll 期间释放 self 的 &mut borrow, 让 io_ops.poll 能 borrow_mut.
-        // 我们 clone Rc<ReadyQueue> 用于构造 waker, 把 future take 出 slot
+        // 我们 clone Arc<ReadyQueue> 用于构造 waker, 把 future take 出 slot
         // (用 mem::replace), poll 期间 slot borrow 已释放.
-        let ready_rc = Rc::clone(&self.ready);
+        let ready_rc = Arc::clone(&self.ready);
         // ⭐ G0: 本次 drive 内被限额推迟的低优先级 slot (循环结束后才回 ready,
         // 避免同一次 drive 内 drain→回填→drain 死循环).
         let mut deferred_low: Vec<usize> = Vec::new();
@@ -1098,10 +1097,10 @@ impl SchedHandle {
                     s.pool.in_use()
                 );
                 if !hw {
-                    (Vec::new(), Rc::clone(&s.ready))
+                    (Vec::new(), Arc::clone(&s.ready))
                 } else {
                     let work = s.extract_pending();
-                    let rc = Rc::clone(&s.ready);
+                    let rc = Arc::clone(&s.ready);
                     crate::trace!(
                         "iter={total_iters} extract_pending got={} futures",
                         work.len()
@@ -1286,7 +1285,7 @@ mod p1_15_tests {
             let mut work = s.extract_pending();
             assert_eq!(work.len(), 1, "ready 里应只有 B (A 已 park)");
             let (slot, fut) = work.remove(0);
-            (slot, fut, Rc::clone(&s.ready))
+            (slot, fut, Arc::clone(&s.ready))
         };
         // 白盒第二步 (释放 borrow): 只 poll B — 其 CQ 扫描会消费 A 的 CQE
         let waker = make_waker(b_slot, &ready_rc);

@@ -333,7 +333,7 @@ Probe with `NLOG_PROBE=1` → inspect `flush_coroutine_total_ns` / `drive_async_
 
 - **Canonical vector bytes** live in packed, aligned `VectorArena` extents; the B+Tree leaf stores only a fixed 16B `VectorRef { vector_id, generation }`.
 - **CPU Flat exact search** supports `L2`, `IP`, and `COSINE`; the metric is immutable per scope. IVF/PQ/HNSW and GPU execution are later phases.
-- **Bounded tiering** shares one Host RAM budget per shard across scopes, uses arena-incarnation cache keys, and performs NVMe reads on lazy worker threads.
+- **Bounded tiering** shares one Host RAM budget per shard across scopes, uses arena-incarnation cache keys, and performs NVMe reads on lazy worker threads. `VECSEARCH` runs as a scheduler coroutine, yields on cold reads, and preserves per-connection pipeline order.
 - **Incremental WAL** appends arena/directory changes in Periodic/Strict mode; full manifests are checkpointed periodically, while `WalMode::Off` persists immediately.
 - **Recovery** replays the arena WAL and the VectorRef directory WAL, then rebuilds per-scope key mappings and the next vector id on shard startup.
 - **Legacy `TAG_VEC`** data is not migrated; generic `GET` still rejects it with `ERR vector value requires GETVEC`.
