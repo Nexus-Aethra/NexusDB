@@ -11,7 +11,8 @@
 //! - RESP: 无 req_id, per-conn 分配递增 seq 作为 req_id, 回复经重排缓冲严格 FIFO;
 //!   本地命令 (PING/AUTH/超限 error) 也占 seq 进同一缓冲, 保证 pipeline 顺序
 //!
-//! **value 类型标签**: Put 时统一 `encode_value(TAG_RAW, ..)`, Get 回复时剥 tag.
+//! **value 类型标签**: Put 时统一 `encode_value(TAG_RAW, ..)`, Get 回复时剥 tag;
+//! vector 需走后续 GETVEC, 通用 Get 明确报错.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
@@ -30,7 +31,7 @@ use crate::protocol::{
     BinaryProtocol, DecodeOutcome, KvLimits, Protocol, Request, RespCodec, RespCommand, Response,
     SetAlgOp, validate_kv, validate_request,
 };
-use crate::value_codec::{decode_value, render};
+use crate::value_codec::{VECTOR_GET_ERROR, decode_value, is_vector_value, try_render};
 use storage::row::ColValue;
 use storage::schema::{ColType, TableSchema};
 
@@ -684,8 +685,12 @@ pub(crate) fn batch_result_to_response(result: &BatchResult) -> Response {
         BatchResult::Keys(_) | BatchResult::KeysWithValues(_) => Response::PutOk,
         BatchResult::GetValue(None) => Response::Get(None),
         BatchResult::GetValue(Some(stored)) => {
-            let (_tag, payload) = decode_value(stored);
-            Response::Get(Some(payload.to_vec()))
+            if is_vector_value(stored) {
+                Response::Error(VECTOR_GET_ERROR.into())
+            } else {
+                let (_tag, payload) = decode_value(stored);
+                Response::Get(Some(payload.to_vec()))
+            }
         }
         BatchResult::DeleteExisted(_) => Response::DeleteOk,
         // Multi/RMW/Hash op 是 RESP 专属 (Binary 门面不会产生)
@@ -845,11 +850,15 @@ fn render_bit(codec: &RespCodec, ctx: BitCtx, result: &BatchResult) -> Vec<u8> {
     if let BatchResult::Error(e) = result {
         return codec.encode_error(e);
     }
-    let data: &[u8] = match result {
-        BatchResult::GetValue(Some(stored)) => &render(stored),
-        BatchResult::GetValue(None) => &[],
+    let rendered: std::borrow::Cow<'_, [u8]> = match result {
+        BatchResult::GetValue(Some(stored)) => match try_render(stored) {
+            Ok(value) => value,
+            Err(e) => return codec.encode_error(e),
+        },
+        BatchResult::GetValue(None) => std::borrow::Cow::Borrowed(&[]),
         _ => return codec.encode_error("unexpected result"),
     };
+    let data = rendered.as_ref();
     match ctx {
         BitCtx::GetBit { offset } => {
             let byte = (offset / 8) as usize;
@@ -1087,4 +1096,34 @@ fn mysql_gen_salt(conn_id: u64, worker_id: u32) -> [u8; 20] {
         *b = 0x21 + (r % 93);
     }
     salt
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_get_rejects_vector_and_preserves_legacy_tags() {
+        let vector =
+            crate::value_codec::encode_value(crate::value_codec::TAG_VEC, b"NXV1\x01\x00\x08\x00");
+        assert_eq!(
+            batch_result_to_response(&BatchResult::GetValue(Some(vector))),
+            Response::Error(VECTOR_GET_ERROR.into())
+        );
+
+        let raw = crate::value_codec::encode_value(crate::value_codec::TAG_RAW, b"hello");
+        assert_eq!(
+            batch_result_to_response(&BatchResult::GetValue(Some(raw))),
+            Response::Get(Some(b"hello".to_vec()))
+        );
+        let int = crate::value_codec::encode_i64(-42);
+        assert_eq!(
+            batch_result_to_response(&BatchResult::GetValue(Some(int))),
+            Response::Get(Some((-42i64).to_le_bytes().to_vec()))
+        );
+        assert_eq!(
+            batch_result_to_response(&BatchResult::GetValue(None)),
+            Response::Get(None)
+        );
+    }
 }

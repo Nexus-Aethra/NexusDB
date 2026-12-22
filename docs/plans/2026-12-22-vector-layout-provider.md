@@ -23,7 +23,7 @@
 - 不在第一阶段实现 IVF、ScaNN、PQ 训练或 ANN 索引。
 - 不实现 GPU/NPU 驱动、CUDA Runtime、OpenCL、Vulkan、Metal 或具体厂商 SDK。
 - 不把远程计算服务当作进程内 DLL；远程服务使用同一逻辑契约，但走独立 transport adapter。
-- 不修改 segment、WAL、handle table 的既有持久化格式；向量 canonical layout 是 segment value payload 内的版本化格式。
+- 不修改普通 KV 的 segment、WAL、handle table 持久化格式；向量使用独立 packed VectorArena canonical 格式，旧 TAG_VEC 向量记录不再使用且不迁移。
 - 不承诺任意第三方布局都能自动转换；没有注册 Converter 的布局必须显式拒绝。
 
 ## 3. 当前架构事实
@@ -32,8 +32,8 @@
 
 | 事实 | 位置 | 影响 |
 |---|---|---|
-| segment 记录头 64 B，记录按 8 B 对齐 | `crates/storage/src/segment_store.rs` | canonical payload 只保证 8 B 对齐，不能声称 64 B 对齐 |
-| segment inline 上限 60 KiB，超出拆 extent | `segment_store.rs::MAX_INLINE_PAYLOAD` | 常见 768/1024/1536/4096 维 f32 均可 inline |
+| 普通 segment 记录头 64 B，记录按 8 B 对齐 | `crates/storage/src/segment_store.rs` | 普通 KV 路径不变；向量改用独立 packed arena |
+| 旧 `TAG_VEC` 在 payload 前占 1 B | `crates/shard_manager/src/value_num.rs` | 新向量写入不再使用该 tag；绝对对齐由 VectorArena 重新定义 |
 | 旧 4000 B inline 限制属于 legacy 页路径 | `crates/storage/src/overflow.rs` | 当前 `segment_v2` 写入不适用该限制 |
 | `seg_table_scan` 按 B+Tree 键顺序逐条读 | `crates/storage/src/segment_table.rs` | 当前不是物理顺序扫描；向量性能优化需补物理排序预读 |
 | 非活跃 segment 每次读重新 `File::open` | `segment_store.rs::read_record` | 需增加打开文件缓存，否则 Flat 扫描 IO 代价高 |
@@ -68,6 +68,97 @@ Provider ABI（外部 C ABI，仅动态 Provider）
 
 存储层只负责 canonical bytes 与 metadata；检索层只提交逻辑计算请求；Provider 只看到缓冲区和计算参数，看不到 segment、WAL、handle table 或 shard 内部指针。
 
+### 4.1 v1 API 与 key 命名空间
+
+v1 只暴露以下逻辑命令；具体 RESP/Binary 编码复用现有协议风格，不改变既有 KV 命令语义。
+
+| 命令 | 语义 |
+|---|---|
+| `PUTVEC key dim metric model_id model_version <f32...>` | 校验参数后写入 canonical bytes 与 metadata；同一个 key 再次写入时替换旧向量 |
+| `GETVEC key` | 读回向量的 canonical metadata 与 f32 值；key 不存在时返回 nil |
+| `VECSEARCH vec:{scope}: dim metric k <f32...>` | 在单个 scope 内执行 Flat 精确 Top-K，返回 `(id, score)` 列表 |
+
+`metric` 只接受 `L2`、`IP`、`COSINE`；`dim` 必须大于 0，`k` 必须大于 0。`model_id` 与 `model_version` 为可为空的 UTF-8 字符串。L2 按距离升序返回，IP 与 cosine 按分数降序返回；同分时按 id 的字节序升序，保证结果确定。
+
+key 固定为：
+
+```text
+key = vec:{scope}:{id}
+```
+
+- 按字节解析前两个 `:`：scope 与 id 均必须非空，scope 不允许包含 `:`；id 是剩余的非空后缀，可以包含 `:`。
+- 例如 `vec:docs:article-1` 的 scope 为 `docs`、id 为 `article-1`；`vec::article-1` 与 `vec:docs:` 都是非法 point key。
+- scope 是逻辑向量集合，id 在 scope 内唯一。v1 不引入跨 scope 聚合。
+- `VECSEARCH` 只接受形如 `vec:{scope}:` 的单 scope 前缀，不接受完整 key、空 scope、通配符、scope 列表或跨 scope 前缀。`vec:docs:` 是合法搜索前缀但不是合法 point key。
+
+`PUTVEC` 要求 f32 值个数恰好等于 `dim`，并按第 5 章编码为：
+
+```text
+[metadata binary][canonical f32 payload]
+```
+
+向量写入独立 packed VectorArena：B+Tree 只保存 `key → VectorRef`，manifest 将 `VectorRef` 映射到 arena extent/slot，VectorArena WAL 负责持久化。`GETVEC` 校验 metadata CRC、version、layout、dtype、dim、payload length 和 page/slot CRC。旧 `TAG_VEC` 记录仅属于 legacy 数据，新 `PUTVEC` 不写该 tag，也不迁移旧向量数据。
+
+`VECSEARCH` 只做 Flat 精确扫描：枚举目标 scope 的 B+Tree key，解析 VectorRef/ArenaLocation，从 packed arena 批量读取 canonical 向量，计算精确距离后取 Top-K。query 的 dim/metric 与 arena schema 不一致时整次请求报错，不静默跳过候选。v1 不支持 ANN、候选剪枝或近似召回。
+
+### 4.2 affinity 路由约束
+
+`PUTVEC` / `GETVEC` 按完整 key 使用现有点查路由；`VECSEARCH` 必须按 scope 亲和域路由，并且只访问唯一目标 shard。标准配置为：
+
+```text
+routing = affinity
+routing_domain_depth = 2
+routing_separator = ':'
+```
+
+这样 `vec:{scope}` 是完整亲和域，`vec:{scope}:{id}` 无论 id 是否包含 `:` 都落在同一 shard。向量数据目录从首次写入起就必须保持该路由身份；现有 route guard 负责拒绝路由算法、域参数或 shard 数变化。
+
+只有能够证明整个 scope 位于单一 shard 时才允许 `VECSEARCH`。hash 路由、域深度/分隔符不匹配、route identity 不一致或无法证明单 shard 时，必须返回 `ERR_VECSEARCH_REQUIRES_AFFINITY`。不得静默广播、跨 shard fan-out、全局扫描或合并部分 Top-K；即使当前数据偶然集中在同一 shard，也不能放宽该约束。
+
+### 4.3 错误与空集合语义
+
+下列错误是逻辑错误类；协议层可映射为现有错误格式，但不得吞错、降级或返回部分结果。
+
+| 场景 | 结果 |
+|---|---|
+| `dim = 0`、维度溢出或 query/candidate dim 不一致 | `ERR_INVALID_DIM` |
+| f32 值个数不等于 dim、`payload_len != dim * 4`、metadata/vector 截断或存在多余字节 | `ERR_INVALID_LENGTH` |
+| 非 canonical 或未知 `layout_id`、dtype、stride、alignment | `ERR_INVALID_LAYOUT` |
+| metadata version 或 layout version 未知/不受支持 | `ERR_UNSUPPORTED_VERSION` |
+| metadata CRC 或 record 完整性校验失败 | `ERR_CORRUPT_VECTOR` |
+| key 或搜索前缀的 scope 为空 | `ERR_EMPTY_SCOPE` |
+| point key 的 id 为空或 key 不符合 `vec:{scope}:{id}` | `ERR_INVALID_KEY` |
+| `VECSEARCH` 前缀不是单 scope 前缀 | `ERR_VECSEARCH_SINGLE_SCOPE` |
+| metric 不是 `L2` / `IP` / `COSINE` | `ERR_UNSUPPORTED_METRIC` |
+| 同一 scope 内出现混合 dim 或 metric | `ERR_VECTOR_MISMATCH` |
+| scan、Top-K 或临时 buffer 的预估/实际开销超过 Compute Budget | `ERR_BUDGET_EXCEEDED` |
+| 无法保证 affinity 单 shard/scope | `ERR_VECSEARCH_REQUIRES_AFFINITY` |
+| 通用 `GET` 读到 `TAG_VEC` | `ERR vector value requires GETVEC` |
+
+空 scope 是非法命名空间，必须报错；空集合是合法 scope 下没有任何 vector，`VECSEARCH` 必须在完成参数与路由校验后返回空列表 `[]`，不能报“集合不存在”，也不能创建集合或广播到其他 shard。预算超限时终止整个请求，不返回部分 Top-K。
+
+### 4.4 v1 验收门槛
+
+- **roundtrip**：768/1024/1536/4096 维 f32 全部通过 `PUTVEC` → `GETVEC`；向量值、dim、metric、model metadata、layout/version 与 canonical bytes 完全一致。
+- **WAL 恢复**：上述四档维度写入后关闭并重新打开数据目录，恢复后的 canonical bytes、metadata 与 `VECSEARCH` 结果与恢复前一致，无丢失或重复。
+- **CPU 参考一致**：L2、IP、cosine 的 CPU Flat 结果与独立标量参考实现比较；Top-K id 集合与顺序完全一致，分数在约定 f32 容差内一致，同分 tie-break 稳定。
+- **空集合**：合法空 scope 返回 `[]`；空 scope、非法前缀和非 affinity 路由分别返回规定错误，且不发生 shard 广播。
+- **错误矩阵**：第 4.3 节每类错误都有测试，确认不会截断向量、补零、猜测 layout/version、静默跳过或返回部分结果。
+- **性能与内存**：10K / 100K / 1M 向量三档均在单 scope、单 shard 上记录 p50/p99 延迟、吞吐（QPS 与 vectors/s）、峰值与稳态内存。基准前固定维度、metric、k、并发、冷/热缓存、硬件/构建参数与 SLO；三档都须满足预先固定的 Compute Budget/SLO，且保持 Flat 精确语义。
+
+### 4.5 v1 阶段边界
+
+本章 v1 只交付 canonical 向量存储、`GETVEC` 读回和 CPU Flat 精确 Top-K。以下内容不在本阶段：
+
+- 动态 Provider 加载、Provider C ABI 与热插拔；
+- GPU/NPU 驱动与 CUDA、OpenCL、Vulkan、Metal 或厂商 SDK 适配；
+- `ExternalWakeHandle`、跨线程 completion queue 与异步完成桥接；
+- IVF、ScaNN、PQ 或任何 ANN 索引；
+- SQL `VECTOR` 类型、SQL parser/planner 集成；
+- macOS 移植与验收。
+
+后文保留这些方向的演进设计，不作为 v1 实现或验收前置。Phase 1C 中的基准与 Compute Budget 验收并入 v1；其异步完成桥接以及 Phase 2 及之后仍属后续阶段。
+
 ## 5. Canonical Layout
 
 ### 5.1 默认布局
@@ -80,13 +171,13 @@ endian:   little-endian
 order:    AoS / row-major
 packing:  tightly packed
 stride:   dim * 4
-alignment: 8 bytes（继承 segment record 对齐）
+alignment: 8 bytes（相对 canonical vector payload 起点）
 metadata: dim, dtype, metric_hint, model_id, model_version, layout_version
 ```
 
 ### 5.2 Metadata 二进制编码
 
-所有整数使用 little-endian；`header_len` 必须为 8 的倍数，确保向量数据从 8 B 对齐边界开始。
+所有整数使用 little-endian；`header_len` 必须为 8 的倍数，确保向量数据相对 canonical payload 起点为 8 B 对齐。VectorArena 的 extent 文件偏移为 4 KiB 对齐，page 为 64 B 对齐，slot 按 `max(64, dim * dtype_size)` 向上对齐；Provider/adapter 只能依赖 arena 声明的 alignment，不能继承普通 segment 或旧 TAG_VEC 的对齐。
 
 | 偏移 | 字段 | 类型 | 说明 |
 |---:|---|---|---|
@@ -108,20 +199,20 @@ metadata: dim, dtype, metric_hint, model_id, model_version, layout_version
 | 32 + model_id_len + model_version_len | padding | bytes | 必须为 0；长度 = `header_len - (32 + model_id_len + model_version_len)` |
 | header_len | vector payload | bytes | canonical layout 数据 |
 
-未知 `version`、`layout_id`、`dtype` 或非法 `dim/payload_len` 必须显式报错。header CRC 用于在进入距离计算前拒绝损坏 metadata；payload 完整性仍由 segment record CRC/校验机制负责。
+未知 `version`、`layout_id`、`dtype` 或非法 `dim/payload_len` 必须显式报错。header CRC 用于在进入距离计算前拒绝损坏 metadata；payload 完整性由 VectorArena page/slot CRC 负责。
 
 ### 5.3 为什么选 AoS f32
 
 Canonical layout 是数据库的唯一持久化真相。它的版本写入向量 metadata；版本未知或不受支持时显式报错，不静默按错误布局解释。
 
-- 每个向量连续，便于按 record 读取和校验。
-- 与 segment value payload 的天然形态一致。
-- CPU 可直接读取，SIMD 使用 unaligned load 或由 adapter 拷贝到对齐 buffer。
-- 不依赖任何厂商偏好，升级 Provider 不需要迁移数据。
+- 每个向量在 arena slot 内连续，便于 CPU SIMD 和 GPU DMA。
+- arena 按 `layout_id + dim + dtype` 分区，slot 固定 stride。
+- CPU 可直接读取对齐 slot；不对齐时由 adapter 拷贝。
+- 不依赖任何厂商偏好，升级 Provider 不需要迁移 canonical 数据。
 
 ### 5.4 对齐边界
 
-segment 记录头为 64 B，记录整体按 8 B 对齐，因此 payload 只保证 8 B 对齐。Canonical layout **不承诺 64 B 对齐**。需要 AVX-2/AVX-512/NPU tile 对齐时，由 Layout Adapter 拷贝到独立计算 buffer。
+VectorArena 的 extent 文件偏移为 4 KiB 对齐，page 为 64 B 对齐，slot 按 `max(64, dim * dtype_size)` 向上对齐；canonical vector 的 `header_len` 为 8 的倍数，因此向量数据相对 slot 起点为 8 B 对齐。需要 AVX-2/AVX-512/NPU tile 对齐时，由 Layout Adapter 拷贝到独立对齐 buffer。旧 `TAG_VEC` 的 1 B 前缀不再参与新向量存储。
 
 ### 5.5 布局版本与迁移
 
@@ -335,7 +426,7 @@ Provider 必须声明：
 
 ## 10. Buffer 所有权与生命周期
 
-- canonical bytes 属于 segment，Provider 不能修改。
+- canonical bytes 属于 VectorArena，Provider 不能修改。
 - 输入 buffer 在 task 期间必须保持有效；device buffer 必须 pinned 或由 Provider 自行管理。
 - 输出 buffer 由调用方预分配，Provider 写入后通知完成。
 - cancel 不保证立即终止设备内核，但必须保证结果不会被错误提交。
@@ -438,12 +529,13 @@ segment 记录头 64 B：
 
 ## 16. 分阶段实施
 
-### Phase 1A：Canonical Layout 与存储
+### Phase 1A：Canonical VectorArena 与存储
 
 - 定义 `nexus.vec.f32.aos.v1` 与 metadata。
-- 向量 payload roundtrip、维度校验、CRC、WAL 恢复。
-- 不支持布局版本显式报错。
-- 验收：768/1024/1536/4096 维 roundtrip；恢复后 bytes 一致。
+- 实现 packed VectorArena page、manifest、WAL、CRC、GC、compaction、recovery。
+- B+Tree leaf 保存 `VectorRef { vector_id, generation }`，不再存向量 value。
+- PUTVEC/GETVEC 走 VectorArena；旧 TAG_VEC 向量写入路径废弃且不迁移旧数据。
+- 验收：768/1024/1536/4096 维 roundtrip；崩溃恢复后 bytes/metadata 一致；compaction 后 live 向量完整。
 
 ### Phase 1B：ComputeBackend 与 CPU 精确匹配
 

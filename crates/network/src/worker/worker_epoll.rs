@@ -524,8 +524,12 @@ pub(crate) fn encode_pairs(
         PairsKind::All => {
             let mut out = format!("*{}\r\n", ps.len() * 2).into_bytes();
             for (f, v) in ps {
+                let rendered = match crate::value_codec::try_render(v) {
+                    Ok(bytes) => bytes,
+                    Err(err) => return codec.encode_error(err),
+                };
                 out.extend_from_slice(&codec.encode_bulk(f));
-                out.extend_from_slice(&codec.encode_bulk(&render(v)));
+                out.extend_from_slice(&codec.encode_bulk(&rendered));
             }
             out
         }
@@ -539,7 +543,11 @@ pub(crate) fn encode_pairs(
         PairsKind::Vals => {
             let mut out = format!("*{}\r\n", ps.len()).into_bytes();
             for (_, v) in ps {
-                out.extend_from_slice(&codec.encode_bulk(&render(v)));
+                let rendered = match crate::value_codec::try_render(v) {
+                    Ok(bytes) => bytes,
+                    Err(err) => return codec.encode_error(err),
+                };
+                out.extend_from_slice(&codec.encode_bulk(&rendered));
             }
             out
         }

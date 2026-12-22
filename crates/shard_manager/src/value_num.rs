@@ -4,6 +4,7 @@
 //! - `TAG_I64` → 8B i64 LE (承载 MySQL/PG 的 int/bigint; i32 无损提升)
 //! - `TAG_F64` → 8B f64 LE (double)
 //! - `TAG_F32` → 4B f32 LE (float; 独立 tag, 回读免列 schema 即知精度)
+//! - `TAG_VEC` → 完整 canonical vector payload (不透明字节, 仅 GETVEC 读取)
 //!
 //! value 不参与排序 (排序在 key 侧), 无需保序编码, 直接 LE.
 //!
@@ -31,13 +32,32 @@ pub const TAG_STR: u8 = 0x04;
 pub const TAG_DOC: u8 = 0x05;
 /// f32 原生 4B LE (float).
 pub const TAG_F32: u8 = 0x06;
+/// 完整 canonical vector payload (不透明字节, 仅 GETVEC 读取).
+pub const TAG_VEC: u8 = storage::types::KV_TAG_VEC;
+
+/// 通用 GET 遇到 vector 时的明确错误; GETVEC 为后续专用 API.
+pub const VECTOR_GET_ERROR: &str = "ERR vector value requires GETVEC";
 
 /// 首字节是否为已知 type tag.
 pub fn is_known_tag(tag: u8) -> bool {
     matches!(
         tag,
-        TAG_RAW | TAG_I64 | TAG_F64 | TAG_STR | TAG_DOC | TAG_F32
+        TAG_RAW | TAG_I64 | TAG_F64 | TAG_STR | TAG_DOC | TAG_F32 | TAG_VEC
     )
+}
+
+/// stored value 是否为 vector tag.
+pub fn is_vector_value(stored: &[u8]) -> bool {
+    stored.first() == Some(&TAG_VEC)
+}
+
+/// 安全门面渲染: vector 必须由 GETVEC 处理, 不得静默当作字符串.
+pub fn try_render(stored: &[u8]) -> Result<Cow<'_, [u8]>, &'static str> {
+    if is_vector_value(stored) {
+        Err(VECTOR_GET_ERROR)
+    } else {
+        Ok(render(stored))
+    }
 }
 
 /// 解析后的数值 (RMW 运算用).
@@ -89,6 +109,7 @@ pub fn parse_num(stored: &[u8]) -> Option<NumValue> {
         Some(&TAG_F32) if stored.len() == 5 => Some(NumValue::F32(f32::from_le_bytes(
             stored[1..5].try_into().expect("4B"),
         ))),
+        Some(&TAG_VEC) => None,
         _ => {
             // RAW (含 1B tag) 或无 tag 存量数据: 文本解析
             let payload = match stored.first() {
@@ -111,7 +132,7 @@ pub fn parse_num_int_only(stored: &[u8]) -> Option<i64> {
         Some(&TAG_I64) if stored.len() == 9 => {
             Some(i64::from_le_bytes(stored[1..9].try_into().expect("8B")))
         }
-        Some(&TAG_F64) | Some(&TAG_F32) => None,
+        Some(&TAG_F64) | Some(&TAG_F32) | Some(&TAG_VEC) => None,
         _ => {
             let payload = match stored.first() {
                 Some(&TAG_RAW) => &stored[1..],
@@ -128,6 +149,7 @@ pub fn parse_num_int_only(stored: &[u8]) -> Option<i64> {
 /// - I64: 十进制字符串
 /// - F32/F64: Rust 最短往返表示 (整数值无 ".0", 与 Redis INCRBYFLOAT
 ///   的去尾零风格一致; 精度语义差异见 plan 取舍)
+/// - VEC: 保留完整 stored bytes, 不剥离 tag; 门面应使用 `try_render` 拒绝通用读取
 /// - 未知 tag / 无 tag 存量: 原样借用
 pub fn render(stored: &[u8]) -> Cow<'_, [u8]> {
     match stored.first() {
@@ -145,6 +167,7 @@ pub fn render(stored: &[u8]) -> Cow<'_, [u8]> {
             Cow::Owned(format!("{f}").into_bytes())
         }
         Some(&TAG_STR) => Cow::Borrowed(&stored[1..]),
+        Some(&TAG_VEC) => Cow::Borrowed(stored),
         // 未知 tag / 长度非法 / 无 tag 存量数据: 原样返回 (容错不 panic)
         _ => Cow::Borrowed(stored),
     }
@@ -182,6 +205,20 @@ mod tests {
         assert_eq!(stored.len(), 5);
         assert_eq!(parse_num(&stored), Some(NumValue::F32(1.5)));
         assert_eq!(render(&stored).as_ref(), b"1.5");
+    }
+
+    #[test]
+    fn vector_tag_is_opaque_and_requires_getvec() {
+        let payload = b"NXV1\x01\x00\x08\x00";
+        let mut stored = vec![TAG_VEC];
+        stored.extend_from_slice(payload);
+        assert_eq!(TAG_VEC, 0x07);
+        assert!(is_known_tag(TAG_VEC));
+        assert!(is_vector_value(&stored));
+        assert_eq!(parse_num(&stored), None);
+        assert_eq!(parse_num_int_only(&stored), None);
+        assert_eq!(render(&stored).as_ref(), stored.as_slice());
+        assert_eq!(try_render(&stored), Err(VECTOR_GET_ERROR));
     }
 
     #[test]

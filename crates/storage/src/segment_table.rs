@@ -18,7 +18,7 @@ use crate::btree::{
 use crate::handle_table::{HANDLE_ALIVE, HANDLE_TOMBSTONE, HandleTable};
 use crate::pager::Pager;
 use crate::segment_store::{
-    GcStats, REC_KIND_EXTENT_MANIFEST, REC_KIND_TOMBSTONE, REC_KIND_VALUE, SegmentStore,
+    GcStats, REC_KIND_EXTENT_MANIFEST, REC_KIND_TOMBSTONE, REC_KIND_VALUE, RecordLoc, SegmentStore,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -38,6 +38,11 @@ impl From<SegmentError> for crate::registry::RegistryError {
             other => crate::registry::RegistryError::TableOp(other.to_string()),
         }
     }
+}
+
+/// vector value 需要 payload CRC，防止 f32/metadata 比特翻转后静默改变检索结果.
+pub(crate) fn payload_crc_required(value: &[u8]) -> bool {
+    value.first() == Some(&crate::types::KV_TAG_VEC)
 }
 
 pub struct SegmentBackend {
@@ -309,8 +314,9 @@ pub async fn seg_table_delete_replay(
 /// Bounded two-phase prefix/range scan.
 ///
 /// Stage 1 collects `(key, data_id)` in batches of `batch_size` from the
-/// B+Tree; stage 2 resolves handles/records and invokes the synchronous
-/// callback. Supports early `Break`.
+/// B+Tree; stage 2 resolves handles, reads values in physical
+/// `(segment_id, offset)` order, then invokes the synchronous callback in
+/// the original B+Tree order. Supports early `Break`.
 #[allow(clippy::too_many_arguments)]
 pub async fn seg_table_scan<F>(
     pager: &mut Pager,
@@ -356,6 +362,7 @@ where
         // short (which means the scan naturally ended).
         let exhausted = batch.len() < batch_size;
         let last_key = batch.last().unwrap().0.clone();
+        let mut resolved: Vec<(Vec<u8>, u64, RecordLoc)> = Vec::with_capacity(batch.len());
         for (key, data_id) in batch {
             let Some(entry) = backend.handles.lookup(data_id)? else {
                 continue;
@@ -363,15 +370,36 @@ where
             if entry.flags() != HANDLE_ALIVE {
                 continue;
             }
+            resolved.push((key, data_id, entry.loc()));
+        }
+
+        let mut values: Vec<std::result::Result<Option<Vec<u8>>, SegmentError>> = Vec::new();
+        if include_values {
+            values.resize_with(resolved.len(), || Ok(None));
+            let mut physical_order: Vec<usize> = (0..resolved.len()).collect();
+            physical_order.sort_unstable_by_key(|&index| {
+                let loc = resolved[index].2;
+                (loc.segment_id, loc.offset)
+            });
+            for index in physical_order {
+                values[index] = backend
+                    .segments
+                    .read_kind_value(resolved[index].2)
+                    .map_err(SegmentError::from);
+            }
+        }
+
+        for (index, (key, _, _)) in resolved.iter().enumerate() {
             let value = if include_values {
-                match backend.segments.read_kind_value(entry.loc())? {
-                    Some(v) => v,
-                    None => continue,
+                match std::mem::replace(&mut values[index], Ok(None)) {
+                    Ok(Some(value)) => value,
+                    Ok(None) => continue,
+                    Err(err) => return Err(err),
                 }
             } else {
                 Vec::new()
             };
-            if let ControlFlow::Break(()) = f(&key, &value) {
+            if let ControlFlow::Break(()) = f(key, &value) {
                 return Ok(());
             }
         }

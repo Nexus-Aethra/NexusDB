@@ -264,7 +264,10 @@ fn dispatch_limited(
 fn reply_resp(c: RespCodec, response: Response) -> Vec<u8> {
     match response {
         Response::PutOk | Response::DeleteOk => c.encode_ok(),
-        Response::Get(Some(v)) => c.encode_bulk(shard_manager::value_num::render(&v).as_ref()),
+        Response::Get(Some(v)) => match shard_manager::value_num::try_render(&v) {
+            Ok(bytes) => c.encode_bulk(&bytes),
+            Err(err) => c.encode_error(err),
+        },
         Response::Get(None) => c.encode_nil(),
         Response::Error(e) => c.encode_error(&e),
     }
@@ -274,7 +277,11 @@ fn reply_resp(c: RespCodec, response: Response) -> Vec<u8> {
 fn binary_client_response(response: Response) -> Response {
     match response {
         Response::Get(Some(stored)) => {
-            Response::Get(Some(crate::value_codec::decode_value(&stored).1.to_vec()))
+            if shard_manager::value_num::is_vector_value(&stored) {
+                Response::Error(shard_manager::value_num::VECTOR_GET_ERROR.into())
+            } else {
+                Response::Get(Some(crate::value_codec::decode_value(&stored).1.to_vec()))
+            }
         }
         other => other,
     }

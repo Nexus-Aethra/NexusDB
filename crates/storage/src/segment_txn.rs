@@ -746,9 +746,13 @@ impl StorageEngine {
                         };
                         let seq = next_seq;
                         next_seq += 1;
-                        let loc = backend
-                            .segments
-                            .write_value(data_id, txn_id, seq, val, false)?;
+                        let loc = backend.segments.write_value(
+                            data_id,
+                            txn_id,
+                            seq,
+                            val,
+                            crate::segment_table::payload_crc_required(val),
+                        )?;
                         prepared.push(Prepared {
                             db: db.clone(),
                             table: table.clone(),

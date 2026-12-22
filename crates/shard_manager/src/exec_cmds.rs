@@ -92,6 +92,9 @@ pub(crate) fn exec_append(
         Ok(v) => v,
         Err(err) => return BatchResult::Error(err.to_string()),
     };
+    if old.as_ref().is_some_and(|v| value_num::is_vector_value(v)) {
+        return BatchResult::Error(value_num::VECTOR_GET_ERROR.into());
+    }
     let mut stored = match old {
         Some(s) if s.first() == Some(&VALUE_TAG_RAW) => s,
         Some(s) => {
@@ -144,6 +147,12 @@ pub(crate) fn exec_getdel(
         Ok(v) => v,
         Err(err) => return BatchResult::Error(err.to_string()),
     };
+    if old
+        .as_ref()
+        .is_some_and(|v| crate::value_num::is_vector_value(v))
+    {
+        return BatchResult::Error(crate::value_num::VECTOR_GET_ERROR.into());
+    }
     if old.is_some()
         && let Err(err) = block_on_io(e.table_delete(db, table, key))
     {
@@ -165,6 +174,12 @@ pub(crate) fn exec_getset(
         Ok(v) => v,
         Err(err) => return BatchResult::Error(err.to_string()),
     };
+    if old
+        .as_ref()
+        .is_some_and(|v| crate::value_num::is_vector_value(v))
+    {
+        return BatchResult::Error(crate::value_num::VECTOR_GET_ERROR.into());
+    }
     match block_on_io(e.table_put(db, table, key, val)) {
         Ok(_) => BatchResult::GetValue(old),
         Err(err) => BatchResult::Error(err.to_string()),
@@ -186,6 +201,9 @@ pub(crate) fn exec_setbit(
         Ok(v) => v,
         Err(err) => return BatchResult::Error(err.to_string()),
     };
+    if old.as_ref().is_some_and(|v| value_num::is_vector_value(v)) {
+        return BatchResult::Error(value_num::VECTOR_GET_ERROR.into());
+    }
     let mut base: Vec<u8> = match &old {
         Some(s) => value_num::render(s).into_owned(),
         None => Vec::new(),
@@ -1402,6 +1420,9 @@ pub(crate) fn exec_setrange(
         Ok(v) => v,
         Err(err) => return BatchResult::Error(err.to_string()),
     };
+    if old.as_ref().is_some_and(|v| value_num::is_vector_value(v)) {
+        return BatchResult::Error(value_num::VECTOR_GET_ERROR.into());
+    }
     let mut base: Vec<u8> = match &old {
         Some(s) => value_num::render(s).into_owned(),
         None => Vec::new(),
@@ -1570,12 +1591,27 @@ pub(crate) fn exec_lpop(
 ) -> crate::request::BatchResult {
     use crate::request::BatchResult;
     use crate::value_num;
+    // count=0 也必须经过 ensure_kind; 非列表 key 不能绕过 WRONGTYPE 检查.
+    let preview = match block_on_io(e.list_peek_pop(db, table, key, left, count)) {
+        Ok(values) => values,
+        Err(err) => return BatchResult::Error(err.to_string()),
+    };
+    for value in &preview {
+        if let Err(err) = value_num::try_render(value) {
+            return BatchResult::Error(err.into());
+        }
+    }
     match block_on_io(e.list_pop(db, table, key, left, count)) {
-        Ok(vs) => BatchResult::Members(
-            vs.iter()
-                .map(|v| value_num::render(v).into_owned())
-                .collect(),
-        ),
+        Ok(vs) => {
+            let mut out = Vec::with_capacity(vs.len());
+            for v in &vs {
+                match value_num::try_render(v) {
+                    Ok(bytes) => out.push(bytes.into_owned()),
+                    Err(err) => return BatchResult::Error(err.into()),
+                }
+            }
+            BatchResult::Members(out)
+        }
         Err(err) => BatchResult::Error(err.to_string()),
     }
 }
@@ -1592,11 +1628,16 @@ pub(crate) fn exec_lrange(
     use crate::request::BatchResult;
     use crate::value_num;
     match block_on_io(e.list_range(db, table, key, start, end)) {
-        Ok(vs) => BatchResult::Members(
-            vs.iter()
-                .map(|v| value_num::render(v).into_owned())
-                .collect(),
-        ),
+        Ok(vs) => {
+            let mut out = Vec::with_capacity(vs.len());
+            for v in &vs {
+                match value_num::try_render(v) {
+                    Ok(bytes) => out.push(bytes.into_owned()),
+                    Err(err) => return BatchResult::Error(err.into()),
+                }
+            }
+            BatchResult::Members(out)
+        }
         Err(err) => BatchResult::Error(err.to_string()),
     }
 }

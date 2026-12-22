@@ -64,6 +64,7 @@ pub mod snapshot;
 pub mod sql_rows;
 pub mod table_directory;
 pub mod types;
+pub mod vector;
 pub mod wal;
 
 // ⭐ Scheduler 多线程契约 (storage 实施必须严格遵守):
@@ -97,6 +98,10 @@ pub use types::{
     is_supported_page_size, offset_to_pid, offset_to_pid_sized, pages_per_chunk_for,
     pid_page_idx_checked, pid_page_size, pid_size_code, pid_to_chunk_offset, pid_to_offset,
     pid_with_page_size,
+};
+pub use vector::{
+    LAYOUT_ID, LAYOUT_ID_CODE, OwnedVector, VectorDtype, VectorError, VectorMeta, VectorMetric,
+    VectorView, decode, encode, try_encode,
 };
 
 /// 🆕 test_support: 让 integration test 访问 crate 内部状态.

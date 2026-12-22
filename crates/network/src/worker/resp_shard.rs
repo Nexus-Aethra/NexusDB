@@ -459,25 +459,30 @@ pub(crate) fn handle_resp_shard_result(
         let cors = crate::http_config::cors_origin();
         let bytes = match (ctx.op, result) {
             (HttpKvOp::Get, BatchResult::GetValue(Some(stored))) => {
-                let (tag, payload) = crate::value_codec::decode_value(stored);
-                let val = match tag {
-                    vn::TAG_I64 if payload.len() == 8 => {
-                        serde_json::json!(i64::from_le_bytes(payload.try_into().unwrap()))
-                    }
-                    vn::TAG_F64 if payload.len() == 8 => {
-                        serde_json::json!(f64::from_le_bytes(payload.try_into().unwrap()))
-                    }
-                    _ => match std::str::from_utf8(payload) {
-                        Ok(s) => serde_json::json!(s),
-                        Err(_) => serde_json::json!({
-                            "b64": h::base64_encode(payload),
-                            "encoding": "base64",
-                        }),
-                    },
-                };
-                let body =
-                    serde_json::to_vec(&serde_json::json!({ "value": val })).unwrap_or_default();
-                h::build_response(200, &body, cors, ctx.keep_alive)
+                if is_vector_value(stored) {
+                    crate::metrics::HTTP_ERRORS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    h::build_response(400, &h::error_body(VECTOR_GET_ERROR), cors, ctx.keep_alive)
+                } else {
+                    let (tag, payload) = crate::value_codec::decode_value(stored);
+                    let val = match tag {
+                        vn::TAG_I64 if payload.len() == 8 => {
+                            serde_json::json!(i64::from_le_bytes(payload.try_into().unwrap()))
+                        }
+                        vn::TAG_F64 if payload.len() == 8 => {
+                            serde_json::json!(f64::from_le_bytes(payload.try_into().unwrap()))
+                        }
+                        _ => match std::str::from_utf8(payload) {
+                            Ok(s) => serde_json::json!(s),
+                            Err(_) => serde_json::json!({
+                                "b64": h::base64_encode(payload),
+                                "encoding": "base64",
+                            }),
+                        },
+                    };
+                    let body = serde_json::to_vec(&serde_json::json!({ "value": val }))
+                        .unwrap_or_default();
+                    h::build_response(200, &body, cors, ctx.keep_alive)
+                }
             }
             (HttpKvOp::Get, BatchResult::GetValue(None)) => {
                 h::build_response(404, &h::error_body("not found"), cors, ctx.keep_alive)
@@ -1397,16 +1402,24 @@ pub(crate) fn handle_resp_shard_result(
                 codec.encode_error(&e)
             } else {
                 let mut out = format!("*{}\r\n", agg.slots.len()).into_bytes();
+                let mut render_error = None;
                 for slot in &agg.slots {
                     match slot {
-                        Some(stored) => {
+                        Some(stored) => match try_render(stored) {
                             // ⭐ N3: 按 tag 渲染 (数值二进制 → 字符串)
-                            out.extend_from_slice(&codec.encode_bulk(&render(stored)));
-                        }
+                            Ok(value) => out.extend_from_slice(&codec.encode_bulk(&value)),
+                            Err(e) => {
+                                render_error = Some(e);
+                                break;
+                            }
+                        },
                         None => out.extend_from_slice(b"$-1\r\n"),
                     }
                 }
-                out
+                match render_error {
+                    Some(e) => codec.encode_error(e),
+                    None => out,
+                }
             };
             conn.resp_complete(seq, bytes);
         }
@@ -1449,10 +1462,19 @@ pub(crate) fn handle_resp_shard_result(
             (GetKind::Strlen, BatchResult::GetValue(None)) => codec.encode_integer(0),
             (GetKind::Strlen, BatchResult::GetValue(Some(stored))) => {
                 // ⭐ N3: 数值 tag 按渲染后字符串计长 (Redis 语义)
-                codec.encode_integer(render(stored).len() as i64)
+                match try_render(stored) {
+                    Ok(value) => codec.encode_integer(value.len() as i64),
+                    Err(e) => codec.encode_error(e),
+                }
             }
             (GetKind::TypeOf, BatchResult::GetValue(None)) => codec.encode_simple("none"),
-            (GetKind::TypeOf, BatchResult::GetValue(Some(_))) => codec.encode_simple("string"),
+            (GetKind::TypeOf, BatchResult::GetValue(Some(stored))) => {
+                if is_vector_value(stored) {
+                    codec.encode_simple("vector")
+                } else {
+                    codec.encode_simple("string")
+                }
+            }
             // ⭐ Phase H: HEXISTS — HGet 结果转 0/1
             (GetKind::HExists, BatchResult::GetValue(None)) => codec.encode_integer(0),
             (GetKind::HExists, BatchResult::GetValue(Some(_))) => codec.encode_integer(1),
@@ -1476,10 +1498,10 @@ pub(crate) fn handle_resp_shard_result(
     if let Some((start, end)) = conn.getrange_ctx.remove(&seq) {
         let bytes = match result {
             BatchResult::GetValue(None) => codec.encode_bulk(b""),
-            BatchResult::GetValue(Some(stored)) => {
-                let s = render(stored);
-                codec.encode_bulk(getrange_slice(s.as_ref(), start, end))
-            }
+            BatchResult::GetValue(Some(stored)) => match try_render(stored) {
+                Ok(s) => codec.encode_bulk(getrange_slice(s.as_ref(), start, end)),
+                Err(e) => codec.encode_error(e),
+            },
             BatchResult::Error(e) => codec.encode_error(e),
             _ => codec.encode_error("unexpected result"),
         };
@@ -1766,10 +1788,11 @@ pub(crate) fn handle_resp_shard_result(
         BatchResult::ProjRows(_) => codec.encode_error("unexpected join reply"),
         BatchResult::PutOk | BatchResult::MultiPutOk => codec.encode_ok(),
         BatchResult::GetValue(None) => codec.encode_nil(),
-        BatchResult::GetValue(Some(stored)) => {
+        BatchResult::GetValue(Some(stored)) => match try_render(stored) {
             // ⭐ N3: 按 tag 渲染 (RAW 借用零拷贝; 数值二进制 → 字符串)
-            codec.encode_bulk(&render(stored))
-        }
+            Ok(value) => codec.encode_bulk(&value),
+            Err(e) => codec.encode_error(e),
+        },
         BatchResult::DeleteExisted(existed) => codec.encode_integer(*existed as i64),
         BatchResult::Integer(n) => codec.encode_integer(*n),
         // INCRBYFLOAT: Redis 语义回 bulk string (非 integer)
@@ -1779,19 +1802,29 @@ pub(crate) fn handle_resp_shard_result(
         BatchResult::Values(vs) => {
             let raw = conn.values_raw.remove(&seq);
             let mut out = format!("*{}\r\n", vs.len()).into_bytes();
+            let mut render_error = None;
             for v in vs {
                 match v {
                     Some(stored) => {
                         if raw {
                             out.extend_from_slice(&codec.encode_bulk(stored));
                         } else {
-                            out.extend_from_slice(&codec.encode_bulk(&render(stored)));
+                            match try_render(stored) {
+                                Ok(value) => out.extend_from_slice(&codec.encode_bulk(&value)),
+                                Err(e) => {
+                                    render_error = Some(e);
+                                    break;
+                                }
+                            }
                         }
                     }
                     None => out.extend_from_slice(b"$-1\r\n"),
                 }
             }
-            out
+            match render_error {
+                Some(e) => codec.encode_error(e),
+                None => out,
+            }
         }
         // ⭐ Phase H: HGETALL/HKEYS/HVALS/HSCAN 按 pairs_kind 渲染
         BatchResult::Pairs(ps) => {

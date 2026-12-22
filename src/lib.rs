@@ -15,7 +15,7 @@ pub type EmbeddedResult<T> = Result<T, EmbeddedError>;
 
 /// ⭐ Phase Scan: 解释存储层 type tag 后的值类型.
 ///
-/// 内部存储格式为 `[tag u8][payload]`, 多种 tag 共存 (raw / i64 / f64 / f32 / str / doc);
+/// 内部存储格式为 `[tag u8][payload]`, 多种 tag 共存 (raw / i64 / f64 / f32 / str / doc / vec);
 /// 嵌入式 API 在 `list_typed` / `get_typed` 边界按 tag 解析为强类型 enum, 业务侧
 /// 拿到的是已解释的 Rust 原生值, 不必关心内部 tag 字节.
 ///
@@ -35,6 +35,8 @@ pub enum TypedValue {
     Str(Vec<u8>),
     /// 文档 (TAG_DOC, BSON/tuple 之类, payload 透传).
     Doc(Vec<u8>),
+    /// 完整 canonical vector payload (TAG_VEC, 不含外层 tag, 字节透传).
+    Vector(Vec<u8>),
     /// 未知 tag 或长度异常, 业务侧可用 `raw_bytes()` 自行解释.
     Unknown { tag: u8, raw_bytes: Vec<u8> },
 }
@@ -49,15 +51,15 @@ impl TypedValue {
             Self::Float32(_) => "float32",
             Self::Str(_) => "str",
             Self::Doc(_) => "doc",
+            Self::Vector(_) => "vector",
             Self::Unknown { .. } => "unknown",
         }
     }
 
-    /// 原始 stored bytes (含 type tag), 业务侧可重新解释.
+    /// 原始 payload bytes (`Unknown` 保留完整 stored bytes), 业务侧可重新解释.
     pub fn raw_bytes(&self) -> &[u8] {
         match self {
-            Self::Raw(v) | Self::Str(v) => v,
-            Self::Doc(v) => v,
+            Self::Raw(v) | Self::Str(v) | Self::Doc(v) | Self::Vector(v) => v,
             // 数值变体没有"原始 stored bytes"概念, 返回空 — 业务侧应优先用
             // 强类型 `as_i64()` / `as_f64()`; 真要看原值, 重新 `Table::get` 再走 `Unknown` 路径.
             Self::Int(_) | Self::Float(_) | Self::Float32(_) => &[],
@@ -86,6 +88,14 @@ impl TypedValue {
     pub fn as_bytes(&self) -> Option<&[u8]> {
         match self {
             Self::Raw(v) | Self::Str(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// 强类型 unwrap: 完整 canonical vector payload (不含外层 tag).
+    pub fn as_vector_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Vector(v) => Some(v),
             _ => None,
         }
     }
@@ -746,7 +756,7 @@ fn strip_tag(value: Vec<u8>) -> Vec<u8> {
 /// - 空 stored value (key 在并发路径被删, 扫到时已不在) → `Unknown { tag: 0, raw_bytes: vec![] }`
 /// - TAG_STR 但 payload 非 UTF-8 → `Unknown { tag, raw_bytes }` (而非 silent 强转, 让业务侧感知)
 fn decode_typed(stored: Vec<u8>) -> TypedValue {
-    use shard_manager::value_num::{TAG_DOC, TAG_F32, TAG_F64, TAG_I64, TAG_RAW, TAG_STR};
+    use shard_manager::value_num::{TAG_DOC, TAG_F32, TAG_F64, TAG_I64, TAG_RAW, TAG_STR, TAG_VEC};
     let Some((&tag, payload)) = stored.split_first() else {
         return TypedValue::Unknown {
             tag: 0,
@@ -769,6 +779,7 @@ fn decode_typed(stored: Vec<u8>) -> TypedValue {
         }
         TAG_STR if std::str::from_utf8(payload).is_ok() => TypedValue::Str(payload.to_vec()),
         TAG_DOC => TypedValue::Doc(payload.to_vec()),
+        TAG_VEC => TypedValue::Vector(payload.to_vec()),
         _ => TypedValue::Unknown {
             tag,
             raw_bytes: stored,
@@ -779,6 +790,58 @@ fn decode_typed(stored: Vec<u8>) -> TypedValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_value_vector_preserves_canonical_payload() {
+        use shard_manager::value_num::TAG_VEC;
+        let payload = b"NXV1\x01\x00\x08\x00";
+        let mut stored = vec![TAG_VEC];
+        stored.extend_from_slice(payload);
+        let typed = decode_typed(stored);
+        assert_eq!(typed, TypedValue::Vector(payload.to_vec()));
+        assert_eq!(typed.type_name(), "vector");
+        assert_eq!(typed.as_vector_bytes(), Some(payload.as_slice()));
+        assert_eq!(typed.raw_bytes(), payload.as_slice());
+        assert_eq!(typed.as_bytes(), None);
+        assert_eq!(typed.as_i64(), None);
+        assert_eq!(typed.as_f64(), None);
+    }
+
+    #[test]
+    fn typed_value_legacy_tags_unchanged() {
+        use shard_manager::value_num::{TAG_DOC, TAG_RAW, TAG_STR};
+        assert_eq!(
+            decode_typed(vec![TAG_RAW, b'x']),
+            TypedValue::Raw(b"x".to_vec())
+        );
+        assert_eq!(
+            decode_typed(shard_manager::value_num::encode_i64(-7)),
+            TypedValue::Int(-7)
+        );
+        assert_eq!(
+            decode_typed(shard_manager::value_num::encode_f64(1.25)),
+            TypedValue::Float(1.25)
+        );
+        assert_eq!(
+            decode_typed(shard_manager::value_num::encode_f32(2.5)),
+            TypedValue::Float32(2.5)
+        );
+        assert_eq!(
+            decode_typed(vec![TAG_STR, b'y']),
+            TypedValue::Str(b"y".to_vec())
+        );
+        assert_eq!(
+            decode_typed(vec![TAG_DOC, b'z']),
+            TypedValue::Doc(b"z".to_vec())
+        );
+        assert_eq!(
+            decode_typed(vec![0xAB, b'x']),
+            TypedValue::Unknown {
+                tag: 0xAB,
+                raw_bytes: vec![0xAB, b'x']
+            }
+        );
+    }
 
     #[test]
     fn io_backend_selection_maps_to_storage_backend() {
