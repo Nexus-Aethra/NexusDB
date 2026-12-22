@@ -36,6 +36,16 @@ adaptive_lb = true              # 新连接 least-loaded 分发
 [storage]
 block_root = "./data"
 num_shards = 6
+# 路由哈希算法: "fnv1a64" (默认, 自制固定算法) | "legacy-siphash13" (旧数据兼容).
+# 标准库 DefaultHasher 明确不保证跨版本稳定, 新数据一律用 fnv1a64.
+hash_algorithm = "fnv1a64"
+# 路由模式: "hash" (默认, 均匀分布) | "affinity" (同域共位).
+# affinity 让同一域前缀的 key 落在同一 shard, 是递归/图遍历负载的前提.
+# ⚠️ routing_domain_depth 必须选到能区分实体的那一段: 若 key 形如
+#    `person:{id}:attr`, depth=1 的域恒为 `person`, 所有实体会塌进同一 shard.
+routing = "hash"
+routing_domain_depth = 2
+routing_separator = 58         # ':' 的字节值
 io_backend = "io_uring"        # "stdfs" | "io_uring"
 chunk_cache_size = 16
 wal_mode = "periodic"          # WAL 档位: off (无) | periodic (每秒 fsync, 窗口 ~1s) | strict (回复前 fsync, 零丢失)

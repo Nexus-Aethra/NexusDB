@@ -64,7 +64,12 @@ pub(crate) fn push_task_grouped(
 /// 在这里第三份复制同一哈希, 任一处漂移都会让同一 key 的写入路由与读集验证 /
 /// 索引查询落到不同 shard (写成功却查不到).
 pub(crate) fn hash_route_key(db: &str, table: &str, key: &[u8], num_shards: usize) -> usize {
-    shard_manager::router::route_hash(db, table, key, num_shards)
+    // ⭐ 推理地基 P0: 走进程级生效路由, 而不是写死哈希.
+    //
+    // 服务端 (ShardManager) 与 worker 必须用**同一份**配置决定 shard, 否则
+    // 同一 key 的写与读会落到不同 shard ("写成功却查不到"). 未显式登记配置时
+    // route_active 等价于 route_hash —— 默认行为逐位不变.
+    shard_manager::router::route_active(db, table, key, num_shards)
 }
 
 /// 尝试把 `HGET table:pk field` 路由为 SQL 行点查。

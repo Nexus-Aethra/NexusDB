@@ -671,6 +671,10 @@ pub(crate) fn exec_task_op(
         crate::request::BatchOp::EstimateRowCount { ref db, ref table } => {
             crate::request::BatchResult::RowCount(e.estimate_row_count(db, table).unwrap_or(0))
         }
+        // ⭐ 推理地基 P1: 本 shard 提交代际 (只读, 不推进代际)
+        crate::request::BatchOp::CommitEpoch => {
+            crate::request::BatchResult::CommitEpochValue(e.commit_epoch().get())
+        }
         // ⭐ M3-4 (CBO): 索引列 distinct (worker 已算好 iid; 未统计=0)
         crate::request::BatchOp::EstimateDistinct {
             ref db,

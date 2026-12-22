@@ -184,6 +184,40 @@ fn main() {
     // 3.5 安全告警: 非回环监听 + 空口令
     warn_if_insecure_defaults(&cfg);
 
+    // 3.6 ⭐ 推理地基 P0: 登记进程级路由配置 (必须早于 ShardManager::open).
+    //
+    // 路由是 "哪一行在哪个 shard" 的唯一决定因素; 服务端与 worker 必须共用
+    // 同一份配置, 否则写与读会分叉. 未配置时为 hash —— 历史行为逐位不变.
+    {
+        let algorithm = shard_manager::HashAlgorithm::parse(&cfg.storage.hash_algorithm)
+            .expect("validated storage.hash_algorithm");
+        let policy = shard_manager::RoutingPolicy::parse(&cfg.storage.routing)
+            .expect("validated storage.routing");
+        let routing = shard_manager::RoutingConfig {
+            algorithm,
+            policy,
+            domain_depth: cfg.storage.routing_domain_depth,
+            separator: cfg.storage.routing_separator,
+        };
+        if let Err(e) = shard_manager::set_active_routing(routing) {
+            nlog::error!("main", "routing config rejected: {e}");
+            nlog::shutdown();
+            std::process::exit(1);
+        }
+        if policy != shard_manager::RoutingPolicy::Hash
+            || algorithm != shard_manager::HashAlgorithm::Fnv1a64
+        {
+            nlog::info!(
+                "main",
+                "routing = hash:{} policy:{} (domain_depth={}, separator={})",
+                algorithm.as_str(),
+                policy.as_str(),
+                routing.domain_depth,
+                routing.separator
+            );
+        }
+    }
+
     // 4. 启动 ShardManager
     let io_backend = cfg.storage.io_backend().expect("validated backend");
     // ⭐ 解耦 (Phase 3/T3): 全局共享 worker 池 — 多协议 server 共享同一批 worker,

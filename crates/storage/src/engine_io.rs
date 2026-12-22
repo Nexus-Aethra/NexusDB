@@ -135,6 +135,10 @@ impl StorageEngine {
                 pager: Default::default(),
             });
         }
+        // ⭐ 推理地基 P1: 物理写入成功 → 推进提交代际.
+        // 这是所有写入的汇聚点 (String / 复合结构 / SQL 行 / 索引行都经此),
+        // 因此在这里 +1 即可覆盖全部写入路径, 无需逐 op 埋点.
+        self.commit_epoch.advance();
         Ok(res.existed)
     }
 
@@ -289,6 +293,12 @@ impl StorageEngine {
                 .get_mut(&(db.to_string(), table.to_string()))
         {
             *c = c.saturating_sub(1);
+        }
+        // ⭐ 推理地基 P1: 删除也是视图变更 → 推进提交代际.
+        // 只有真正删掉行才算变更 (existed), 空删不推进 —— 否则重复 DEL 会让
+        // 推导反复判定"视图已变", 永远无法收敛.
+        if existed {
+            self.commit_epoch.advance();
         }
         Ok(existed)
     }

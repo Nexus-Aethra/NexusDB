@@ -18,6 +18,8 @@
 
 - [Segment data store + index B+Tree improvement plan](./plans/2026-12-18-segment-data-lcb-index.md) — Phase 1 in progress: handle table, append-only segments, WAL v2.
 - [Flexible memory manager plan](./plans/2026-12-18-flexible-memory-manager.md) — buddy root pool, Index/Data pools with reserves, dynamic growth and pressure sensing.
+- [Reasoning foundation plan](./plans/2026-12-22-reasoning-foundation.md) — P0/P1 groundwork done (FNV-1a 64 stable routing, domain affinity, route identity guard, commit epochs + cluster snapshots); P2–P4 roadmap for monotonic Datalog reasoning.
+- [Vector layout and compute provider plan](./plans/2026-12-22-vector-layout-provider.md) — canonical vector layout, layout adapters, internal ComputeBackend, external Provider C ABI, completion bridge, and phased CPU/GPU/NPU integration.
 - [Windows portability plan](./plans/2026-08-13-windows-portability.md) — P1 MVP
   (std::net blocking on Windows) shipped; P2 IOCP / RIO deferred.
 - [Windows IOCP runtime design](./plans/2026-08-13-windows-iocp.md) — full

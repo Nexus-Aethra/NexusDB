@@ -1748,6 +1748,8 @@ pub(crate) fn handle_resp_shard_result(
         BatchResult::TxnApplied(_) => codec.encode_error("unexpected txn reply"),
         // ⭐ M3-2: 行数估计只出现在 worker 内部 (JOIN 驱动选择), 门面拦截
         BatchResult::RowCount(_) => codec.encode_error("unexpected rowcount reply"),
+        // ⭐ 推理地基 P1: 代际查询只出现在 ShardManager 内部 (集群快照), 门面拦截
+        BatchResult::CommitEpochValue(_) => codec.encode_error("unexpected epoch reply"),
         // ⭐ M3-4: distinct 估计只出现在 worker 内部 (JOIN 索引选择)
         BatchResult::DistinctCounts(_) => codec.encode_error("unexpected distinct reply"),
         // ⭐ M3-5: min/max 估计只出现在 worker 内部 (JOIN 范围选择)

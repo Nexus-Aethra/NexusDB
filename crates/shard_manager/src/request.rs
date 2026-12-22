@@ -269,6 +269,9 @@ pub enum BatchOp {
         db: std::sync::Arc<str>,
         table: std::sync::Arc<str>,
     },
+    /// ⭐ 推理地基 P1: 读取本 shard 当前提交代际 (广播 op, 不走路由).
+    /// 返回 `CommitEpochValue`. 集群视图由 ShardManager 聚合为 `ClusterEpoch`.
+    CommitEpoch,
     /// ⭐ M3-4 (CBO): 索引列近似 distinct 基数 (worker 已算好 iid 列表; 免 shard 查 schema).
     /// 返回 DistinctCounts (与 iids 同序).
     EstimateDistinct {
@@ -880,6 +883,8 @@ impl BatchOp {
             ScanFilteredRows { db, table, .. } => (db.as_ref(), table.as_ref(), &[]),
             // ⭐ M3-2: 行数估计广播 op, 不走路由 (空 key)
             EstimateRowCount { db, table } => (db.as_ref(), table.as_ref(), &[]),
+            // ⭐ 推理地基 P1: 代际查询是广播 op, 不走路由
+            CommitEpoch => ("", "", &[]),
             // ⭐ M3-4: distinct 估计广播 op, 不走路由
             EstimateDistinct { db, table, .. } => (db.as_ref(), table.as_ref(), &[]),
             // ⭐ M3-5: min/max 估计广播 op, 不走路由
@@ -996,6 +1001,8 @@ impl BatchOp {
             ScanFilteredRows { .. } => None,
             // ⭐ M3-2: 行数估计无 key (不参与 RESP 冒号选表)
             EstimateRowCount { .. } => None,
+            // ⭐ 推理地基 P1: 代际查询无 key
+            CommitEpoch => None,
             // ⭐ M3-4: distinct 估计无 key
             EstimateDistinct { .. } => None,
             // ⭐ M3-5: min/max 估计无 key
@@ -1053,6 +1060,8 @@ pub enum BatchResult {
     Values(Vec<Option<Vec<u8>>>),
     /// ⭐ MultiPut 全部成功.
     MultiPutOk,
+    /// ⭐ 推理地基 P1: 单个 shard 的提交代际.
+    CommitEpochValue(u64),
     /// ⭐ 整数结果 (INCR 新值 / APPEND 新长度 / SETNX 0|1).
     Integer(i64),
     /// ⭐ 浮点结果 (INCRBYFLOAT 新值; worker 渲染为 bulk string).

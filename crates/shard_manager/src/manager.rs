@@ -14,7 +14,7 @@ use crate::coordinator::{TwoPhaseCoordinator, TxnOp};
 use crate::error::{ShardError, ShardResult};
 use crate::reply::{PendingReply, block_on_v2};
 use crate::request::{BatchOp, BatchResult, ShardId, ShardReply, ShardRequest, ShardResponse};
-use crate::router::{HashRouter, Router};
+use crate::router::{ConfigRouter, Router};
 use crate::shard_thread::shard_thread_main;
 
 /// 异步 2PC 阶段用的 future 集合: `Pin<Box<dyn Future<Output = ShardResponse> + Send>>`.
@@ -51,6 +51,51 @@ pub struct ShardManagerOptions {
 
 /// 扫描结果: (物理 key, value) 对的列表 —— 各 shard 归并后的全局结果.
 pub type ScanEntries = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// ⭐ 推理地基 P1: 集群级提交代际快照.
+///
+/// 逐 shard 记录代际, 用于判定「推理迭代期间集群视图是否变动」.
+/// `epochs == None` 表示采集失败 (某 shard 无响应) —— 调用方必须把它当作
+/// "视图不可信", 不能当作稳定.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterSnapshot {
+    /// 各 shard 的提交代际 (按 shard id 顺序); None = 采集失败.
+    pub epochs: Option<Vec<u64>>,
+}
+
+impl ClusterSnapshot {
+    /// 采集是否成功.
+    pub fn is_valid(&self) -> bool {
+        self.epochs.is_some()
+    }
+
+    /// 判定 `self` (迭代开始时取的) 到 `later` (迭代结束时取的) 之间视图是否稳定.
+    ///
+    /// 稳定 = 两侧都有效, 且**每个 shard** 的代际都未变.
+    /// 任一侧采集失败 → 视为不稳定 (不可信).
+    pub fn is_stable_until(&self, later: &ClusterSnapshot) -> bool {
+        match (&self.epochs, &later.epochs) {
+            (Some(a), Some(b)) if a.len() == b.len() => a == b,
+            _ => false,
+        }
+    }
+
+    /// 相对 `later` 发生了变动的 shard id 列表 (诊断用; 采集失败返回 None).
+    pub fn changed_shards(&self, later: &ClusterSnapshot) -> Option<Vec<usize>> {
+        let (a, b) = (self.epochs.as_ref()?, later.epochs.as_ref()?);
+        if a.len() != b.len() {
+            return None;
+        }
+        Some(
+            a.iter()
+                .zip(b.iter())
+                .enumerate()
+                .filter(|(_, (x, y))| x != y)
+                .map(|(i, _)| i)
+                .collect(),
+        )
+    }
+}
 
 impl ShardManagerOptions {
     /// 构造默认配置.
@@ -216,8 +261,22 @@ impl ShardManager {
         let num_shards = opts.num_shards;
         assert!(num_shards > 0, "num_shards must be > 0");
 
+        // ⭐ 推理地基 P0: 路由身份守卫.
+        //
+        // 路由是纯函数, 不落盘. 若数据目录已用另一套 (policy / domain_depth /
+        // num_shards) 写过数据, 换配置会让旧行留在原 shard 而新路由指向别处 ——
+        // 表现为"数据还在但查不到". 这里在拉起任何 shard 线程之前显式拒绝,
+        // 不静默降级.
+        let routing = crate::router::active_routing();
+        crate::route_guard::guard_route_identity(
+            &opts.block_root,
+            crate::route_guard::RouteIdentity::new(routing, num_shards),
+            opts.create_if_missing,
+        )
+        .map_err(|e| ShardError::StorageError(e.to_string()))?;
+
         // 共享路由表 (不可变, 多线程读 OK)
-        let router: Arc<dyn Router> = Arc::new(HashRouter::new(num_shards));
+        let router: Arc<dyn Router> = Arc::new(ConfigRouter::new(routing, num_shards));
 
         let mut shards = Vec::with_capacity(num_shards);
         let mut threads = Vec::with_capacity(num_shards);
@@ -755,6 +814,36 @@ impl ShardManager {
             }
         }
         results
+    }
+
+    // =================================================================
+    // ⭐ 推理地基 P1: 集群级稳定读视图
+    // =================================================================
+
+    /// 采集集群级提交代际快照.
+    ///
+    /// 广播 `CommitEpoch` 到每个 shard, 取各 shard 代际的**逐 shard 明细**与
+    /// 集群令牌. 推理在集群视图上迭代时:
+    /// 1. 开始前取一次 `ClusterSnapshot`
+    /// 2. 迭代结束后再取一次, 用 `ClusterSnapshot::covers` 判定是否稳定
+    ///
+    /// **为什么取逐 shard 明细而不是单个全局数**: 各 shard 代际独立推进,
+    /// 只记最大值无法判断"某个 shard 在迭代期间是否变过". 逐 shard 明细
+    /// 才能精确定位是哪一片数据变了.
+    pub fn cluster_snapshot(&self) -> ClusterSnapshot {
+        let results = self.broadcast_batch(BatchOp::CommitEpoch);
+        let mut epochs = Vec::with_capacity(results.len());
+        for r in results {
+            match r {
+                BatchResult::CommitEpochValue(v) => epochs.push(v),
+                // 任一 shard 失败都不能静默降级为"稳定" —— 那会让推理在
+                // 未知视图上产出不可复现的结论. 用 None 标记该片不可用.
+                _ => return ClusterSnapshot { epochs: None },
+            }
+        }
+        ClusterSnapshot {
+            epochs: Some(epochs),
+        }
     }
 
     /// Broadcast one batch operation to every shard and return results in
