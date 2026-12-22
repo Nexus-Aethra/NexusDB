@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 storage = { path = "../storage" }
+compute = { path = "../compute" }
 scheduler = { path = "../scheduler" }
 page = { path = "../page" }
 nlog = { path = "../logging" }

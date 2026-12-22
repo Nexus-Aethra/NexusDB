@@ -145,3 +145,49 @@ fn top_k_breaks_distance_ties_by_key_byte_order() {
         engine.close().await.unwrap();
     });
 }
+
+#[test]
+fn search_future_detects_writes_between_snapshot_and_poll() {
+    pollster::block_on(async {
+        let (tmp, mut engine) = open_engine().await;
+        let mut indices = VectorIndexManager::new(tmp.path().to_path_buf(), WalMode::Off);
+        indices
+            .put(
+                &mut engine,
+                "default",
+                "vectors",
+                "scope",
+                b"a",
+                &payload(&[1.0, 0.0]),
+            )
+            .unwrap();
+        indices
+            .put(
+                &mut engine,
+                "default",
+                "vectors",
+                "scope",
+                b"b",
+                &payload(&[0.0, 1.0]),
+            )
+            .unwrap();
+        let request = IndexSearchRequest::new("scope".into(), vec![1.0, 0.0], VectorMetric::L2, 2);
+        let future = indices.search_future(&mut engine, "default", "vectors", &request);
+        indices
+            .put(
+                &mut engine,
+                "default",
+                "vectors",
+                "scope",
+                b"c",
+                &payload(&[0.2, 0.3]),
+            )
+            .unwrap();
+        let result = future.await;
+        assert!(
+            matches!(result, Err(IndexError::Stale { .. })),
+            "snapshot created before concurrent write must report stale: {result:?}"
+        );
+        engine.close().await.unwrap();
+    });
+}

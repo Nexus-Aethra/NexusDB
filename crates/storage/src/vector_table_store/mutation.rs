@@ -75,10 +75,10 @@ impl StorageEngine {
         let tkey = Self::vector_key(db, table);
         self.seal_vector_table_if_needed(&tkey, key, payload)
             .await?;
-        let (vector_ref, epoch) = {
+        let (vector_ref, seq) = {
             let vector_table = self.vector_tables.get_mut(&tkey).expect("loaded above");
             let (vector_ref, _replaced) = vector_table.put(key, payload).map_err(map_table_op)?;
-            (vector_ref, vector_table.meta.epoch)
+            (vector_ref, vector_table.meta.wal_seq)
         };
         if let Some(wal) = self.wal.as_mut() {
             wal.append_vector_put(
@@ -88,7 +88,7 @@ impl StorageEngine {
                 payload,
                 vector_ref.vector_id,
                 Some(vector_ref.generation),
-                epoch,
+                seq,
             )
             .map_err(RegistryError::Io)?;
         }
@@ -143,17 +143,14 @@ impl StorageEngine {
             }
             self.load_vector_table_entry(db, table, entry).await?;
         }
-        let (deleted, epoch) = {
+        let (deleted, seq) = {
             let vector_table = self.vector_tables.get_mut(&tkey).expect("loaded above");
             let deleted = vector_table.delete(key);
-            if deleted.is_some() {
-                vector_table.meta.epoch = vector_table.meta.epoch.saturating_add(1);
-            }
-            (deleted, vector_table.meta.epoch)
+            (deleted, vector_table.meta.wal_seq)
         };
         if let Some(old) = deleted {
             if let Some(wal) = self.wal.as_mut() {
-                wal.append_vector_del(db, table, key, old.vector_id, old.generation, epoch)
+                wal.append_vector_del(db, table, key, old.vector_id, old.generation, seq)
                     .map_err(RegistryError::Io)?;
             }
             self.commit_epoch.advance();

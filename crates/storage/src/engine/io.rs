@@ -25,6 +25,7 @@ impl StorageEngine {
         self.sync_segment_backends()?;
         self.flush_vector_tables().await?;
         self.pager.flush().await?;
+        self.mark_vector_free_extents_durable();
         // ⭐ M3-1b: 统计随 flush 持久化 (重启后保留近似统计)
         self.save_stats();
         Ok(())
@@ -109,9 +110,12 @@ impl StorageEngine {
         if self.pager.meta_all_flushed()
             && !self.pager.has_dirty_nowchunks()
             && self.segments_clean()
-            && let Some(w) = self.wal.as_mut()
+            && self.vector_tables_checkpointed()
         {
-            w.drop_sealed();
+            self.mark_vector_free_extents_durable();
+            if let Some(w) = self.wal.as_mut() {
+                w.drop_sealed();
+            }
         }
     }
 

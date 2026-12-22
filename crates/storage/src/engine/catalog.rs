@@ -3,6 +3,24 @@ use crate::table_directory::{SUPPORTED_PAGE_SIZES, TableDirectory};
 
 use super::types::StorageEngine;
 
+/// Reject vector tables on ordinary KV/SQL segment paths with an explicit
+/// format error instead of attempting B-tree traversal over a VectorMeta root.
+pub(crate) fn ensure_segment_table_for_kv(
+    db: &str,
+    table: &str,
+    entry: &crate::table_directory::TableEntry,
+) -> Result<(), RegistryError> {
+    if matches!(
+        entry.table_format(),
+        Some(crate::table_directory::TableFormat::Vector { .. })
+    ) {
+        return Err(RegistryError::TableOp(format!(
+            "table {db}.{table} is a vector table; use vector commands"
+        )));
+    }
+    Ok(())
+}
+
 impl StorageEngine {
     /// 用 engine 内部的 Pager 构造一个新的 TableDirectory BTree.
     ///

@@ -9,7 +9,8 @@ use crate::wal::crc32;
 use super::error::VectorTableError;
 
 const META_BLOB_MAGIC: [u8; 4] = *b"NXBM";
-const META_BLOB_VERSION: u16 = 1;
+const META_BLOB_VERSION: u16 = 2;
+const META_BLOB_VERSION_V1: u16 = 1;
 
 /// Index family fixed when a vector table is created.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -81,6 +82,8 @@ pub struct VectorTableMeta {
     pub index_type: VectorIndexType,
     pub next_vector_id: u64,
     pub epoch: u64,
+    /// Highest WAL sequence already reflected in this persisted metadata.
+    pub wal_seq: u64,
     pub generation: u64,
     pub next_extent_id: u64,
     pub extents: Vec<ExtentDescriptor>,
@@ -100,6 +103,7 @@ impl VectorTableMeta {
             index_type,
             next_vector_id: 1,
             epoch: 0,
+            wal_seq: 0,
             generation: 0,
             next_extent_id: 1,
             extents: Vec::new(),
@@ -156,7 +160,7 @@ pub(crate) fn read_u64(bytes: &[u8], off: usize) -> Option<u64> {
 
 /// Serialize table metadata into the COW blob stored inline or in a block chain.
 pub fn encode_meta_blob(meta: &VectorTableMeta) -> Vec<u8> {
-    let mut out = Vec::with_capacity(80 + meta.extents.len() * 34);
+    let mut out = Vec::with_capacity(88 + meta.extents.len() * 34);
     out.extend_from_slice(&META_BLOB_MAGIC);
     out.extend_from_slice(&META_BLOB_VERSION.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
@@ -172,6 +176,7 @@ pub fn encode_meta_blob(meta: &VectorTableMeta) -> Vec<u8> {
     push_u64(&mut out, meta.epoch);
     push_u64(&mut out, meta.generation);
     push_u64(&mut out, meta.next_extent_id);
+    push_u64(&mut out, meta.wal_seq);
     push_u32(&mut out, meta.extents.len() as u32);
     push_u32(&mut out, meta.tombstones.len() as u32);
     push_u32(&mut out, meta.free_extents.len() as u32);
@@ -207,7 +212,7 @@ pub fn decode_meta_blob(bytes: &[u8]) -> Result<VectorTableMeta, VectorTableErro
         ));
     }
     let body = &bytes[..bytes.len() - 4];
-    if body.len() < 4 + 2 + 2 + 4 + 1 + 1 + 2 + 1 + 3 + 32 + 16 {
+    if body.len() < 4 + 2 + 2 + 4 + 1 + 1 + 2 + 1 + 3 + 32 {
         return Err(VectorTableError::Corrupt(
             "vector meta blob truncated".into(),
         ));
@@ -217,7 +222,8 @@ pub fn decode_meta_blob(bytes: &[u8]) -> Result<VectorTableMeta, VectorTableErro
             "vector meta blob magic mismatch".into(),
         ));
     }
-    if read_u16(body, 4) != Some(META_BLOB_VERSION) {
+    let version = read_u16(body, 4);
+    if version != Some(META_BLOB_VERSION) && version != Some(META_BLOB_VERSION_V1) {
         return Err(VectorTableError::Corrupt(
             "vector meta blob version mismatch".into(),
         ));
@@ -246,6 +252,14 @@ pub fn decode_meta_blob(bytes: &[u8]) -> Result<VectorTableMeta, VectorTableErro
     off += 8;
     let next_extent_id = read_u64(body, off).unwrap_or(0);
     off += 8;
+    let wal_seq = if version == Some(META_BLOB_VERSION) {
+        let value = read_u64(body, off)
+            .ok_or_else(|| VectorTableError::Corrupt("meta wal_seq truncated".into()))?;
+        off += 8;
+        value
+    } else {
+        0
+    };
     let extent_count = read_u32(body, off).unwrap_or(0) as usize;
     off += 4;
     let tombstone_count = read_u32(body, off).unwrap_or(0) as usize;
@@ -312,6 +326,7 @@ pub fn decode_meta_blob(bytes: &[u8]) -> Result<VectorTableMeta, VectorTableErro
         index_type,
         next_vector_id,
         epoch,
+        wal_seq,
         generation,
         next_extent_id,
         extents,

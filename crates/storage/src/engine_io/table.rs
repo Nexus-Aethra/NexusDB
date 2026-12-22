@@ -28,6 +28,7 @@ impl StorageEngine {
                 .await?
                 .ok_or_else(|| RegistryError::TableNotFound(db.to_string(), table.to_string()))?
         };
+        crate::engine::ensure_segment_table_for_kv(db, table, &entry)?;
         self.ensure_segment_backend(db)?;
         let Self {
             pager,
@@ -52,6 +53,7 @@ impl StorageEngine {
                 .await?
                 .ok_or_else(|| RegistryError::TableNotFound(db.to_string(), table.to_string()))?
         };
+        crate::engine::ensure_segment_table_for_kv(db, table, &entry)?;
         let encoded: Vec<Vec<u8>> = keys
             .iter()
             .map(|k| crate::keyspace::encode_string(k))
@@ -86,6 +88,7 @@ impl StorageEngine {
                 .await?
                 .ok_or_else(|| RegistryError::TableNotFound(db.to_string(), table.to_string()))?
         };
+        crate::engine::ensure_segment_table_for_kv(db, table, &entry)?;
         // ⭐ U2: MSET 覆盖异类旧值 — 逐 key purge 复合旧值 (与 SET 一致).
         for (k, _) in pairs {
             self.purge_composite_if_any(db, table, k).await?;

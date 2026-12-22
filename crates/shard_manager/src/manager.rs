@@ -263,4 +263,5 @@ mod lifecycle;
 mod runtime;
 mod task;
 
-pub(crate) use runtime::{FlushDone, FlushDoneSlot, block_on_io};
+#[allow(unused_imports)]
+pub(crate) use runtime::{BLOCK_ON_SPIN_ROUNDS, FlushDone, FlushDoneSlot, block_on_io};

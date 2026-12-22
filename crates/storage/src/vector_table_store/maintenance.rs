@@ -17,6 +17,20 @@ pub struct VectorCompactionSummary {
 }
 
 impl StorageEngine {
+    /// True when every loaded vector table has no uncheckpointed WAL state.
+    pub(crate) fn vector_tables_checkpointed(&self) -> bool {
+        self.vector_tables
+            .values()
+            .all(|table| table.active.is_empty() && !table.meta_dirty)
+    }
+
+    /// Mark vector free extents as durably released after a pager checkpoint.
+    pub(crate) fn mark_vector_free_extents_durable(&mut self) {
+        for table in self.vector_tables.values_mut() {
+            table.mark_free_extents_durable();
+        }
+    }
+
     /// Seal active buffers and publish metadata before the pager checkpoints.
     pub async fn flush_vector_tables(&mut self) -> std::io::Result<()> {
         let keys: Vec<(String, String)> = self.vector_tables.keys().cloned().collect();

@@ -45,6 +45,8 @@ pub struct VectorTable {
     pub meta_dirty: bool,
     pub incarnation: u64,
     pub block_dir: PathBuf,
+    /// Prefix of `meta.free_extents` that is covered by durable metadata.
+    durable_free_extent_count: usize,
 }
 
 impl VectorTable {
@@ -55,6 +57,7 @@ impl VectorTable {
         meta: VectorTableMeta,
         live: HashMap<Vec<u8>, LiveRecord>,
     ) -> Self {
+        let durable_free_extent_count = meta.free_extents.len();
         Self {
             root_vpid,
             page_size,
@@ -66,6 +69,7 @@ impl VectorTable {
             meta_dirty: false,
             incarnation: next_incarnation(),
             block_dir,
+            durable_free_extent_count,
         }
     }
 
@@ -79,6 +83,35 @@ impl VectorTable {
 
     pub fn remaining_capacity(&self) -> usize {
         VECTOR_EXTENT_CAPACITY.saturating_sub(self.active.len())
+    }
+
+    /// Mark all free extents in the current metadata as durably released.
+    ///
+    /// Callers must invoke this only after the pager checkpoint containing the
+    /// metadata that released these extents has actually completed.
+    pub fn mark_free_extents_durable(&mut self) {
+        self.durable_free_extent_count = self.meta.free_extents.len();
+    }
+
+    pub(crate) fn durable_free_extent_count(&self) -> usize {
+        self.durable_free_extent_count
+            .min(self.meta.free_extents.len())
+    }
+
+    pub(crate) fn consume_durable_free_extent(&mut self) -> Option<crate::extent::ExtentRef> {
+        if self.durable_free_extent_count() == 0 {
+            return None;
+        }
+        self.durable_free_extent_count -= 1;
+        Some(self.meta.free_extents.remove(0))
+    }
+
+    pub(crate) fn return_durable_free_extent(&mut self, extent: crate::extent::ExtentRef) {
+        self.meta.free_extents.insert(0, extent);
+        self.durable_free_extent_count = self
+            .durable_free_extent_count
+            .saturating_add(1)
+            .min(self.meta.free_extents.len());
     }
 
     pub fn record_len_for(&self, key: &[u8], payload: &[u8]) -> usize {
@@ -207,10 +240,11 @@ impl VectorTable {
                 }
             }
         };
+        self.append_record_inner(key, payload, vector_ref)?;
         if let Some(old) = &old {
             self.mark_location_dead(old);
         }
-        self.append_record_inner(key, payload, vector_ref)?;
+        self.meta.wal_seq = self.meta.wal_seq.saturating_add(1);
         Ok((vector_ref, old.is_some()))
     }
 
@@ -221,10 +255,23 @@ impl VectorTable {
         payload: &[u8],
         vector_ref: VectorRef,
     ) -> Result<(), VectorTableError> {
+        // A delete/tombstone for this incarnation wins over any older WAL put.
+        if self
+            .meta
+            .tombstones
+            .get(&vector_ref.vector_id)
+            .is_some_and(|&tombstone_gen| vector_ref.generation <= tombstone_gen)
+        {
+            return Ok(());
+        }
         let _view = self.validate_payload(payload)?;
         if let Some(old) = self.live.get(key).cloned() {
-            if old.vector_ref.generation >= vector_ref.generation {
-                return Ok(());
+            match old.vector_ref.vector_id.cmp(&vector_ref.vector_id) {
+                std::cmp::Ordering::Greater => return Ok(()),
+                std::cmp::Ordering::Equal if old.vector_ref.generation >= vector_ref.generation => {
+                    return Ok(());
+                }
+                _ => {}
             }
             self.mark_location_dead(&old);
         }
@@ -248,6 +295,7 @@ impl VectorTable {
             .and_modify(|generation| *generation = (*generation).max(old.vector_ref.generation))
             .or_insert(old.vector_ref.generation);
         self.meta.epoch = self.meta.epoch.saturating_add(1);
+        self.meta.wal_seq = self.meta.wal_seq.saturating_add(1);
         self.meta_dirty = true;
         Some(old.vector_ref)
     }

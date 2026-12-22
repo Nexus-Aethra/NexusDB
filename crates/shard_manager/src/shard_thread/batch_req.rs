@@ -33,11 +33,17 @@ pub(crate) fn handle_batch_request(
                     // ⭐ 推理地基 P1: 代际查询不涉及表, 跳过惰性建表
                     // (它的 locator 是空 db/table, ensure_table 必失败)
                     crate::request::BatchOp::CommitEpoch => Ok(()),
-                    crate::request::BatchOp::PutVec { db, table, .. }
-                    | crate::request::BatchOp::GetVec { db, table, .. }
+                    crate::request::BatchOp::PutVec { db, table, .. } => {
+                        block_on_io(e.ensure_vector_table_loaded(
+                            db,
+                            table,
+                            storage::vector_table::VectorIndexType::Flat,
+                        ))
+                    }
+                    crate::request::BatchOp::GetVec { db, table, .. }
                     | crate::request::BatchOp::VecSearch { db, table, .. }
                     | crate::request::BatchOp::DeleteVec { db, table, .. } => {
-                        block_on_io(e.ensure_vector_table_loaded(
+                        block_on_io(e.ensure_vector_table_loaded_read_only(
                             db,
                             table,
                             storage::vector_table::VectorIndexType::Flat,

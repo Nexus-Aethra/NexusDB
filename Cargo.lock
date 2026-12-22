@@ -484,6 +484,7 @@ dependencies = [
 name = "shard_manager"
 version = "0.0.0"
 dependencies = [
+ "compute",
  "crossbeam-queue",
  "libc",
  "nlog",

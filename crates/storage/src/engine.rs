@@ -31,5 +31,7 @@ mod types;
 mod tests;
 
 #[allow(unused_imports)]
+pub(crate) use catalog::ensure_segment_table_for_kv;
+#[allow(unused_imports)]
 pub(crate) use types::SchemaSlot;
 pub use types::{OpenOptions, PutPathTrace, StorageEngine, StorageError};

@@ -25,7 +25,7 @@ impl VectorTable {
             .next_extent_id
             .checked_add(1)
             .ok_or_else(|| VectorTableError::Corrupt("extent id overflow".into()))?;
-        let extent = match self.meta.free_extents.pop() {
+        let extent = match self.consume_durable_free_extent() {
             Some(free) if free.chunk_count >= EXTENT_CHUNK_COUNT => {
                 let mut extent = free;
                 extent.extent_id = extent_id;
@@ -34,7 +34,9 @@ impl VectorTable {
                 extent
             }
             Some(free) => {
-                self.meta.free_extents.push(free);
+                // A durable free extent that is too small stays at the front so
+                // its durability bookkeeping remains aligned; allocate fresh.
+                self.return_durable_free_extent(free);
                 let mut allocated = allocator.alloc(EXTENT_CHUNK_COUNT)?;
                 allocated.extent_id = extent_id;
                 allocated.generation = extent_id;

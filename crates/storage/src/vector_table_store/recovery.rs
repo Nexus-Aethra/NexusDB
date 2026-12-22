@@ -21,6 +21,12 @@ impl StorageEngine {
                 })?;
                 self.ensure_vector_table_loaded(&record.db, &record.table, VectorIndexType::Flat)
                     .await?;
+                if let Some(table) = self.vector_tables.get(&key)
+                    && record.seq != 0
+                    && record.seq <= table.meta.wal_seq
+                {
+                    return Ok(());
+                }
                 self.seal_vector_table_if_needed(&key, &record.pkey, payload)
                     .await?;
                 let vector_ref = VectorRef {
@@ -34,6 +40,10 @@ impl StorageEngine {
                 table
                     .apply_replay_put(&record.pkey, payload, vector_ref)
                     .map_err(map_table_op)?;
+                if record.seq > table.meta.wal_seq {
+                    table.meta.wal_seq = record.seq;
+                    table.meta_dirty = true;
+                }
             }
             WalRecordKind::VectorDelete => {
                 // A stale delete for a dropped/never-persisted table must not
@@ -59,6 +69,9 @@ impl StorageEngine {
                 }
                 let Self { vector_tables, .. } = self;
                 if let Some(table) = vector_tables.get_mut(&key) {
+                    if record.seq != 0 && record.seq <= table.meta.wal_seq {
+                        return Ok(());
+                    }
                     table.apply_replay_delete(
                         &record.pkey,
                         VectorRef {
@@ -66,6 +79,10 @@ impl StorageEngine {
                             generation: record.txn_id,
                         },
                     );
+                    if record.seq > table.meta.wal_seq {
+                        table.meta.wal_seq = record.seq;
+                        table.meta_dirty = true;
+                    }
                 }
             }
             _ => return Err(RegistryError::TableOp("not a vector WAL record".into())),
