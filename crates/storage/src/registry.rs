@@ -468,6 +468,7 @@ impl DbRegistry {
     /// MetaPage + 各 TableDirectory BTree 已经在 create_db / create_table 时走
     /// PageWriteBatch, 这里主要是触发 nowchunks → disk 落盘.
     pub async fn flush(&mut self, pager: &mut Pager) -> Result<(), RegistryError> {
+        self.persist_all_table_dir_roots(pager).await?;
         pager.flush().await?;
         Ok(())
     }

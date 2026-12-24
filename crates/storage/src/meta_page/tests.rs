@@ -50,6 +50,25 @@ fn update_db_root_preserves_page_size() {
 }
 
 #[test]
+fn flush_with_db_root_does_not_mutate_mirror() {
+    let mut meta = MetaPage::new_empty();
+    meta.add_db_with_page_size("app", 7, 4096).unwrap();
+    meta.add_db_with_page_size("other", 9, 8192).unwrap();
+
+    let page = meta.flush_with_db_root("app", 42).expect("override");
+    assert_eq!(
+        meta.get_db("app"),
+        Some(7),
+        "mirror must not move before the write succeeds"
+    );
+    let loaded = MetaPage::load(&page[..]).unwrap();
+    assert_eq!(loaded.get_db("app"), Some(42));
+    assert_eq!(loaded.get_db("other"), Some(9));
+    assert_eq!(loaded.get_db_entry("other").unwrap().page_size, 8192);
+    assert!(meta.flush_with_db_root("missing", 1).is_none());
+}
+
+#[test]
 fn remove_db_returns_true_when_existed() {
     let mut meta = MetaPage::new_empty();
     meta.add_db("default", 1).unwrap();

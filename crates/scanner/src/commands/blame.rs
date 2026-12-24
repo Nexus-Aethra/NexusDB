@@ -38,7 +38,27 @@ pub fn run<W: Write>(
             let meta_table_dir = read_meta_page(shard, &locate);
             if let Some(dbs) = meta_table_dir {
                 for (db, table_dir_vpid) in &dbs {
-                    let table_dir = read_table_dir(shard, &locate, *table_dir_vpid);
+                    let (table_dir, complete) = read_table_dir(shard, &locate, *table_dir_vpid);
+                    if !complete {
+                        match globals.output_mode() {
+                            crate::output::OutputMode::Human => {
+                                writeln!(
+                                    out,
+                                    "warning: table directory for db={db} is damaged or incomplete; blame may miss tables"
+                                )
+                                .ok();
+                            }
+                            crate::output::OutputMode::Json => {
+                                let obj = JsonObject::new()
+                                    .field("event", "blame_warning")
+                                    .field("shard", shard.id as u64)
+                                    .field("db", db.clone())
+                                    .field("vpid", *table_dir_vpid)
+                                    .field("reason", "table directory is damaged or incomplete; blame may miss tables");
+                                json_row(&mut out, &obj).ok();
+                            }
+                        }
+                    }
                     if let Some(tables) = table_dir {
                         for (table, root_vpid) in &tables {
                             let r =
@@ -160,12 +180,16 @@ fn read_meta_page(shard: &dir::ShardDir, locate: &Locate) -> Option<Vec<(String,
 }
 
 /// Walk a table directory btree (its root is an internal page once it splits).
-fn read_table_dir(shard: &dir::ShardDir, locate: &Locate, vpid: u64) -> Option<Vec<(String, u64)>> {
-    let (entries, _complete) = crate::commands::rescue::scan_table_dir(shard, locate, vpid);
-    Some(
-        entries
-            .into_iter()
-            .map(|entry| (entry.name, entry.root_vpid))
-            .collect(),
-    )
+/// Returns the decoded tables plus whether the whole directory was intact.
+fn read_table_dir(
+    shard: &dir::ShardDir,
+    locate: &Locate,
+    vpid: u64,
+) -> (Option<Vec<(String, u64)>>, bool) {
+    let (entries, complete) = crate::commands::rescue::scan_table_dir(shard, locate, vpid);
+    let tables = entries
+        .into_iter()
+        .map(|entry| (entry.name, entry.root_vpid))
+        .collect();
+    (Some(tables), complete)
 }

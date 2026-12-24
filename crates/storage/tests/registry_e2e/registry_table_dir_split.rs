@@ -62,3 +62,59 @@ fn table_directory_root_split_persists_across_reopen() {
         e2.close().await.expect("close 2");
     });
 }
+
+/// A failed MetaPage write must leave the recorded root unchanged (so the
+/// write-back stays retryable) and must not leave a half-created table behind.
+#[test]
+fn table_directory_root_write_failure_is_retryable() {
+    run_async(async move {
+        let (_tmp, opts) = setup();
+        let mut e = StorageEngine::open(opts.clone()).await.expect("open");
+        e.create_db_with_page_size("big", 4096)
+            .await
+            .expect("create db");
+        let meta_pid = e.meta().read(0).expect("meta vpid mapped");
+        // Tombstone META_VPID so only MetaPage writes fail; the directory can
+        // still split and every other page write succeeds.
+        e.meta().free_slot(0);
+
+        let mut created = Vec::new();
+        let mut failed_name = None;
+        for i in 0..600u32 {
+            let name = format!("t{i:04}");
+            match e.create_table("big", &name).await {
+                Ok(_) => created.push(name),
+                Err(_) => {
+                    failed_name = Some(name);
+                    break;
+                }
+            }
+        }
+        let failed = failed_name.expect("directory split must make the MetaPage write fail");
+        assert!(
+            !e.list_tables("big").expect("list").contains(&failed),
+            "failed create must be rolled back from the in-memory catalog"
+        );
+
+        // Restore META_VPID; the next catalog mutation retries the write-back.
+        e.meta().write(0, meta_pid);
+        e.create_table("big", "after_retry")
+            .await
+            .expect("retry create");
+        created.push("after_retry".to_string());
+        e.close().await.expect("close");
+
+        let mut e2 = StorageEngine::open(opts).await.expect("reopen");
+        let listed = e2.list_tables("big").expect("list after reopen");
+        assert_eq!(
+            listed.len(),
+            created.len(),
+            "every successful table must survive reopen"
+        );
+        for name in &created {
+            assert!(listed.contains(name), "table {name} missing after reopen");
+        }
+        assert!(!listed.contains(&failed), "failed table must stay absent");
+        e2.close().await.expect("close 2");
+    });
+}

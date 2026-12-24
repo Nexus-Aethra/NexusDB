@@ -361,6 +361,7 @@ pub(crate) fn scan_table_dir(
             _ => complete = false,
         }
     }
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
     (entries, complete)
 }
 

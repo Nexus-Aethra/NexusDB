@@ -24,6 +24,10 @@ impl StorageEngine {
     pub async fn flush(&mut self) -> io::Result<()> {
         self.sync_segment_backends()?;
         self.flush_vector_tables().await?;
+        self.registry
+            .persist_all_table_dir_roots(&mut self.pager)
+            .await
+            .map_err(|e| io::Error::other(e.to_string()))?;
         self.pager.flush().await?;
         self.mark_vector_free_extents_durable();
         // ⭐ M3-1b: 统计随 flush 持久化 (重启后保留近似统计)
@@ -39,6 +43,10 @@ impl StorageEngine {
         // 两步内部都保证 "chunk data 全部写完才刷 meta".
         self.sync_segment_backends()?;
         self.flush_vector_tables().await?;
+        self.registry
+            .persist_all_table_dir_roots(&mut self.pager)
+            .await
+            .map_err(|e| io::Error::other(e.to_string()))?;
         self.pager.flush().await?;
         self.pager.drive_write_queue().await?;
         // ⭐ M3-1b: 统计落盘 (close 直调 pager.flush 绕过 engine.flush, 需显式 save)
