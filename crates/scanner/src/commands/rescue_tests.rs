@@ -320,3 +320,51 @@ fn corrupt_later_leaf_item_keeps_recovered_entries() {
     );
     assert!(!tables.iter().any(|(_, t, _)| t == "bravo"));
 }
+
+#[test]
+fn corrupt_later_meta_item_keeps_recovered_dbs() {
+    let mut meta = meta_page(&[(b"app", 1), (b"study", 2)]);
+    // Locate item 2 ("study") and make its shared prefix longer than "app".
+    let mut off = META_ITEM_START;
+    let mut prev: Vec<u8> = Vec::new();
+    let mut target = 0usize;
+    let mut prev_len = 0usize;
+    for i in 0..3 {
+        let (item, n) = page::decode_item(&meta, off, page::ItemKind::Leaf).expect("item");
+        let full = item.full_key(&prev).expect("key");
+        if i == 2 {
+            target = off;
+            prev_len = prev.len();
+        }
+        prev = full;
+        off += n;
+    }
+    meta[target..target + 2].copy_from_slice(&((prev_len + 1) as u16).to_le_bytes());
+    page::page_set_checksum(&mut meta);
+
+    let pages = vec![(0, meta), (1, leaf_page(1, &[(b"alpha", 10)]))];
+    let (_tmp, shard, locate) = shard_with_pages(&pages);
+    let (tables, readable) = discover_tables_checked(&shard, &locate);
+    assert!(
+        !readable,
+        "corrupt MetaPage item must mark the catalog unreadable"
+    );
+    assert!(tables.contains(&("app".into(), "alpha".into(), 10)));
+    assert!(!tables.iter().any(|(db, _, _)| db == "study"));
+}
+
+#[test]
+fn sentinel_only_table_dir_is_readable() {
+    let mut leaf = page::leaf_new().to_vec();
+    let value = table_entry(10);
+    page::leaf_insert(&mut leaf, b"tmp", &value).expect("insert tmp");
+    assert!(page::leaf_delete(&mut leaf, b"tmp").expect("delete tmp"));
+    page::page_set_vpid(&mut leaf, 1);
+    page::page_set_checksum(&mut leaf);
+
+    let pages = vec![(0, meta_page(&[(b"app", 1)])), (1, leaf)];
+    let (_tmp, shard, locate) = shard_with_pages(&pages);
+    let (tables, readable) = discover_tables_checked(&shard, &locate);
+    assert!(readable, "sentinel-only TableDirectory must be readable");
+    assert!(tables.is_empty());
+}

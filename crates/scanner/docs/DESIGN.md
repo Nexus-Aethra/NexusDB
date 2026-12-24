@@ -394,7 +394,8 @@ still decode on a damaged page are recovered for rescue, but a readable catalog
 that maps `<root_vpid>` to a different table rejects an explicit scope; when it
 lists no owner at all the explicit scope is accepted with a warning on stderr.
 A damaged catalog never blocks an explicit scope, since rescue is exactly when
-the operator must name the table by hand.
+the operator must name the table by hand; conflicting or partial mappings are
+still reported on stderr, including auto-resolution from a partial catalog.
 
 The output file is a deterministic, sorted (jsonl / nsv) stream suitable
 for piping into a fresh NexusDB instance via any ingest tool we provide later.

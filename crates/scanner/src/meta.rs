@@ -38,7 +38,8 @@ pub struct DbEntry {
 #[derive(Debug)]
 pub struct Decoded<T> {
     pub entries: T,
-    /// Byte offset just past the last successfully decoded item.
+    /// Byte offset where decoding stopped. Meaningful when `error` is
+    /// `None`; with an error it points at (or just past) the failing item.
     pub end: usize,
     /// `None` when every item decoded cleanly.
     pub error: Option<String>,

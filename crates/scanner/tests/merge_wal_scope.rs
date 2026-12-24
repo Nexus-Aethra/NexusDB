@@ -238,6 +238,10 @@ fn merge_recovers_entries_from_damaged_table_dir_leaves() {
         code, 0,
         "decodable entries must still resolve the table: {stderr}"
     );
+    assert!(
+        stderr.contains("damaged catalog only partially maps root vpid 2 to app.kv"),
+        "partial catalog resolution warning expected: {stderr}"
+    );
     assert_eq!(summary_row(&stdout)["wal_puts"], 1, "WAL put must apply");
 
     let (rescue_out, _stderr, code) = run_scan(&fx.root, &["--json", "rescue"]);

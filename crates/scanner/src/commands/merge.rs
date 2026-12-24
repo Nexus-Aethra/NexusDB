@@ -392,6 +392,12 @@ fn resolve_wal_target(
     match matches.len() {
         1 => {
             let (db, table, _) = matches[0];
+            if !catalog_readable {
+                eprintln!(
+                    "warning: merge: damaged catalog only partially maps root vpid {tree_root} \
+                     to {db}.{table}; replaying WAL scoped to it as requested"
+                );
+            }
             Ok((db.clone(), table.clone()))
         }
         0 => Err(ScannerError::InvalidFlags(format!(
