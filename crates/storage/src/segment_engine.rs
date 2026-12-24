@@ -57,9 +57,8 @@ impl StorageEngine {
         table: &str,
         page_size: u16,
     ) -> Result<u64, RegistryError> {
-        let db_handle = self.registry.open_db(db)?;
-        db_handle
-            .create_table_segment(&mut self.pager, table, page_size)
+        self.registry
+            .create_table_segment(&mut self.pager, db, table, page_size)
             .await
     }
 

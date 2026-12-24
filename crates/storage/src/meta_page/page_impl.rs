@@ -139,13 +139,32 @@ impl MetaPage {
     ///
     /// ⭐ T12.14: 头部 [40..104] 写 resolver 序列化段.
     pub fn flush(&self) -> crate::page_pool::PageBuf {
+        self.flush_dbs(&self.dbs)
+    }
+
+    /// Build a MetaPage image with `name`'s table-directory root overridden.
+    ///
+    /// Does not mutate the in-memory mirror, so the caller can write the page
+    /// first and only commit `update_db_root` once the write succeeded (a
+    /// failed write stays retryable). Returns `None` when `name` is absent.
+    pub fn flush_with_db_root(
+        &self,
+        name: &str,
+        root_vpid: u64,
+    ) -> Option<crate::page_pool::PageBuf> {
+        let mut dbs = self.dbs.clone();
+        dbs.get_mut(name)?.root_vpid = root_vpid;
+        Some(self.flush_dbs(&dbs))
+    }
+
+    fn flush_dbs(&self, dbs: &BTreeMap<String, DbEntry>) -> crate::page_pool::PageBuf {
         let mut page = crate::page_pool::PageBuf::from_array(leaf_new_with_vpid(META_VPID));
         // 写 resolver 段 [PAGE_HEADER_SIZE..PAGE_HEADER_SIZE+RESOLVER_HEADER_SIZE]
         let resolver_bytes = self.resolver.serialize();
         page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + RESOLVER_HEADER_SIZE]
             .copy_from_slice(&resolver_bytes);
         // 按 key 顺序插 (BTreeMap 已排序, 保证确定性)
-        for (name, entry) in &self.dbs {
+        for (name, entry) in dbs {
             leaf_insert(&mut page, name.as_bytes(), &entry.encode())
                 .expect("MetaPage flush: leaf_insert failed (page full?)");
         }
@@ -186,6 +205,23 @@ impl MetaPage {
             .map_err(|e| MetaError::PageDecode(format!("resolver get_or_create: {:?}", e)))?;
         self.dbs.insert(name.to_string(), entry);
         Ok(())
+    }
+
+    /// Update the recorded table-directory root for an existing db while
+    /// keeping its immutable page size. Returns false when the db is absent.
+    ///
+    /// The directory is a btree: when its root leaf splits, the tree adopts a
+    /// new internal root that lives only in `DbHandle::table_dir` until it is
+    /// written back here. Without this write-back a reopen starts at the old
+    /// (now left-half) leaf and silently loses the right half of the tables.
+    pub fn update_db_root(&mut self, name: &str, root_vpid: u64) -> bool {
+        match self.dbs.get_mut(name) {
+            Some(entry) => {
+                entry.root_vpid = root_vpid;
+                true
+            }
+            None => false,
+        }
     }
 
     /// 删除一个 db. 返回 true 表示存在并删除, false 表示不存在.

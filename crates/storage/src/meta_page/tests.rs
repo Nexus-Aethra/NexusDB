@@ -34,6 +34,41 @@ fn add_duplicate_db_errors() {
 }
 
 #[test]
+fn update_db_root_preserves_page_size() {
+    let mut meta = MetaPage::new_empty();
+    meta.add_db_with_page_size("app", 7, 4096).unwrap();
+    assert!(meta.update_db_root("app", 42));
+    let entry = meta.get_db_entry("app").unwrap();
+    assert_eq!(entry.root_vpid, 42);
+    assert_eq!(entry.page_size, 4096);
+    assert!(!meta.update_db_root("missing", 1));
+
+    let page = meta.flush();
+    let loaded = MetaPage::load(&page[..]).unwrap();
+    assert_eq!(loaded.get_db("app"), Some(42));
+    assert_eq!(loaded.get_db_entry("app").unwrap().page_size, 4096);
+}
+
+#[test]
+fn flush_with_db_root_does_not_mutate_mirror() {
+    let mut meta = MetaPage::new_empty();
+    meta.add_db_with_page_size("app", 7, 4096).unwrap();
+    meta.add_db_with_page_size("other", 9, 8192).unwrap();
+
+    let page = meta.flush_with_db_root("app", 42).expect("override");
+    assert_eq!(
+        meta.get_db("app"),
+        Some(7),
+        "mirror must not move before the write succeeds"
+    );
+    let loaded = MetaPage::load(&page[..]).unwrap();
+    assert_eq!(loaded.get_db("app"), Some(42));
+    assert_eq!(loaded.get_db("other"), Some(9));
+    assert_eq!(loaded.get_db_entry("other").unwrap().page_size, 8192);
+    assert!(meta.flush_with_db_root("missing", 1).is_none());
+}
+
+#[test]
 fn remove_db_returns_true_when_existed() {
     let mut meta = MetaPage::new_empty();
     meta.add_db("default", 1).unwrap();

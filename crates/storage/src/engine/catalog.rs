@@ -162,10 +162,10 @@ impl StorageEngine {
                 "table page_size {page_size} does not match db {db} page_size {db_page_size}"
             )));
         }
-        let db_handle = self.registry.open_db(db)?;
         self.commit_epoch.advance();
-        let root = db_handle
-            .create_table_segment(&mut self.pager, table, page_size)
+        let root = self
+            .registry
+            .create_table_segment(&mut self.pager, db, table, page_size)
             .await?;
         Ok(root)
     }

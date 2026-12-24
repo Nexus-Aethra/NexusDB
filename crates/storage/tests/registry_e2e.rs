@@ -28,3 +28,6 @@ mod registry_persistence;
 
 #[path = "registry_e2e/registry_errors_and_handle.rs"]
 mod registry_errors_and_handle;
+
+#[path = "registry_e2e/registry_table_dir_split.rs"]
+mod registry_table_dir_split;
