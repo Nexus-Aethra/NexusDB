@@ -102,16 +102,11 @@ pub(crate) fn shard_thread_main(
     }
     let mut pending_vector_searches: Vec<PendingVectorSearch> = Vec::new();
     let mut blocked_vector_tasks: HashMap<u64, VecDeque<(u64, ShardTask)>> = HashMap::new();
-    let mut last_vector_wal_sync = std::time::Instant::now();
     let mut last_vector_checkpoint = std::time::Instant::now();
     let mut last_vector_compact = std::time::Instant::now();
 
     // ⭐ 异步落盘完成槽
     let flush_done: FlushDoneSlot = Rc::new(RefCell::new(Vec::new()));
-    // Experiment switch. Read once per shard so the normal hot path pays only
-    // one branch. The batch path is opt-in (`NEXUS_PUT_BATCH=1`) until a
-    // representative workload demonstrates a net gain.
-    let put_batching = std::env::var("NEXUS_PUT_BATCH").ok().as_deref() == Some("1");
 
     // ⭐ 主循环: 同时 poll 两个 inbox (ShardRequest + ShardTask)
     //
@@ -228,6 +223,13 @@ pub(crate) fn shard_thread_main(
                 }
                 // timeout 醒来无数据: 驱动异步落盘 + 周期刷盘后继续睡
                 drive_async_flush(&engine, &rt, &flush_done, 256, usize::MAX, true);
+                maybe_checkpoint_vectors(
+                    &engine,
+                    &mut vector_indices,
+                    &flush_done,
+                    &mut last_vector_checkpoint,
+                    shard_id,
+                );
                 let released = drain_pending_vector_searches(
                     &mut pending_vector_searches,
                     &reply_bus_set,
@@ -246,7 +248,8 @@ pub(crate) fn shard_thread_main(
         // this fact through the round: by the time the maintenance decision
         // below runs, the inbox may already look empty even though servicing
         // it just consumed a full turn.
-        let served_foreground = !tasks.is_empty();
+        let served_foreground =
+            !tasks.is_empty() || !batch.is_empty() || !deferred_requests.is_empty();
         let mut served_task_count = 0usize;
 
         rt.clone().drive_until_idle(0);
@@ -262,18 +265,6 @@ pub(crate) fn shard_thread_main(
             tasks = combined;
         }
 
-        if last_vector_wal_sync.elapsed() >= std::time::Duration::from_secs(1) {
-            if let Err(err) = vector_indices.sync_wal() {
-                nlog::error!("shard", "vector WAL sync failed: {err}");
-            }
-            last_vector_wal_sync = std::time::Instant::now();
-        }
-        if last_vector_checkpoint.elapsed() >= std::time::Duration::from_secs(30) {
-            if let Err(err) = vector_indices.checkpoint() {
-                nlog::error!("shard", "vector WAL checkpoint failed: {err}");
-            }
-            last_vector_checkpoint = std::time::Instant::now();
-        }
         if last_vector_compact.elapsed() >= std::time::Duration::from_secs(30) {
             let mut e_borrow = engine.borrow_mut();
             if let Some(e) = e_borrow.as_mut()
@@ -285,6 +276,7 @@ pub(crate) fn shard_thread_main(
         }
 
         let mut should_shutdown = false;
+        let mut deferred_wal_replies: Vec<DeferredWalReply> = Vec::new();
         // deferred requests 序号最老 → 排在本轮新 drain 的请求之前 (保持全序)
         let batch: Vec<(u64, crate::request::ShardRequest)> =
             deferred_requests.drain(..).chain(batch).collect();
@@ -299,12 +291,7 @@ pub(crate) fn shard_thread_main(
                     drain_async_flush(&engine, &rt, &flush_done);
                     let mut e_borrow = engine.borrow_mut();
                     if let Some(e) = e_borrow.as_mut() {
-                        let r = match block_on_io(e.flush()) {
-                            Ok(()) => vector_indices
-                                .flush()
-                                .map_err(|error| std::io::Error::other(error.to_string())),
-                            Err(error) => Err(error),
-                        };
+                        let r = block_on_io(e.flush());
                         let _ = reply.send(match r {
                             Ok(()) => Ok(ShardReply::FlushOk),
                             Err(err) => Err(ShardErrorKind::from_storage_display(&err)),
@@ -326,10 +313,17 @@ pub(crate) fn shard_thread_main(
                     );
                 }
                 req => {
-                    handle_request_blocking(&engine, req, shard_id, &reply_sink);
+                    handle_request_blocking(
+                        &engine,
+                        req,
+                        shard_id,
+                        &reply_sink,
+                        &mut deferred_wal_replies,
+                    );
                 }
             }
         }
+        flush_deferred_wal_replies(&engine, &mut deferred_wal_replies, shard_id, &reply_sink);
         // ⭐ 退出完整性: break 后置到 tasks 处理之后 — Shutdown 同轮 drain 到的
         // tasks 先执行并回复, 不静默丢弃 (break 在下方 tasks 块之后).
 
@@ -346,7 +340,6 @@ pub(crate) fn shard_thread_main(
                 &reply_bus_set,
                 &mut deferred_tasks,
                 tasks,
-                put_batching,
                 &turn_budget,
                 should_shutdown,
             );
@@ -402,6 +395,15 @@ pub(crate) fn shard_thread_main(
             max_data_admission,
             allow_compact,
         );
+        if !served_foreground && !backlog_after {
+            maybe_checkpoint_vectors(
+                &engine,
+                &mut vector_indices,
+                &flush_done,
+                &mut last_vector_checkpoint,
+                shard_id,
+            );
+        }
     }
 
     // ⭐ 退出完整性: 先排空异步落盘 backlog, 再 final close (flush 契约).
@@ -431,4 +433,43 @@ pub(crate) fn shard_thread_main(
             crate::PROBE.dump_all()
         );
     }
+}
+
+fn maybe_checkpoint_vectors(
+    engine: &std::rc::Rc<std::cell::RefCell<Option<StorageEngine>>>,
+    vector_indices: &mut VectorIndexManager,
+    flush_done: &FlushDoneSlot,
+    last_vector_checkpoint: &mut std::time::Instant,
+    shard_id: usize,
+) {
+    let interval = std::time::Duration::from_secs(30);
+    let retry = std::time::Duration::from_secs(2);
+    if last_vector_checkpoint.elapsed() < interval || !flush_done.borrow().is_empty() {
+        return;
+    }
+    let mut completed = false;
+    {
+        let mut e_borrow = engine.borrow_mut();
+        if let Some(e) = e_borrow.as_mut() {
+            match vector_indices.checkpoint_with_engine(e) {
+                Ok(true) => {
+                    nlog::debug!("shard", "shard-{shard_id} vector checkpoint completed");
+                    completed = true;
+                }
+                Ok(false) => {}
+                Err(err) => nlog::error!("shard", "vector WAL checkpoint failed: {err}"),
+            }
+        }
+    }
+    // A skipped or failed checkpoint must not push the next attempt out by a
+    // full interval: retry shortly so vector metadata and sealed WAL do not
+    // pile up until the retention cap triggers a full flush.
+    *last_vector_checkpoint = if completed {
+        std::time::Instant::now()
+    } else {
+        std::time::Instant::now()
+            .checked_sub(interval)
+            .map(|base| base + retry)
+            .unwrap_or_else(std::time::Instant::now)
+    };
 }

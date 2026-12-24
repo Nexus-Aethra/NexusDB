@@ -5,8 +5,6 @@
 //! ## Feature flags
 //! - `scheduler-trace`: 启用内部 trace 日志. 默认关闭, 零开销.
 
-#![allow(dead_code)]
-
 mod await_predicate;
 mod park;
 mod pool;

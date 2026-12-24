@@ -200,10 +200,6 @@ pub(crate) fn set_current_scheduler_via_rc(s: std::rc::Rc<std::cell::RefCell<Sch
     CURRENT.with(|c| *c.borrow_mut() = Some(s));
 }
 
-pub(crate) fn clear_current_scheduler() {
-    CURRENT.with(|c| *c.borrow_mut() = None);
-}
-
 /// io_ops / spawn 用: 通过 thread-local 拿 &mut Scheduler.
 /// 闭包返回后 borrow 立即释放, 不会跨 await 持有.
 ///

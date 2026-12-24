@@ -6,7 +6,6 @@
 
 mod compact_finish;
 mod compact_start;
-mod env;
 mod flush;
 mod gc;
 mod meta;

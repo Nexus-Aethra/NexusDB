@@ -22,9 +22,6 @@ use crate::shard_thread::shard_thread_main;
 /// 提取出来避免 `complex_type` clippy 警告, 让 `commit_futs` / `abort_futs` 等变量类型更清晰.
 pub(crate) type BoxedShardFuture = Pin<Box<dyn Future<Output = ShardResponse> + Send>>;
 
-/// `(shard_id, future)` 对: 用于 abort 阶段需要回填 shard_id.
-pub(crate) type ShardFutEntry = (usize, BoxedShardFuture);
-
 /// ShardManager 配置.
 #[derive(Debug, Clone)]
 pub struct ShardManagerOptions {

@@ -167,6 +167,7 @@ fn wal_replay_error_retains_segments_for_retry() {
         wal.flush_and_sync().await.unwrap();
         drop(wal);
         let segment = WalWriter::existing_segments(&root, 0)
+            .unwrap()
             .pop()
             .expect("wal segment");
 
@@ -197,7 +198,9 @@ fn wal_off_no_files() {
         e.close().await.unwrap();
     });
     assert!(
-        storage::wal::WalWriter::existing_segments(tmp.path(), 0).is_empty(),
+        storage::wal::WalWriter::existing_segments(tmp.path(), 0)
+            .unwrap()
+            .is_empty(),
         "off 档不产生 WAL 文件"
     );
 }
@@ -217,7 +220,9 @@ fn wal_clean_close_leaves_no_segments() {
         e.close().await.unwrap();
     });
     assert!(
-        storage::wal::WalWriter::existing_segments(tmp.path(), 0).is_empty(),
+        storage::wal::WalWriter::existing_segments(tmp.path(), 0)
+            .unwrap()
+            .is_empty(),
         "正常关闭后段应全部清除"
     );
 }

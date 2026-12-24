@@ -98,8 +98,6 @@ pub struct Probe {
     pub block_on_io_ns: Histogram,
     /// ShardTask 从开始执行到生成结果的总耗时（含 ensure_table 与 storage op）。
     pub task_exec_ns: Histogram,
-    /// 连续 Put 微批的端到端执行耗时；用于辨别真正应分段的批任务。
-    pub put_run_exec_ns: Histogram,
     pub put_open_table_ns: Histogram,
     pub put_btree_ns: Histogram,
     pub put_wal_ns: Histogram,
@@ -146,7 +144,6 @@ impl Probe {
             sync_write_coroutine_ns: Histogram::new(),
             block_on_io_ns: Histogram::new(),
             task_exec_ns: Histogram::new(),
-            put_run_exec_ns: Histogram::new(),
             put_open_table_ns: Histogram::new(),
             put_btree_ns: Histogram::new(),
             put_wal_ns: Histogram::new(),
@@ -196,7 +193,6 @@ impl Probe {
         );
         s.push_str(&self.block_on_io_ns.dump("block_on_io_ns"));
         s.push_str(&self.task_exec_ns.dump("shard_task_exec_ns"));
-        s.push_str(&self.put_run_exec_ns.dump("shard_put_run_exec_ns"));
         s.push_str(&self.put_open_table_ns.dump("put_open_table_ns"));
         s.push_str(&self.put_btree_ns.dump("put_btree_ns"));
         s.push_str(&self.put_wal_ns.dump("put_wal_ns"));

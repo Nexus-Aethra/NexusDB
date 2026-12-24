@@ -30,7 +30,5 @@ mod types;
 #[cfg(test)]
 mod tests;
 
-pub use driver::{
-    recover, recover_for_shard, recover_for_shard_with_log, recover_with_log, shard_dir_path,
-};
+pub use driver::{recover, recover_for_shard, shard_dir_path};
 pub use types::RecoveredState;

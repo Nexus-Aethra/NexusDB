@@ -146,9 +146,6 @@ mod worker_epoll;
 pub(crate) use worker_epoll::{
     encode_pairs, process_binary_input, process_resp_input, worker_main_epoll,
 };
-/// ⭐ 协程化 2026-08: 协程 worker (每连接一协程 + io_uring, 替代 epoll).
-mod worker_coro;
-pub(crate) use worker_coro::worker_main_coro;
 /// WorkerManager: 动态 worker 生命周期、目录、指标与自适应扩缩容.
 mod manager;
 pub(crate) use manager::spawn_worker_config;
@@ -156,7 +153,7 @@ pub use manager::{
     WorkerManager, WorkerManagerMetrics, WorkerScaleConfig, WorkerSnapshot, WorkerState,
     WorkerStats,
 };
-/// ⭐ 审计 P3-3: 协议分派公共层 (epoll worker 与协程 worker 共用, 消除双份 match).
+/// ⭐ 审计 P3-3: 协议分派公共层.
 mod dispatch;
 pub(crate) use dispatch::{ConnDispatch, dispatch_conn_input, dispatch_conn_reply};
 /// ⭐ 审计 P3-5/6: 结构化 SQL 错误码 (替代按消息文本猜 errno/SQLSTATE/status).
@@ -217,7 +214,6 @@ pub struct WorkerPool {
 impl WorkerPool {
     pub fn start(configs: Vec<WorkerConfig>) -> std::io::Result<Self> {
         let mut handles = Vec::with_capacity(configs.len());
-        // 协程化开关在 manager::spawn_worker_config 里统一处理.
         for cfg in configs {
             let wid = cfg.worker_id;
             let join = spawn_worker_config(wid, cfg)?;

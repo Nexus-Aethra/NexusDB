@@ -1,7 +1,6 @@
 //! NexusDB 的编译期平台能力边界。
 //!
-//! feature 表示可选实现能力，`cfg(target_os)` 才决定当前二进制实际运行在哪个平台。
-//! 因而不允许以 `--features windows-iocp` 把 Linux 二进制伪装成 Windows 后端。
+//! 运行平台完全由 `cfg(target_os)` 在编译期决定，不提供伪装后端的 Cargo feature。
 
 /// 当前目标平台。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -156,15 +156,6 @@ impl PagerIo {
         }
     }
 
-    /// ⭐ meta log: 追加写 + fsync. **不走 fd 缓存** — 段文件会被合并删除,
-    /// 缓存 fd 会指向已删除 inode (写入"进空洞") 且长期运行泄漏 fd.
-    pub async fn write_log_append(&self, path: &Path, off: u64, data: &[u8]) -> io::Result<()> {
-        match self {
-            PagerIo::StdFs(b) => b.write_chunks_file_batch(path, &[(off, data)]).await,
-            PagerIo::IoUring(b) => b.write_plain_file_once(path, off, data).await,
-        }
-    }
-
     /// ⭐ G2: 同 chunk 的 N 个 runtime-sized page 批量写 + 单次 fsync.
     ///
     /// compact 死槽填充专用: 只写 dst chunk 的死页槽位, 活页不动 —

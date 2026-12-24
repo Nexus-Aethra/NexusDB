@@ -93,7 +93,9 @@ fn ensure_extent_file(path: &Path) -> io::Result<File> {
     Ok(f)
 }
 
-/// Write a complete extent, padding the tail of the run with zeros.
+/// Write an extent's used bytes (header + payload) without zero-padding the
+/// unused tail of the run. Decoders honor the header data length, so stale
+/// bytes from a reused run beyond that length are ignored.
 pub fn write_extent_sync(block_dir: &Path, extent: &ExtentRef, bytes: &[u8]) -> io::Result<()> {
     let expected = extent.byte_len();
     if bytes.len() > expected {
@@ -104,9 +106,7 @@ pub fn write_extent_sync(block_dir: &Path, extent: &ExtentRef, bytes: &[u8]) -> 
     }
     let path = extent_file_path(block_dir, extent.file_id);
     let file = ensure_extent_file(&path)?;
-    let mut padded = vec![0u8; expected];
-    padded[..bytes.len()].copy_from_slice(bytes);
-    file.write_all_at(&padded, extent_file_offset(extent))?;
+    file.write_all_at(bytes, extent_file_offset(extent))?;
     file.sync_data()?;
     Ok(())
 }

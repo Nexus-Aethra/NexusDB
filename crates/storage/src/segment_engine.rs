@@ -235,9 +235,10 @@ impl StorageEngine {
     /// recycled the same data_id.
     pub(crate) async fn checkpoint_wal_before_handle_reuse(&mut self) -> Result<(), RegistryError> {
         self.wal_barrier().await.map_err(RegistryError::Io)?;
-        self.wal_seal();
+        self.wal_seal().map_err(RegistryError::Io)?;
         self.flush().await.map_err(RegistryError::Io)?;
-        self.wal_drop_sealed_if_meta_flushed();
+        self.wal_drop_sealed_if_meta_flushed()
+            .map_err(RegistryError::Io)?;
         if self.wal.as_ref().is_some_and(|w| w.sealed_bytes() != 0) {
             return Err(RegistryError::TableOp(
                 "cannot recycle segment handles while WAL checkpoint is pending".into(),

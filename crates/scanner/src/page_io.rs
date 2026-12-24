@@ -5,11 +5,6 @@
 //!
 //! This module deliberately uses `std::fs::File::read` (no mmap, no
 //! io_uring). The scanner is not a hot path; portability and simplicity win.
-//!
-//! When the `--features mmap` Cargo feature is enabled, a faster zero-copy
-//! path becomes available via [`read_page_mmap`]; it is *not* the default
-//! and is gated behind the feature so that the default build pulls in only
-//! `std::fs`.
 // PR1 calls `read_page` only; `read_page_strict` lands alongside `--strict`
 // in PR2.
 #[allow(dead_code)]

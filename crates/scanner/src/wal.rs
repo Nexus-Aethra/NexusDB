@@ -1,50 +1,79 @@
-//! WAL segment decode (read-only).
+//! Read-only decoder for current NexusDB WAL segments (v2 and v3).
 //!
-//! A NexusDB WAL segment is a bare concatenation of records — no file header,
-//! no magic number, no frame header. The format is:
-//!
-//! ```text
-//! [payload_len: u32 LE][crc32: u32 LE][payload]
-//! ```
-//!
-//! Where `payload` is:
-//!
-//! ```text
-//! [op: u8][db_len: u16 LE][db bytes][tbl_len: u16 LE][tbl bytes]
-//! [key_len: u32 LE][key bytes][val_len: u32 LE][val bytes]
-//! ```
-//!
-//! - `op` = 1 (PUT) or 2 (DELETE)
-//! - CRC32 is IEEE polynomial (0xEDB88320), init = 0xFFFF_FFFF, final XOR = 0xFFFF_FFFF
-//! - Torn writes: if `payload_len` extends beyond available data, or CRC fails,
-//!   decoding stops at that point. All records before the first corrupted record
-//!   are guaranteed valid.
-//!
-//! Cross-platform: all integer decoding is explicit LE. No `unsafe`. No OS
-//! dependencies.
+//! v3 segment layout (see docs/WAL.md): 32-byte header, framed records
+//! `[u32 len][u32 crc][payload]`, 32-byte footer. v2 segments have only the
+//! framed records. Corrupt/truncated tails are reported, not silently skipped.
 
 use std::io::Read;
 use std::path::Path;
 
-use crate::dir::ShardDir;
+const V3_MAGIC: [u8; 8] = *b"NXWAL\0\0\0";
+const FOOTER_MAGIC: [u8; 8] = *b"NXEOF\0\0\0";
+const HEADER_LEN: usize = 32;
+const FOOTER_LEN: usize = 32;
+const V3_VERSION: u16 = 3;
+const FOOTER_FLAG_HAS_TXN: u32 = 1;
+const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
+
+/// Logical operation carried by one decoded record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalRecordKind {
+    SegmentPut,
+    SegmentDelete,
+    TxnCommit,
+    VectorPut,
+    VectorDelete,
+}
 
 /// A single decoded WAL record.
 #[derive(Debug, PartialEq, Eq)]
 pub struct WalRecord {
+    pub kind: WalRecordKind,
+    /// Monotonic LSN from v3; 0 for legacy v2 records.
+    pub lsn: u64,
     pub db: String,
     pub table: String,
     pub pkey: Vec<u8>,
-    /// `Some(value)` = PUT, `None` = DELETE.
+    /// `Some(value)` for put kinds, `None` for delete/txn kinds.
     pub value: Option<Vec<u8>>,
+    pub data_id: u64,
+    pub txn_id: u64,
+    pub seq: u64,
 }
 
-const OP_PUT: u8 = 1;
-const OP_DEL: u8 = 2;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegmentFormat {
+    V2,
+    V3,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegmentEnd {
+    CleanEof,
+    Complete {
+        record_count: u64,
+        max_lsn: u64,
+        has_txn_records: bool,
+    },
+    TornTail {
+        offset: usize,
+    },
+    Corrupt {
+        offset: usize,
+        reason: &'static str,
+    },
+}
+
+#[derive(Debug)]
+pub struct SegmentScan {
+    pub format: SegmentFormat,
+    pub shard_id: Option<u32>,
+    pub segment_seq: Option<u64>,
+    pub records: Vec<WalRecord>,
+    pub end: SegmentEnd,
+}
 
 /// CRC32 (IEEE) with a 256-entry lookup table.
-///
-/// Matches the engine's implementation exactly (polynomial 0xEDB88320,
-/// init 0xFFFF_FFFF, final XOR 0xFFFF_FFFF).
 pub fn crc32(data: &[u8]) -> u32 {
     static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
     let table = TABLE.get_or_init(|| {
@@ -69,79 +98,348 @@ pub fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
-/// Decode all intact records from a WAL byte slice.
-///
-/// Torn writes are silently truncated: if the last record's `payload_len`
-/// extends beyond the available data, or its CRC32 check fails, we stop
-/// and return the records decoded so far.
-pub fn decode_records(data: &[u8]) -> Vec<WalRecord> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    loop {
-        if pos + 8 > data.len() {
-            break;
-        }
-        let len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
-        let crc = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap());
-        let Some(payload) = data.get(pos + 8..pos + 8 + len) else {
-            break; // length past end = torn tail
-        };
-        if crc32(payload) != crc {
-            break; // CRC mismatch = torn (subsequent data is untrustworthy)
-        }
-        if let Some(rec) = decode_payload(payload) {
-            out.push(rec);
-        } else {
-            break; // malformed payload despite CRC passing — defensive stop
-        }
-        pos += 8 + len;
-    }
-    out
+fn read_u32(p: &[u8], pos: &mut usize) -> Option<u32> {
+    let end = pos.checked_add(4)?;
+    let value = u32::from_le_bytes(p.get(*pos..end)?.try_into().ok()?);
+    *pos = end;
+    Some(value)
 }
 
-/// Decode a single WAL payload.
-///
-/// Returns `None` if the op code is unknown or the payload is structurally
-/// malformed (bounds check failure).
-pub fn decode_payload(p: &[u8]) -> Option<WalRecord> {
+fn read_u64(p: &[u8], pos: &mut usize) -> Option<u64> {
+    let end = pos.checked_add(8)?;
+    let value = u64::from_le_bytes(p.get(*pos..end)?.try_into().ok()?);
+    *pos = end;
+    Some(value)
+}
+
+fn read_bytes<'a>(p: &'a [u8], pos: &mut usize, len: usize) -> Option<&'a [u8]> {
+    let end = pos.checked_add(len)?;
+    let bytes = p.get(*pos..end)?;
+    *pos = end;
+    Some(bytes)
+}
+
+fn strange_name(raw: &[u8]) -> Option<String> {
+    String::from_utf8(raw.to_vec()).ok()
+}
+
+fn decode_v2_payload(p: &[u8]) -> Option<WalRecord> {
     let mut pos = 0usize;
     let op = *p.first()?;
     pos += 1;
     let db_len = u16::from_le_bytes(p.get(pos..pos + 2)?.try_into().ok()?) as usize;
     pos += 2;
-    let db = String::from_utf8(p.get(pos..pos + db_len)?.to_vec()).ok()?;
-    pos += db_len;
-    let tbl_len = u16::from_le_bytes(p.get(pos..pos + 2)?.try_into().ok()?) as usize;
+    let db = strange_name(read_bytes(p, &mut pos, db_len)?)?;
+    let table_len = u16::from_le_bytes(p.get(pos..pos + 2)?.try_into().ok()?) as usize;
     pos += 2;
-    let table = String::from_utf8(p.get(pos..pos + tbl_len)?.to_vec()).ok()?;
-    pos += tbl_len;
+    let table = strange_name(read_bytes(p, &mut pos, table_len)?)?;
     let key_len = u32::from_le_bytes(p.get(pos..pos + 4)?.try_into().ok()?) as usize;
     pos += 4;
-    let pkey = p.get(pos..pos + key_len)?.to_vec();
-    pos += key_len;
+    let pkey = read_bytes(p, &mut pos, key_len)?.to_vec();
+    let data_id = read_u64(p, &mut pos)?;
+    let txn_id = read_u64(p, &mut pos)?;
+    let seq = read_u64(p, &mut pos)?;
     let val_len = u32::from_le_bytes(p.get(pos..pos + 4)?.try_into().ok()?) as usize;
     pos += 4;
-    let val = p.get(pos..pos + val_len)?.to_vec();
-    match op {
-        OP_PUT => Some(WalRecord {
-            db,
-            table,
-            pkey,
-            value: Some(val),
-        }),
-        OP_DEL => Some(WalRecord {
-            db,
-            table,
-            pkey,
-            value: None,
-        }),
-        _ => None,
+    let value = read_bytes(p, &mut pos, val_len)?;
+    if pos != p.len() {
+        return None;
+    }
+    let kind = match op {
+        3 => WalRecordKind::SegmentPut,
+        4 => WalRecordKind::SegmentDelete,
+        5 => WalRecordKind::TxnCommit,
+        6 => WalRecordKind::VectorPut,
+        7 => WalRecordKind::VectorDelete,
+        _ => return None,
+    };
+    let value = matches!(kind, WalRecordKind::SegmentPut | WalRecordKind::VectorPut)
+        .then(|| value.to_vec());
+    Some(WalRecord {
+        kind,
+        lsn: 0,
+        db,
+        table,
+        pkey,
+        value,
+        data_id,
+        txn_id,
+        seq,
+    })
+}
+
+fn decode_v3_payload(p: &[u8]) -> Option<WalRecord> {
+    let mut pos = 0usize;
+    let kind = match *p.first()? {
+        1 => WalRecordKind::SegmentPut,
+        2 => WalRecordKind::SegmentDelete,
+        3 => WalRecordKind::TxnCommit,
+        4 => WalRecordKind::VectorPut,
+        5 => WalRecordKind::VectorDelete,
+        _ => return None,
+    };
+    pos += 1;
+    let lsn = read_u64(p, &mut pos)?;
+    if lsn == 0 {
+        return None;
+    }
+    let db_len = read_u32(p, &mut pos)? as usize;
+    let db = strange_name(read_bytes(p, &mut pos, db_len)?)?;
+    let table_len = read_u32(p, &mut pos)? as usize;
+    let table = strange_name(read_bytes(p, &mut pos, table_len)?)?;
+    let (pkey, data_id, txn_id, seq, value) = match kind {
+        WalRecordKind::SegmentPut | WalRecordKind::SegmentDelete => {
+            let key_len = read_u32(p, &mut pos)? as usize;
+            let pkey = read_bytes(p, &mut pos, key_len)?.to_vec();
+            let data_id = read_u64(p, &mut pos)?;
+            let txn_id = read_u64(p, &mut pos)?;
+            let seq = read_u64(p, &mut pos)?;
+            let value = if kind == WalRecordKind::SegmentPut {
+                let len = read_u32(p, &mut pos)? as usize;
+                Some(read_bytes(p, &mut pos, len)?.to_vec())
+            } else {
+                None
+            };
+            (pkey, data_id, txn_id, seq, value)
+        }
+        WalRecordKind::TxnCommit => {
+            let txn_id = read_u64(p, &mut pos)?;
+            let seq = read_u64(p, &mut pos)?;
+            (Vec::new(), 0, txn_id, seq, None)
+        }
+        WalRecordKind::VectorPut | WalRecordKind::VectorDelete => {
+            let key_len = read_u32(p, &mut pos)? as usize;
+            let pkey = read_bytes(p, &mut pos, key_len)?.to_vec();
+            let data_id = read_u64(p, &mut pos)?;
+            let txn_id = read_u64(p, &mut pos)?;
+            let seq = read_u64(p, &mut pos)?;
+            let value = if kind == WalRecordKind::VectorPut {
+                let len = read_u32(p, &mut pos)? as usize;
+                Some(read_bytes(p, &mut pos, len)?.to_vec())
+            } else {
+                None
+            };
+            (pkey, data_id, txn_id, seq, value)
+        }
+    };
+    if pos != p.len() {
+        return None;
+    }
+    Some(WalRecord {
+        kind,
+        lsn,
+        db,
+        table,
+        pkey,
+        value,
+        data_id,
+        txn_id,
+        seq,
+    })
+}
+
+fn affects_txn_scan(kind: WalRecordKind, txn_id: u64) -> bool {
+    kind == WalRecordKind::TxnCommit
+        || (matches!(
+            kind,
+            WalRecordKind::SegmentPut | WalRecordKind::SegmentDelete
+        ) && txn_id != 0)
+}
+
+fn scan_v2(data: &[u8]) -> SegmentScan {
+    let mut records = Vec::new();
+    let mut pos = 0usize;
+    let end = loop {
+        if pos == data.len() {
+            break SegmentEnd::CleanEof;
+        }
+        if pos + 8 > data.len() {
+            break SegmentEnd::TornTail { offset: pos };
+        }
+        let len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+        let crc = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap());
+        if len > MAX_RECORD_BYTES {
+            break SegmentEnd::Corrupt {
+                offset: pos,
+                reason: "record length exceeds limit",
+            };
+        }
+        let Some(payload) = data.get(pos + 8..pos + 8 + len) else {
+            break SegmentEnd::TornTail { offset: pos };
+        };
+        if crc32(payload) != crc {
+            break SegmentEnd::Corrupt {
+                offset: pos,
+                reason: "record crc mismatch",
+            };
+        }
+        let Some(record) = decode_v2_payload(payload) else {
+            break SegmentEnd::Corrupt {
+                offset: pos,
+                reason: "invalid v2 record payload",
+            };
+        };
+        records.push(record);
+        pos += 8 + len;
+    };
+    SegmentScan {
+        format: SegmentFormat::V2,
+        shard_id: None,
+        segment_seq: None,
+        records,
+        end,
     }
 }
 
-/// Read a WAL segment file and decode its records.
-///
-/// Returns `Ok(records)` on success, or `Err` if the file cannot be read.
+fn scan_v3(data: &[u8]) -> SegmentScan {
+    let mut records = Vec::new();
+    let mut result = SegmentScan {
+        format: SegmentFormat::V3,
+        shard_id: None,
+        segment_seq: None,
+        records: Vec::new(),
+        end: SegmentEnd::CleanEof,
+    };
+    if data.len() < HEADER_LEN {
+        result.end = SegmentEnd::TornTail { offset: 0 };
+        return result;
+    }
+    let header = &data[..HEADER_LEN];
+    if header[8..10] != V3_VERSION.to_le_bytes() {
+        result.end = SegmentEnd::Corrupt {
+            offset: 0,
+            reason: "unsupported WAL segment version",
+        };
+        return result;
+    }
+    if header[10..12] != [0, 0] || header[28..32] != [0, 0, 0, 0] {
+        result.end = SegmentEnd::Corrupt {
+            offset: 0,
+            reason: "unsupported WAL segment header flags",
+        };
+        return result;
+    }
+    let stored = u32::from_le_bytes(header[24..28].try_into().unwrap());
+    if stored != crc32(&header[0..24]) {
+        result.end = SegmentEnd::Corrupt {
+            offset: 0,
+            reason: "segment header checksum mismatch",
+        };
+        return result;
+    }
+    result.shard_id = Some(u32::from_le_bytes(header[12..16].try_into().unwrap()));
+    result.segment_seq = Some(u64::from_le_bytes(header[16..24].try_into().unwrap()));
+
+    let mut pos = HEADER_LEN;
+    let mut record_count = 0u64;
+    let mut max_lsn = 0u64;
+    let mut last_lsn = 0u64;
+    let mut has_txn_records = false;
+    let end = loop {
+        if pos == data.len() {
+            break SegmentEnd::CleanEof;
+        }
+        if pos + 8 > data.len() {
+            break SegmentEnd::TornTail { offset: pos };
+        }
+        if data[pos..pos + 8] == FOOTER_MAGIC {
+            if pos + FOOTER_LEN > data.len() {
+                break SegmentEnd::TornTail { offset: pos };
+            }
+            let footer = &data[pos..pos + FOOTER_LEN];
+            if footer[28..32] != crc32(&footer[0..28]).to_le_bytes() {
+                break SegmentEnd::Corrupt {
+                    offset: pos,
+                    reason: "segment footer checksum mismatch",
+                };
+            }
+            let flags = u32::from_le_bytes(footer[24..28].try_into().unwrap());
+            if flags & !FOOTER_FLAG_HAS_TXN != 0 {
+                break SegmentEnd::Corrupt {
+                    offset: pos,
+                    reason: "unsupported WAL footer flags",
+                };
+            }
+            let footer_count = u64::from_le_bytes(footer[8..16].try_into().unwrap());
+            let footer_max_lsn = u64::from_le_bytes(footer[16..24].try_into().unwrap());
+            let footer_has_txn = flags & FOOTER_FLAG_HAS_TXN != 0;
+            if footer_count != record_count
+                || footer_max_lsn != max_lsn
+                || footer_has_txn != has_txn_records
+            {
+                break SegmentEnd::Corrupt {
+                    offset: pos,
+                    reason: "segment footer summary mismatch",
+                };
+            }
+            if pos + FOOTER_LEN != data.len() {
+                break SegmentEnd::Corrupt {
+                    offset: pos,
+                    reason: "trailing bytes after segment footer",
+                };
+            }
+            break SegmentEnd::Complete {
+                record_count,
+                max_lsn,
+                has_txn_records,
+            };
+        }
+        let len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+        let crc = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap());
+        if len > MAX_RECORD_BYTES {
+            break SegmentEnd::Corrupt {
+                offset: pos,
+                reason: "record length exceeds limit",
+            };
+        }
+        let Some(payload) = data.get(pos + 8..pos + 8 + len) else {
+            break SegmentEnd::TornTail { offset: pos };
+        };
+        if crc32(payload) != crc {
+            break SegmentEnd::Corrupt {
+                offset: pos,
+                reason: "record crc mismatch",
+            };
+        }
+        let Some(record) = decode_v3_payload(payload) else {
+            break SegmentEnd::Corrupt {
+                offset: pos,
+                reason: "invalid v3 record payload",
+            };
+        };
+        if record.lsn <= last_lsn {
+            break SegmentEnd::Corrupt {
+                offset: pos,
+                reason: "non-monotonic WAL LSN",
+            };
+        }
+        last_lsn = record.lsn;
+        max_lsn = max_lsn.max(record.lsn);
+        record_count = record_count.saturating_add(1);
+        has_txn_records |= affects_txn_scan(record.kind, record.txn_id);
+        records.push(record);
+        pos += 8 + len;
+    };
+    result.records = records;
+    result.end = end;
+    result
+}
+
+/// Scan one v2/v3 WAL segment, reporting format, identity, records and end state.
+pub fn scan_segment(data: &[u8]) -> SegmentScan {
+    if data.len() >= 8 && data[0..8] == V3_MAGIC {
+        scan_v3(data)
+    } else {
+        scan_v2(data)
+    }
+}
+
+/// Decode all intact records from a WAL segment (compat helper).
+pub fn decode_records(data: &[u8]) -> Vec<WalRecord> {
+    scan_segment(data).records
+}
+
+/// Read and decode a WAL segment file.
 pub fn read_wal_file(path: &Path) -> std::io::Result<Vec<WalRecord>> {
     let mut f = std::fs::File::open(path)?;
     let mut buf = Vec::new();
@@ -149,124 +447,5 @@ pub fn read_wal_file(path: &Path) -> std::io::Result<Vec<WalRecord>> {
     Ok(decode_records(&buf))
 }
 
-/// Collect all WAL segments from a shard, sorted by sequence number.
-pub fn list_wal(shard: &ShardDir) -> Vec<&crate::dir::WalSegment> {
-    let mut segs: Vec<_> = shard.wal_segments.iter().collect();
-    segs.sort_by_key(|w| w.seq);
-    segs
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Helper: encode a single WAL record (matching the engine's format).
-    fn encode_record(buf: &mut Vec<u8>, db: &str, table: &str, pkey: &[u8], value: Option<&[u8]>) {
-        let val = value.unwrap_or(&[]);
-        let payload_len = 1 + 2 + db.len() + 2 + table.len() + 4 + pkey.len() + 4 + val.len();
-        buf.extend_from_slice(&(payload_len as u32).to_le_bytes());
-        let crc_pos = buf.len();
-        buf.extend_from_slice(&[0u8; 4]); // CRC placeholder
-        let p0 = buf.len();
-        buf.push(if value.is_some() { OP_PUT } else { OP_DEL });
-        buf.extend_from_slice(&(db.len() as u16).to_le_bytes());
-        buf.extend_from_slice(db.as_bytes());
-        buf.extend_from_slice(&(table.len() as u16).to_le_bytes());
-        buf.extend_from_slice(table.as_bytes());
-        buf.extend_from_slice(&(pkey.len() as u32).to_le_bytes());
-        buf.extend_from_slice(pkey);
-        buf.extend_from_slice(&(val.len() as u32).to_le_bytes());
-        buf.extend_from_slice(val);
-        let crc = crc32(&buf[p0..]);
-        buf[crc_pos..crc_pos + 4].copy_from_slice(&crc.to_le_bytes());
-    }
-
-    #[test]
-    fn crc32_matches_known_value() {
-        // Empty string CRC32 = 0x00000000
-        assert_eq!(crc32(b""), 0x0000_0000);
-        // "hello" CRC32 = 0x3610A686 (standard CRC-32)
-        assert_eq!(crc32(b"hello"), 0x3610_A686);
-        // "world" CRC32 = 0x3A771143 (standard CRC-32)
-        assert_eq!(crc32(b"world"), 0x3A77_1143);
-    }
-
-    #[test]
-    fn decode_single_put_record() {
-        let mut buf = Vec::new();
-        encode_record(&mut buf, "db1", "t1", b"key-a", Some(b"val-a"));
-        let recs = decode_records(&buf);
-        assert_eq!(recs.len(), 1);
-        assert_eq!(recs[0].db, "db1");
-        assert_eq!(recs[0].table, "t1");
-        assert_eq!(recs[0].pkey, b"key-a");
-        assert_eq!(recs[0].value.as_deref(), Some(b"val-a".as_ref()));
-    }
-
-    #[test]
-    fn decode_single_delete_record() {
-        let mut buf = Vec::new();
-        encode_record(&mut buf, "db2", "t2", b"key-b", None);
-        let recs = decode_records(&buf);
-        assert_eq!(recs.len(), 1);
-        assert_eq!(recs[0].db, "db2");
-        assert_eq!(recs[0].table, "t2");
-        assert_eq!(recs[0].pkey, b"key-b");
-        assert_eq!(recs[0].value, None);
-    }
-
-    #[test]
-    fn decode_multiple_records() {
-        let mut buf = Vec::new();
-        encode_record(&mut buf, "db1", "t1", b"key-a", Some(b"val-a"));
-        encode_record(&mut buf, "db2", "t2", b"key-b", None);
-        encode_record(&mut buf, "db3", "t3", b"key-c", Some(b"val-c"));
-        let recs = decode_records(&buf);
-        assert_eq!(recs.len(), 3);
-        assert_eq!(recs[0].pkey, b"key-a");
-        assert_eq!(recs[1].pkey, b"key-b");
-        assert_eq!(recs[2].pkey, b"key-c");
-        assert!(recs[0].value.is_some());
-        assert!(recs[1].value.is_none());
-        assert!(recs[2].value.is_some());
-    }
-
-    #[test]
-    fn torn_tail_truncates() {
-        let mut buf = Vec::new();
-        encode_record(&mut buf, "d", "t", b"k1", Some(b"v1"));
-        let good_len = buf.len();
-        encode_record(&mut buf, "d", "t", b"k2", Some(b"v2"));
-        // Truncate the second record midway
-        buf.truncate(good_len + 5);
-        let recs = decode_records(&buf);
-        assert_eq!(recs.len(), 1);
-        assert_eq!(recs[0].pkey, b"k1");
-    }
-
-    #[test]
-    fn crc_failure_stops_decoding() {
-        let mut buf = Vec::new();
-        encode_record(&mut buf, "d", "t", b"k1", Some(b"v1"));
-        let p = buf.len();
-        encode_record(&mut buf, "d", "t", b"k2", Some(b"v2"));
-        // Corrupt a byte in the second payload
-        buf[p + 10] ^= 0xFF;
-        let recs = decode_records(&buf);
-        assert_eq!(recs.len(), 1);
-        assert_eq!(recs[0].pkey, b"k1");
-    }
-
-    #[test]
-    fn empty_data_returns_empty() {
-        let recs = decode_records(b"");
-        assert!(recs.is_empty());
-    }
-
-    #[test]
-    fn partial_header_stops() {
-        // Only 4 bytes — not enough for the 8-byte header
-        let recs = decode_records(b"\x00\x01\x00\x00");
-        assert!(recs.is_empty());
-    }
-}
+mod tests;

@@ -103,11 +103,7 @@ fn run_auto_scale() {
 }
 
 #[test]
-fn auto_scaling_epoll_and_coro() {
+fn auto_scaling() {
     let _guard = lock();
-    let _mode = ModeEnv::set(false);
-    run_auto_scale();
-    drop(_mode);
-    let _mode = ModeEnv::set(true);
     run_auto_scale();
 }

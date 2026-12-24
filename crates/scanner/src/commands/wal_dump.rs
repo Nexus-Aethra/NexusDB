@@ -1,8 +1,8 @@
-//! `wal dump` command: decode one or more WAL segment files byte-by-byte.
+//! `wal dump` command: decode current v2/v3 WAL segment files.
 //!
-//! Reads each segment file, decodes every record, and prints the decoded fields
-//! (op, db, table, key_hex, val_hex, crc_ok). Torn writes are reported as a
-//! `[TORN-TAIL]` marker at the end of the segment.
+//! Reads each segment file, decodes every record, and prints decoded fields
+//! plus CRC validity. Corrupt or torn tails are reported at the end of the
+//! segment instead of being silently ignored.
 
 use std::io::Write;
 use std::path::Path;
@@ -22,7 +22,6 @@ pub fn run<W: Write>(
 ) -> Result<u8> {
     let layout = dir::inspect(&globals.dir)?;
 
-    // Collect all WAL segments from top-level and shards
     let mut segments = Vec::new();
     for seg in &layout.top_level_wal {
         segments.push(seg);
@@ -34,7 +33,6 @@ pub fn run<W: Write>(
     }
     segments.sort_by_key(|s| (s.shard_id, s.seq));
 
-    // Filter by seq range
     let end = to_seq.unwrap_or(seq);
     let segments: Vec<_> = segments
         .into_iter()
@@ -60,48 +58,44 @@ pub fn run<W: Write>(
                 continue;
             }
         };
-
-        let mut pos = 0usize;
-        loop {
+        let scan = wal::scan_segment(&seg_data);
+        for record in scan.records {
             if frame_count >= max_frames {
                 break;
             }
-            if pos + 8 > seg_data.len() {
-                if pos < seg_data.len() {
-                    // Trailing bytes that don't form a complete header
-                    emit_torn_tail(&mut out, globals, seg.shard_id, seg.seq, path, pos)?;
-                    total_bad += 1;
-                }
-                break;
-            }
-
-            let payload_len =
-                u32::from_le_bytes(seg_data[pos..pos + 4].try_into().unwrap()) as usize;
-            let crc_stored = u32::from_le_bytes(seg_data[pos + 4..pos + 8].try_into().unwrap());
-            let Some(payload) = seg_data.get(pos + 8..pos + 8 + payload_len) else {
-                emit_torn_tail(&mut out, globals, seg.shard_id, seg.seq, path, pos)?;
+            emit_record(
+                &mut out,
+                globals,
+                seg.shard_id,
+                seg.seq,
+                &record,
+                true,
+                path,
+            )?;
+            frame_count += 1;
+        }
+        if frame_count >= max_frames {
+            break;
+        }
+        match scan.end {
+            wal::SegmentEnd::CleanEof => {}
+            wal::SegmentEnd::Complete { .. } => {}
+            wal::SegmentEnd::TornTail { offset } => {
+                emit_torn_tail(&mut out, globals, seg.shard_id, seg.seq, path, offset)?;
                 total_bad += 1;
-                break;
-            };
-            let crc_actual = wal::crc32(payload);
-            let crc_ok = crc_actual == crc_stored;
-
-            if !crc_ok {
-                emit_torn_tail(&mut out, globals, seg.shard_id, seg.seq, path, pos)?;
-                total_bad += 1;
-                break;
             }
-
-            if let Some(rec) = wal::decode_payload(payload) {
-                emit_record(&mut out, globals, seg.shard_id, seg.seq, &rec, crc_ok, path)?;
-                frame_count += 1;
-            } else {
-                emit_torn_tail(&mut out, globals, seg.shard_id, seg.seq, path, pos)?;
+            wal::SegmentEnd::Corrupt { offset, reason } => {
+                emit_corrupt(
+                    &mut out,
+                    globals,
+                    seg.shard_id,
+                    seg.seq,
+                    path,
+                    offset,
+                    reason,
+                )?;
                 total_bad += 1;
-                break;
             }
-
-            pos += 8 + payload_len;
         }
     }
 
@@ -127,11 +121,14 @@ fn emit_record<W: Write>(
     _path: &Path,
 ) -> std::io::Result<()> {
     let key_hex = hex::encode(&rec.pkey);
-    let val_hex = match &rec.value {
-        Some(v) => hex::encode(v),
-        None => String::new(),
+    let val_hex = rec.value.as_ref().map(hex::encode).unwrap_or_default();
+    let op_str = match rec.kind {
+        wal::WalRecordKind::SegmentPut => "PUT",
+        wal::WalRecordKind::SegmentDelete => "DEL",
+        wal::WalRecordKind::TxnCommit => "TXN_COMMIT",
+        wal::WalRecordKind::VectorPut => "VECTOR_PUT",
+        wal::WalRecordKind::VectorDelete => "VECTOR_DELETE",
     };
-    let op_str = if rec.value.is_some() { "PUT" } else { "DEL" };
 
     match globals.output_mode() {
         output::OutputMode::Human => {
@@ -151,6 +148,7 @@ fn emit_record<W: Write>(
                 .field("shard_id", JsonValue::U64(shard_id as u64))
                 .field("seq", JsonValue::U64(seq as u64))
                 .field("op", JsonValue::Str(op_str.into()))
+                .field("lsn", JsonValue::U64(rec.lsn))
                 .field("db", JsonValue::Str(rec.db.clone()))
                 .field("table", JsonValue::Str(rec.table.clone()))
                 .field("key", JsonValue::Str(key_hex))
@@ -181,6 +179,33 @@ fn emit_torn_tail<W: Write>(
                 .field("seq", JsonValue::U64(seq as u64))
                 .field("torn_tail", JsonValue::Bool(true))
                 .field("offset", JsonValue::U64(byte_offset as u64));
+            output::json_row(out, &obj)
+        }
+    }
+}
+
+fn emit_corrupt<W: Write>(
+    out: &mut W,
+    globals: &Globals,
+    shard_id: u32,
+    seq: u32,
+    _path: &Path,
+    byte_offset: usize,
+    reason: &str,
+) -> std::io::Result<()> {
+    let msg = format!("[CORRUPT] shard={shard_id} seq={seq} offset={byte_offset} reason={reason}");
+    match globals.output_mode() {
+        output::OutputMode::Human => {
+            let row = HumanRow::new().field(&msg);
+            output::human_row(out, &row)
+        }
+        output::OutputMode::Json => {
+            let obj = JsonObject::new()
+                .field("shard_id", JsonValue::U64(shard_id as u64))
+                .field("seq", JsonValue::U64(seq as u64))
+                .field("corrupt", JsonValue::Bool(true))
+                .field("offset", JsonValue::U64(byte_offset as u64))
+                .field("reason", JsonValue::Str(reason.into()));
             output::json_row(out, &obj)
         }
     }

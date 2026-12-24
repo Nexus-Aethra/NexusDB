@@ -12,12 +12,10 @@ repeats=3
 port=16379
 wal_mode=off
 keep_data=0
-put_batch=0
 leaf_cache=1
 probe=0
 workload=all
 log_level=warn
-meta_log=0
 keys=100000
 
 usage() {
@@ -30,14 +28,9 @@ Usage: scripts/run_memtier_bench.sh [options]
   --repeats N       repetitions per workload (default: 3)
   --port PORT       loopback RESP port (default: 16379)
   --wal-mode MODE   off, periodic, or strict (default: off)
-  --disable-put-batch
-                    do not set the experimental NEXUS_PUT_BATCH=1 switch
-  --enable-put-batch
-                    enable the experimental Put micro-batch path
   --disable-leaf-cache
                     run with NEXUS_LEAF_CACHE=0 for cache A/B comparison
   --probe           enable NLOG_PROBE=1 and retain stage histograms in server.log
-  --meta-log        enable experimental append-only meta log (NEXUSDB_META_LOG=1)
   --keys N          preloaded keyspace size (default: 100000); also sets the
                     overwrite/mixed/read-heavy key range
   --workload NAME   overwrite, fresh-write, mixed, read-heavy, hot-read, or all (default: all)
@@ -53,11 +46,8 @@ while (($#)); do
         --repeats) repeats=$2; shift 2 ;;
         --port) port=$2; shift 2 ;;
         --wal-mode) wal_mode=$2; shift 2 ;;
-        --disable-put-batch) put_batch=0; shift ;;
-        --enable-put-batch) put_batch=1; shift ;;
         --disable-leaf-cache) leaf_cache=0; shift ;;
         --probe) probe=1; shift ;;
-        --meta-log) meta_log=1; shift ;;
         --keys) keys=$2; shift 2 ;;
         --workload) workload=$2; shift 2 ;;
         --keep-data) keep_data=1; shift ;;
@@ -129,11 +119,7 @@ dir = "$bench_dir/logs"
 stderr = false
 EOF
 
-if ((put_batch)); then
-    NEXUS_PUT_BATCH=1 NEXUS_LEAF_CACHE="$leaf_cache" NLOG_PROBE="$probe" NEXUSDB_META_LOG="$meta_log" "$binary" --config "$config" >"$server_log" 2>&1 &
-else
-    NEXUS_LEAF_CACHE="$leaf_cache" NLOG_PROBE="$probe" NEXUSDB_META_LOG="$meta_log" "$binary" --config "$config" >"$server_log" 2>&1 &
-fi
+NEXUS_LEAF_CACHE="$leaf_cache" NLOG_PROBE="$probe" "$binary" --config "$config" >"$server_log" 2>&1 &
 server_pid=$!
 for _ in $(seq 1 100); do
     if redis-cli -h 127.0.0.1 -p "$port" ping >/dev/null 2>&1; then

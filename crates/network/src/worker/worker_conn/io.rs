@@ -1,7 +1,6 @@
 // ConnState 方法子模块：io。
 use super::super::*;
 use super::MAX_OUTPUT_BUFFER;
-use std::os::fd::AsRawFd;
 
 impl ConnState {
     #[allow(clippy::too_many_arguments)]
@@ -122,11 +121,10 @@ impl ConnState {
             pg_batch: PgBatch::default(),
             pg_ext: HashMap::new(),
             close_after_flush: false,
-            coro_worker: false,
         }
     }
 
-    /// epoll worker 启用 EPOLLOUT 驱动的输出缓冲；协程 worker 不调用此方法。
+    /// 启用 EPOLLOUT 驱动的输出缓冲。
     pub(crate) fn enable_epoll_write_buffering(&mut self) {
         self.epoll_write_buffering = true;
     }
@@ -135,10 +133,9 @@ impl ConnState {
         self.write_pos < self.write_buf.len()
     }
 
-    /// EPOLLOUT 到达 (epoll) 或协程可写等待唤醒 (coro) 时续写缓存。
-    /// 返回 false 表示连接已不可用。
+    /// EPOLLOUT 到达时续写缓存。返回 false 表示连接已不可用。
     pub(crate) fn flush_pending_output(&mut self) -> bool {
-        if self.tls.is_some() || (!self.epoll_write_buffering && !self.coro_worker) {
+        if self.tls.is_some() || !self.epoll_write_buffering {
             return true;
         }
         while self.write_pos < self.write_buf.len() {
@@ -263,34 +260,6 @@ impl ConnState {
         }
     }
 
-    /// 协程 worker 用: 从连接 recv 数据 (io_uring async), 追加到 read_buf.
-    /// 返回 Ok(true) = 有数据, Ok(false) = 连接关闭, Err = 错误.
-    /// ⭐ 协程化 (2026-08): 用 scheduler::io_ops::read 替代同步 read + WouldBlock 自旋.
-    /// 仅在协程上下文 (Scheduler 线程) 中调用. 暂只支持非 TLS 明文路径
-    /// (测试未启用 TLS, TLS 协程化独立后续).
-    pub(crate) async fn recv_async(&mut self) -> std::io::Result<bool> {
-        let mut tmp = [0u8; 4096];
-        loop {
-            let n = match scheduler::io_ops::read(self.stream.as_raw_fd(), &mut tmp, u64::MAX).await
-            {
-                Ok(n) => n,
-                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(true),
-                Err(e) => return Err(e),
-            };
-            if n == 0 {
-                return Ok(false); // EOF
-            }
-            // ⭐ 审计 P2 (2026-10-17): 读到数据 = 连接活跃 (idle 回收依据)
-            self.last_activity = std::time::Instant::now();
-            self.read_buf.extend_from_slice(&tmp[..n]);
-            // 单次 read 即返回: 剩余数据由 level-triggered POLLIN 再次唤醒读取,
-            // 避免满 4096 字节时在 recv_async 内连续 await 新 read 而错过
-            // shutdown 检查点 (conn_coro 每轮顶部都会检查 stop/stop_efd).
-            return Ok(true);
-        }
-    }
-
     /// ⭐ F83: 就地把明文连接升级为 TLS (STARTTLS). 握手在后续 recv 泵中完成.
     pub(crate) fn start_tls(&mut self, config: std::sync::Arc<rustls::ServerConfig>) -> bool {
         match rustls::ServerConnection::new(config) {
@@ -302,9 +271,8 @@ impl ConnState {
         }
     }
 
-    /// 发送原始字节。epoll worker 在 WouldBlock 时将剩余字节放进有界缓冲，
-    /// 等 EPOLLOUT 续写；协程 worker 使用同一有界缓冲但由 conn_coro 通过
-    /// io_uring 可写等待异步 flush（绝不在调度线程 sleep/spin）；TLS 保留既有路径。
+    /// 发送原始字节。WouldBlock 时将剩余字节放进有界缓冲，等 EPOLLOUT 续写；
+    /// TLS 保留既有路径。
     pub(crate) fn send_bytes(&mut self, bytes: &[u8]) {
         // ⭐ F83: TLS 路径 — 明文写入 rustls writer, 再泵密文到 socket.
         if let Some(tls) = self.tls.as_mut() {
@@ -344,7 +312,7 @@ impl ConnState {
             }
             return;
         }
-        if self.epoll_write_buffering || self.coro_worker {
+        if self.epoll_write_buffering {
             if self.output_overflowed {
                 return;
             }

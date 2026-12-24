@@ -264,20 +264,4 @@ impl Pager {
             eprintln!("[pager] persist pid.state failed (fallback to scan recover): {e}");
         }
     }
-
-    /// 内部: 从 .block 文件读 1MB chunk (load_fn 用).
-    /// **重要**: disk page layout = [header(32B)][user_data(16352B)],
-    /// chunk_list 统一存 user_data 视图 (16KB per page, 无 header).
-    /// 读盘后**剥 header**: 对每个 page, 跳过前 32B, 拷贝后 16352B 进 user view.
-    /// 但 PAGE_SIZE = 16KB, 而 user_data = 16352B, 这里简化:
-    /// **TDD 简化**: disk page 与内存 page 都用 16KB, 落盘时写 header 到 page[0..32]
-    /// (覆盖 caller 写的前 32B); 读盘后 caller 拿到的 page 字节 = disk 字节 = 含 header.
-    /// caller 应知道 page header 在 page[0..32]. 后续 T8 polish 会改 page layout.
-    ///
-    /// **⭐ 修复 (2026-07-21)**: 与 `chunk_offset` 保持一致, 每个 .block 文件独立 offset 空间.
-    ///
-    /// **T16**: 走 `self.io.read_page_chunk()` 支持 StdFs / IoUring.
-    async fn load_chunk_from_disk(&self, key: PageKey) -> io::Result<Vec<u8>> {
-        self.io.read_page_chunk(&self.block_dir, key).await
-    }
 }

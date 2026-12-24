@@ -5,13 +5,11 @@ use crate::meta_cache::MetaCache;
 pub(super) const PAGE_MAGIC: [u8; 4] = [0x4C, 0x43, 0x42, 0x50];
 
 /// block file 大小: 10MB (DESIGN §4.3.1).
+#[cfg(test)]
 pub(super) const BLOCK_FILE_SIZE: u64 = 10 * 1024 * 1024;
 
 /// chunk 大小: 1MB.
 pub(super) const CHUNK_SIZE: u64 = 1024 * 1024;
-
-/// 单 chunk 的 page 数: 64 (1MB / 16KB).
-pub(super) const PAGES_PER_CHUNK: usize = 64;
 
 /// 每 block 的 chunk 数: 10.
 pub(super) const CHUNKS_PER_BLOCK: u64 = 10;

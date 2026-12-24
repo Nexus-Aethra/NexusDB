@@ -108,6 +108,8 @@ fn keys(candidates: &[Candidate]) -> Vec<Vec<u8>> {
 mod batch_ops;
 #[path = "vector_manager_tests/compute_backend.rs"]
 mod compute_backend;
+#[path = "vector_manager_tests/ivf.rs"]
+mod ivf;
 #[path = "vector_manager_tests/persistence.rs"]
 mod persistence;
 #[path = "vector_manager_tests/search.rs"]

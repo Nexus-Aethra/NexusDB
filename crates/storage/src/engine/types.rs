@@ -73,15 +73,6 @@ impl Default for OpenOptions {
     }
 }
 
-/// ⭐ meta log (实验): 环境变量开关.
-///
-/// 分支实验用 (`NEXUSDB_META_LOG=1`), 稳定后转为 `[storage]` 配置字段.
-/// 关闭但目录已有日志尾巴时, open 会先合并进 mate 再删段 (数据安全).
-pub(super) fn meta_log_enabled() -> bool {
-    std::env::var("NEXUSDB_META_LOG")
-        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"))
-}
-
 // =====================================================================
 // StorageError
 // =====================================================================

@@ -78,12 +78,6 @@ pub struct Pager {
     /// ⭐ Phase M3: data backlog 排空后置位, 下轮 drive 取 meta window 快照
     /// 异步写盘 (不再在收割路径同步 fsync page.mate).
     pub(crate) meta_flush_due: bool,
-    /// ⭐ meta log: 上次 pending → log 追加时间 (节奏控制).
-    pub(crate) last_meta_log_drain: std::time::Instant,
-    /// ⭐ meta log: 上次日志 → mate 合并时间 (节奏控制).
-    pub(crate) last_meta_log_merge: std::time::Instant,
-    /// ⭐ meta log: 上次空闲回收 tick (promote_pending_free + 空 block 回收).
-    pub(crate) last_idle_reclaim: std::time::Instant,
     /// ⭐ P1: 本批 meta flush 快照时已暂存的延迟释放前缀 (完成时精确 promote).
     pub(crate) meta_flush_promote_prefix: usize,
     /// 本批 meta flush 是否有子区失败 (失败不 promote 前缀).

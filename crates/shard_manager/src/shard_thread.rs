@@ -11,24 +11,6 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex, mpsc};
 use storage::{OpenOptions, StorageEngine};
 
-/// Upper bound for one shard-local ordinary SET micro-batch.
-///
-/// A RESP pipeline is normally much smaller (the benchmark uses 16), but the
-/// bound prevents a single busy connection from monopolising a shard loop or
-/// producing an unbounded temporary vector.  Only adjacent tasks for the same
-/// `(db, table)` are joined, so commands such as GET/DEL remain ordering
-/// barriers.
-const PUT_RUN_MAX: usize = 128;
-
-/// Metadata needed to return a result after the key/value payload has been
-/// handed to `StorageEngine::table_put_many`.
-struct PutReply {
-    conn_id: u64,
-    req_id: u64,
-    worker_id: u32,
-    group: u32,
-}
-
 struct PendingVectorSearch {
     worker_id: u32,
     conn_id: u64,
@@ -183,7 +165,7 @@ mod main;
 mod task_body;
 
 pub(crate) use batch_req::handle_batch_request;
-pub(crate) use blocking::handle_request_blocking;
+pub(crate) use blocking::{DeferredWalReply, flush_deferred_wal_replies, handle_request_blocking};
 pub(crate) use flush::drive_async_flush;
 pub(crate) use flush_drain::drain_async_flush;
 pub(crate) use main::shard_thread_main;

@@ -119,14 +119,8 @@ impl Pager {
     /// 全部排空才算真正空闲.
     pub fn total_async_backlog(&self) -> usize {
         self.flush_backlog()
-            + if self.meta.log_enabled() {
-                // log 模式: 在飞 append/merge (pending 缓冲不算 backlog —
-                // flush()/close 可同步 drain, 避免关停空转 1s)
-                self.meta.log_inflight_count() + self.meta.in_flight_subrange_count()
-            } else {
-                self.meta.in_flight_subrange_count()
-                    + (self.meta_flush_due && self.meta.has_unflushed()) as usize
-            }
+            + self.meta.in_flight_subrange_count()
+            + (self.meta_flush_due && self.meta.has_unflushed()) as usize
             + self.compact_inflight as usize
     }
 

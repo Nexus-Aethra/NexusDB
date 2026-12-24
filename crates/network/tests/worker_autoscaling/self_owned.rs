@@ -33,11 +33,7 @@ fn run_self_owned_manual_scale() {
 }
 
 #[test]
-fn self_owned_server_scaling_epoll_and_coro() {
+fn self_owned_server_scaling() {
     let _guard = lock();
-    let _mode = ModeEnv::set(false);
-    run_self_owned_manual_scale();
-    drop(_mode);
-    let _mode = ModeEnv::set(true);
     run_self_owned_manual_scale();
 }

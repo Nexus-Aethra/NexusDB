@@ -88,10 +88,10 @@ fn sealed_wal_is_not_dropped_before_vector_checkpoint() {
             .await
             .unwrap();
         engine.wal_barrier().await.unwrap();
-        engine.wal_seal();
+        engine.wal_seal().unwrap();
         // The pager itself is clean, but the vector active buffer/meta is not
         // checkpointed yet; dropping the sealed WAL here would lose the put.
-        engine.wal_drop_sealed_if_meta_flushed();
+        engine.wal_drop_sealed_if_meta_flushed().unwrap();
         assert!(
             engine.wal_sealed_bytes() > 0,
             "vector-active WAL segment must be retained"

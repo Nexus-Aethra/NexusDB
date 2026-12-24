@@ -7,9 +7,7 @@ use crate::pager::Pager;
 use crate::table_directory::TableFormat;
 use crate::vector::VectorRef;
 
-use super::types::{
-    SegmentError, VECTOR_REF_VALUE_LEN, encode_vector_ref, parse_vector_ref, require_vector_arena,
-};
+use super::types::{SegmentError, encode_vector_ref, parse_vector_ref, require_vector_arena};
 
 /// Look up a 16B VectorRef in a VectorArena table.
 pub async fn lookup_vector_ref(
@@ -99,34 +97,6 @@ where
     F: FnMut(&[u8], VectorRef) -> ControlFlow<()>,
 {
     require_vector_arena(format)?;
-    scan_vector_refs_impl(pager, root, prefix, f, false).await
-}
-
-/// Mixed SegmentV2 tables may also contain canonical vector refs under the
-/// reserved `vec:` namespace. Non-16B values belong to ordinary KV and are
-/// skipped by this variant.
-pub(crate) async fn scan_vector_refs_mixed<F>(
-    pager: &mut Pager,
-    root: Vpid,
-    prefix: &[u8],
-    f: &mut F,
-) -> Result<(), SegmentError>
-where
-    F: FnMut(&[u8], VectorRef) -> ControlFlow<()>,
-{
-    scan_vector_refs_impl(pager, root, prefix, f, true).await
-}
-
-async fn scan_vector_refs_impl<F>(
-    pager: &mut Pager,
-    root: Vpid,
-    prefix: &[u8],
-    f: &mut F,
-    skip_non_vector: bool,
-) -> Result<(), SegmentError>
-where
-    F: FnMut(&[u8], VectorRef) -> ControlFlow<()>,
-{
     let mut parse_error = None;
     btree_scan(
         pager,
@@ -134,9 +104,6 @@ where
         prefix,
         &mut |key, value| match parse_vector_ref(value) {
             Ok(vector_ref) => f(key, vector_ref),
-            Err(_error) if skip_non_vector && value.len() != VECTOR_REF_VALUE_LEN => {
-                ControlFlow::Continue(())
-            }
             Err(error) => {
                 parse_error = Some(error);
                 ControlFlow::Break(())

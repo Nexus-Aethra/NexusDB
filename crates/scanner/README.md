@@ -35,11 +35,7 @@ the embedded API carry every operation you need under normal conditions.
 ## Building
 
 ```bash
-# Default (no optional features)
 cargo build -p nexusdb-scanner
-
-# With memmap-backed page reader (faster for very large directories; opt-in)
-cargo build -p nexusdb-scanner --features mmap
 ```
 
 The crate is `edition = "2021"` with `rust-version = "1.75"`. The binary

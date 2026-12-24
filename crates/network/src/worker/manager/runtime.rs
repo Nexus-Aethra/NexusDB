@@ -87,23 +87,9 @@ pub(crate) fn spawn_worker_config(
     worker_id: u32,
     cfg: WorkerConfig,
 ) -> std::io::Result<thread::JoinHandle<()>> {
-    let coro = std::env::var("NEXUS_CORO_WORKER")
-        .map(|v| v == "1")
-        .unwrap_or(false);
-    let base_name = if coro {
-        "network-worker-coro"
-    } else {
-        "network-worker"
-    };
     thread::Builder::new()
-        .name(format!("{base_name}-{worker_id}"))
+        .name(format!("network-worker-{worker_id}"))
         .stack_size(4 * 1024 * 1024)
-        .spawn(move || {
-            if coro {
-                super::super::worker_main_coro(cfg)
-            } else {
-                super::super::worker_main_epoll(cfg)
-            }
-        })
+        .spawn(move || super::super::worker_main_epoll(cfg))
         .map_err(|e| std::io::Error::other(format!("spawn: {e}")))
 }

@@ -12,6 +12,7 @@
 mod compaction;
 mod error;
 mod extent_page;
+mod ivf;
 mod load;
 mod meta;
 mod pages;
@@ -23,6 +24,7 @@ mod table;
 pub use compaction::VectorCompactionStats;
 pub use error::VectorTableError;
 pub use extent_page::{VECTOR_EXTENT_CAPACITY, validate_extent_bytes};
+pub use ivf::{IvfListRange, IvfMeta, IvfState, IvfTrainSummary, train_ivf, write_ivf_extents};
 pub use meta::{
     ExtentDescriptor, VectorIndexType, VectorTableMeta, decode_meta_blob, encode_meta_blob,
 };

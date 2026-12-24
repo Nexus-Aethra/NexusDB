@@ -80,27 +80,80 @@ pub fn run<W: Write>(
         }
         segments.sort_by_key(|s| (s.shard_id, s.seq));
 
+        // First pass: decode each segment once and report torn tails / corrupt
+        // frames. A rescue export must never look complete when the WAL was
+        // truncated, so damage is counted instead of silently dropped.
+        let mut scans: Vec<wal::SegmentScan> = Vec::with_capacity(segments.len());
+        let mut committed: std::collections::HashSet<u64> = std::collections::HashSet::new();
         for seg in &segments {
-            match wal::read_wal_file(&seg.path) {
-                Ok(recs) => {
-                    for rec in &recs {
-                        match rec.value {
-                            Some(ref val) => {
-                                merged.insert(rec.pkey.clone(), val.clone());
-                                wal_puts += 1;
-                            }
-                            None => {
-                                merged.remove(&rec.pkey);
-                                wal_dels += 1;
-                            }
-                        }
-                    }
-                }
+            let data = match std::fs::read(&seg.path) {
+                Ok(data) => data,
                 Err(e) => {
                     if matches!(globals.output_mode(), OutputMode::Human) {
                         writeln!(&mut out, "[WAL-READ-ERROR] {}: {e}", seg.path.display()).ok();
                     }
                     wal_bad += 1;
+                    continue;
+                }
+            };
+            let scan = wal::scan_segment(&data);
+            match scan.end {
+                wal::SegmentEnd::CleanEof | wal::SegmentEnd::Complete { .. } => {}
+                wal::SegmentEnd::TornTail { offset } => {
+                    if matches!(globals.output_mode(), OutputMode::Human) {
+                        writeln!(
+                            &mut out,
+                            "[WAL-TORN-TAIL] {} offset={offset}",
+                            seg.path.display()
+                        )
+                        .ok();
+                    }
+                    wal_bad += 1;
+                }
+                wal::SegmentEnd::Corrupt { offset, reason } => {
+                    if matches!(globals.output_mode(), OutputMode::Human) {
+                        writeln!(
+                            &mut out,
+                            "[WAL-CORRUPT] {} offset={offset} reason={reason}",
+                            seg.path.display()
+                        )
+                        .ok();
+                    }
+                    wal_bad += 1;
+                }
+            }
+            for rec in &scan.records {
+                if rec.kind == wal::WalRecordKind::TxnCommit {
+                    committed.insert(rec.txn_id);
+                }
+            }
+            scans.push(scan);
+        }
+
+        // Second pass: replay only committed records, matching engine semantics.
+        for scan in &scans {
+            for rec in &scan.records {
+                if !matches!(rec.kind, wal::WalRecordKind::TxnCommit)
+                    && rec.txn_id != 0
+                    && !committed.contains(&rec.txn_id)
+                {
+                    continue;
+                }
+                match rec.kind {
+                    wal::WalRecordKind::SegmentPut => {
+                        if let Some(val) = &rec.value {
+                            merged.insert(rec.pkey.clone(), val.clone());
+                            wal_puts += 1;
+                        }
+                    }
+                    wal::WalRecordKind::SegmentDelete => {
+                        merged.remove(&rec.pkey);
+                        wal_dels += 1;
+                    }
+                    // TxnCommit and vector records do not carry segment-tree KV data.
+                    wal::WalRecordKind::TxnCommit
+                    | wal::WalRecordKind::VectorPut
+                    | wal::WalRecordKind::VectorDelete => {}
                 }
             }
         }

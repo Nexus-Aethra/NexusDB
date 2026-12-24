@@ -2,7 +2,7 @@ use page::{PageType, Vpid, leaf_get_with, page_type};
 
 use crate::pager::Pager;
 
-use super::travel::{travel_to_leaf, travel_to_leaf_guided, travel_to_leaf_ro};
+use super::travel::{travel_to_leaf_guided, travel_to_leaf_ro};
 use super::types::BTreeError;
 
 // =====================================================================
@@ -113,19 +113,6 @@ pub async fn btree_update(
         crate::page_pool::recycle(leaf_bytes);
     }
     Ok(updated)
-}
-
-// =====================================================================
-// btree_count: 走 travel 数 leaf 个数 (调试用, 仅单层准确)
-// =====================================================================
-
-/// 数 leaf page 中 key 的总数. 走单 leaf 计数 (多 level 时需遍历所有 leaf,
-/// 本实现暂只走 root = leaf 的情况, 多层时只能粗略估计).
-#[allow(dead_code)]
-pub async fn btree_count(pager: &mut Pager, root_vpid: Vpid) -> Result<u64, BTreeError> {
-    let (leaf_vpid, _path) = travel_to_leaf(pager, root_vpid, b"").await?;
-    let leaf_bytes = pager.read(leaf_vpid).await?;
-    Ok(page::page_key_count(&leaf_bytes[..]) as u64)
 }
 
 // =====================================================================

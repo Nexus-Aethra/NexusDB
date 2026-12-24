@@ -2,7 +2,7 @@ use std::io;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use crate::meta_cache::{MetaLogBatch, MetaLogDone, MetaMergeDone, MetaWindowItem};
+use crate::meta_cache::MetaWindowItem;
 use crate::pager_io::PagerIo;
 use crate::types::{
     CHUNK_SIZE, CHUNKS_PER_BLOCK, PAGE_SIZE, PAGES_PER_CHUNK, PageKey, PidLocation,
@@ -182,55 +182,3 @@ pub(crate) fn count_valid_pages(chunk_bytes: &[u8]) -> u32 {
 /// ⭐ 异步落盘: in-flight + pending 总数上限 (背压阈值).
 /// 超出后 chunk 满 swap 退化为同步落盘, 写入降速到磁盘速度.
 pub(crate) const MAX_INFLIGHT_CHUNKS: usize = 8;
-
-// ===== ⭐ meta log (实验): 节奏与阈值 =====
-
-/// pending 缓冲 → 日志的追加间隔. 与 WAL periodic fsync 对齐 (1s):
-/// meta 持久性窗口不变, 热 key 跨轮改写可在缓冲内合并.
-pub(crate) const META_LOG_DRAIN_INTERVAL_MS: u64 = 1000;
-/// 未合并日志超过该字节数 → 提前合并.
-pub(crate) const META_LOG_MERGE_BYTES: u64 = 32 << 20;
-/// 合并最小间隔: 让合并区间内脏子区并集饱和, 摊薄 mate 随机写.
-pub(crate) const META_LOG_MERGE_INTERVAL_MS: u64 = 10_000;
-
-/// ⭐ meta log 异步作业: 零 Pager 借用, 由 shard 线程 spawn 成协程执行.
-///
-/// - `log`: 待追加日志批 (可选)
-/// - `merge`: Some = 合并作业 (先 append 日志, 再写 mate 子区; 完成后删段)
-pub struct MetaLogJob {
-    pub log: Option<MetaLogBatch>,
-    pub merge: Option<MetaMergePart>,
-    pub io: Rc<PagerIo>,
-}
-
-/// 合并作业的 mate 侧载荷.
-pub struct MetaMergePart {
-    pub items: Vec<MetaWindowItem>,
-    pub segments: Vec<PathBuf>,
-    pub mate_path: PathBuf,
-    pub promote_prefix: usize,
-}
-
-/// 作业完成回执 (协程 → shard 主循环).
-pub struct MetaLogDoneBundle {
-    pub log: Option<MetaLogDone>,
-    pub merge: Option<MetaMergeDone>,
-}
-
-/// 写 page header 到 disk page 字节.
-///
-/// **disk page layout (DESIGN §4.2.3, 40B header)**:
-/// - [0x00..0x04] magic "LCBP" = [0x4C, 0x43, 0x42, 0x50]
-/// - [0x04]       page_type (1=Meta, 2=Internal, 3=Leaf)
-/// - [0x14..0x18] version (4B LE, 当前固定 1)
-/// - [0x18..0x20] vpid (8B LE)
-///
-/// **覆盖 caller 字节 [0..0x28]**: caller 字节应假设 [0..0x28] 是 header 区域,
-/// 数据写在 [0x28..PAGE_SIZE] = 16344B 范围. caller 标记位建议用 ≥ 0x28 偏移.
-fn write_page_header(page: &mut [u8], vpid: u64) {
-    debug_assert!(page.len() == PAGE_SIZE);
-    page[0..4].copy_from_slice(&[0x4C, 0x43, 0x42, 0x50]); // "LCBP"
-    page[4] = 3; // page_type = Leaf (TDD 简化: 暂只写 leaf)
-    page[0x14..0x18].copy_from_slice(&1u32.to_le_bytes()); // version
-    page[0x18..0x20].copy_from_slice(&vpid.to_le_bytes());
-}

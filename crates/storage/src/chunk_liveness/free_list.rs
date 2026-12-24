@@ -43,9 +43,9 @@ impl ChunkLiveness {
         }
     }
 
-    /// ⭐ meta log: 只 promote 前 n 个 pending_free.
+    /// 只 promote 前 n 个 pending_free.
     ///
-    /// 语义: 这 n 个 chunk 的释放所依赖的映射已被"本批日志 append"覆盖
+    /// 语义: 这 n 个 chunk 的释放所依赖的映射已被本批 meta 快照覆盖
     /// (调用方保证), 因此可以立即复用; 其余留在 pending 等下一批.
     pub fn promote_pending_free_prefix(&mut self, n: usize) {
         let n = n.min(self.pending_free.len());

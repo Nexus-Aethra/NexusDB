@@ -12,12 +12,7 @@ use super::types::*;
 ///
 /// 显式直达目录模式适用于单 db 单 shard 调用方；不会推断或回退到其他布局。
 pub fn recover(block_dir: &Path) -> io::Result<RecoveredState> {
-    recover_with_log(block_dir, false)
-}
-
-/// ⭐ meta log (实验): 指定是否启用日志继续追加.
-pub fn recover_with_log(block_dir: &Path, meta_log: bool) -> io::Result<RecoveredState> {
-    recover_dir_with_log(block_dir, meta_log)
+    recover_dir(block_dir)
 }
 
 /// ⭐ T12.12 公开 API: 按 `(block_root, db_name, shard_id)` 定位单 db 单 shard 目录
@@ -39,24 +34,11 @@ pub fn recover_for_shard(
     db_name: &str,
     shard_id: u32,
 ) -> io::Result<RecoveredState> {
-    recover_for_shard_with_log(block_root, db_name, shard_id, false)
-}
-
-/// ⭐ meta log (实验): recover + 日志开关.
-///
-/// `meta_log=false` 且目录存在 `page.metlog.*` 时, `MetaCache::open_with_log`
-/// 会先把日志尾巴合并进 mate 再删段.
-pub fn recover_for_shard_with_log(
-    block_root: &Path,
-    db_name: &str,
-    shard_id: u32,
-    meta_log: bool,
-) -> io::Result<RecoveredState> {
     let shard_dir = shard_dir_path(block_root, db_name, shard_id);
-    recover_dir_with_log(&shard_dir, meta_log)
+    recover_dir(&shard_dir)
 }
 
-fn recover_dir_with_log(block_dir: &Path, meta_log: bool) -> io::Result<RecoveredState> {
+fn recover_dir(block_dir: &Path) -> io::Result<RecoveredState> {
     let mate_path = block_dir.join("page.mate");
     // ⭐ 审计 P2 (2026-10-17): 旧实现在 page.mate 缺失时用**固定共享路径**
     // `/tmp/nexus_recover_empty.mate` 兜底, 有两个严重后果:
@@ -69,7 +51,7 @@ fn recover_dir_with_log(block_dir: &Path, meta_log: bool) -> io::Result<Recovere
     // 元数据落点与异步刷盘一致; 只有库目录本身不存在 (调用方未
     // create_if_missing 的全新路径, 无 .block 可扫) 时才回退到本实例唯一的
     // 匿名临时文件 (见 `open_ephemeral_mate`).
-    let mut meta = match MetaCache::open_with_log(&mate_path, meta_log) {
+    let mut meta = match MetaCache::open(&mate_path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             // 库目录都不存在 → 无 .block 可扫, 返回空状态 (保持旧契约).

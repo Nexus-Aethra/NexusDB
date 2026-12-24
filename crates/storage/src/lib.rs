@@ -22,8 +22,6 @@
 //! | `btree`         | **🆕 T15** 多层 BTree 路由: travel + split 传播 (Table BTree / TableDirectory) |
 //! | `db_name_resolver` | **🆕 T12.14** db name ↔ DbId 双向映射 (持久化到 MetaPage) |
 
-#![allow(dead_code)] // crate 还在搭骨架, 暂时关闭 dead_code 警告
-
 pub mod alloc;
 pub mod btree;
 pub mod chunk_liveness;
@@ -44,7 +42,6 @@ pub mod keyspace;
 pub mod leaf_cache;
 pub mod memory_manager;
 pub mod meta_cache;
-pub mod meta_log;
 pub mod meta_page;
 pub mod overflow;
 pub mod page_pool;
@@ -110,7 +107,9 @@ pub use vector::{
     VectorDtype, VectorError, VectorId, VectorMeta, VectorMetric, VectorRef, VectorView, decode,
     encode, try_encode,
 };
-pub use vector_table::{VectorIndexType, VectorTable, VectorTableError, VectorTableMeta};
+pub use vector_table::{
+    IvfTrainSummary, VectorIndexType, VectorTable, VectorTableError, VectorTableMeta,
+};
 
 /// 🆕 test_support: 让 integration test 访问 crate 内部状态.
 ///

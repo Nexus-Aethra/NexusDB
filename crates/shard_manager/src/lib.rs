@@ -40,8 +40,6 @@
 //! - 路由 key: `(db_name, table_name, key)` 三元组 hash
 //! - 跨 db 协调 (create_db 同步 MetaPage): 2PC 路径 (T14 实施)
 
-#![allow(dead_code)] // crate 还在搭骨架
-
 pub mod coordinator;
 pub mod error;
 pub mod exec_cmds;
@@ -86,4 +84,4 @@ pub use vector_index::{
     IndexSearchRequest, TopKMatch, VectorId, VectorIndex, VectorRef, decode_vector_ref,
     encode_vector_ref,
 };
-pub use vector_manager::{IndexManager, VectorIndexManager};
+pub use vector_manager::VectorIndexManager;

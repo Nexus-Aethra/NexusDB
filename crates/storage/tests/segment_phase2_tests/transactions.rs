@@ -151,13 +151,13 @@ fn segment_transaction_error_rolls_back_and_uncommitted_wal_ignored() {
             // decision) directly, then crash: reopen must ignore it.
             e.create_segment_table("db1", "kv", 16384).await.unwrap();
             e.flush().await.unwrap();
+            e.close().await.unwrap();
             let pkey = storage::keyspace::encode_string(b"bad");
             let mut w = storage::wal::WalWriter::open(&root, 0, WalMode::Strict, false).unwrap();
             w.append_put_v2("db1", "kv", &pkey, b"should-not-appear", 999_999, 777, 1)
                 .unwrap();
             w.flush_and_sync().await.unwrap();
             drop(w);
-            std::mem::forget(e);
         }
         let mut e2 = StorageEngine::open(opts(&root, WalMode::Strict))
             .await

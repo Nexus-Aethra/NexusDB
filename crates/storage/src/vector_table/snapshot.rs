@@ -7,6 +7,7 @@ use std::sync::Arc;
 use crate::vector::{VectorDtype, VectorMetric, VectorRef};
 
 use super::error::VectorTableError;
+use super::ivf::IvfState;
 use super::meta::{ExtentDescriptor, VectorIndexType};
 use super::record::parse_record;
 
@@ -25,6 +26,8 @@ pub struct VectorTableSnapshot {
     pub extents: HashMap<u64, ExtentDescriptor>,
     pub entries: Vec<VectorSnapshotEntry>,
     pub active: Arc<Vec<u8>>,
+    /// Optional static IVF sidecar shared with the search path.
+    pub ivf: Option<Arc<IvfState>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -5,7 +5,6 @@ edition = "2024"
 publish = false
 
 [dependencies]
-scheduler = { path = "../scheduler" }
 shard_manager = { path = "../shard_manager" }
 storage = { path = "../storage" }
 nlog = { path = "../logging" }

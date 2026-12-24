@@ -1,6 +1,6 @@
 # 实验特性登记册 (Experimental Features)
 
-> 状态快照: 2026-10-23。本文件登记所有**非默认、未定级或带回退开关**的特性。
+> 状态快照: 2026-12-23。本文件登记所有**非默认、未定级或带回退开关**的特性。
 > 实验特性不纳入默认兼容性/持久性承诺，行为与磁盘格式可能在无通知的情况下调整。
 
 ## 登记与晋升规则
@@ -14,59 +14,13 @@
    - 开关从环境变量转为 `[storage]` / `[server]` 正式配置字段。
 3. **退役**: 删除开关、代码与该登记项；不得留下"已死"的环境变量。
 4. **磁盘格式**: 实验特性不得悄悄改变默认磁盘格式；格式变化必须带显式版本
-   与迁移路径（Meta log 已遵守：默认关闭，关闭时遇到残留段会先合并再删）。
+   与迁移路径。
 
 ---
 
 ## 1. 实验特性（默认关闭，显式开启）
 
-### 1.1 Meta log — meta 追加式日志
-
-- **开关**: `NEXUSDB_META_LOG=1`（关闭时回到原地写 `page.mate`）
-- **节奏参数**:
-  - `NEXUSDB_META_LOG_DRAIN_MS`（默认 `1000`）: pending 缓冲 → 日志追加间隔
-  - `NEXUSDB_META_LOG_MERGE_MS`（默认 `10000`）: 日志 → `page.mate` 合并最小间隔
-  - `NEXUSDB_META_LOG_MERGE_BYTES`（默认 `32MB`）: 未合并日志字节阈值
-  - `NEXUSDB_META_LOG_DEBUG=1`: 回收状态诊断输出
-- **分支**: `Feat/meta-log`（未合并）；提交 `2e44943` + `a93c602`
-- **作用**: 热路径只按 vpid 去重追加 20B 日志记录（定长 4MB 段），
-  pending 缓冲在内存中合并热 key；后台合并把日志前缀写回 `page.mate` 后删段；
-  启动 = 读 `page.mate` + 重放剩余段。
-- **适用场景**: 大 keyspace（10M+）的稀疏随机覆写。小 keyspace 稠密写入时
-  原地 8KB 子区更省字节（8B/槽 vs 20B/条），收益不明显。
-- **已验证**:
-  - 存储层 10 项（去重/回滚/截断/合并/崩溃重放/迁移/前缀 promote）+ engine 1 项 +
-    shard 异步链路 1 项；
-  - 全量 workspace 测试、`clippy -D warnings`、`fmt` 全绿；
-  - 100K 键与 1M 键 A/B：100K 持平；1M 受 SSD 写节流/顺序效应干扰，
-    无法判定胜负（先跑的一侧稳定慢 ~20%）。
-- **已知限制**:
-  - meta 持久性窗口 = drain 间隔（1s，对齐 WAL periodic）；
-  - 合并快照为同步 memcpy（1M+ 键约 8MB，需分片以削 p99）；
-  - 开关是环境变量，未转 config；
-  - scanner 离线工具未重放日志（legacy `recover` 会先合并写回 mate）；
-  - 大 keyspace 合并的 p99 尚未在干净环境验证。
-- **退出判据**: 干净环境 10M+ 键随机覆写 A/B 稳定 ≥5% 收益 → 转正式 config
-  并进入默认候选；否则保留 opt-in 或移除。
-
-### 1.2 协程网络 worker
-
-- **开关**: `NEXUS_CORO_WORKER=1`（默认 epoll worker）
-- **作用**: 每连接一协程 + io_uring 的 network worker 实现，与 epoll worker
-  共享同一协议分派与 shard 后端。
-- **证据**: `crates/network/tests/worker_modes_parity.rs`、
-  `worker_coro_e2e_test.rs`、`shared_workers_test.rs`
-- **风险**: epoll 是稳定默认路径；协程路径需持续跑 parity 与长稳压测。
-- **退出判据**: parity/长稳/压测达标后评估是否默认。
-
-### 1.3 Put 微批处理
-
-- **开关**: `NEXUS_PUT_BATCH=1`（压测脚本 `--enable-put-batch`）
-- **作用**: shard 内相邻同表 SET 合并为 `put_many`，减少 BTree 遍历次数。
-- **状态**: 代码注释明确为 opt-in，等待代表性 workload 证明净收益。
-- **退出判据**: 代表性 workload 净收益 + 顺序/语义测试通过 → 默认。
-
-### 1.4 Windows port (Beta)
+### 1.1 Windows port (Beta)
 
 - **状态**: Beta；`std::net` + 每连接一线程；无 io_uring/epoll；
   MySQL/PostgreSQL/HTTP/TLS 面为 Linux-only。
@@ -110,7 +64,6 @@
 | `NLOG_GC_DEBUG=1` | GC 判活/搬移差异日志 |
 | `NLOG_NO_FLUSH=1` | 禁用异步落盘（定位数据丢失根因） |
 | `DEBUG_PAGE` / `DEBUG_PAGE_PROBE` | 编译期页面探针（零运行时开销） |
-| `NEXUSDB_META_LOG_DEBUG=1` | Meta log 回收/promote 状态日志 |
 | `NEXUSDB_BIN` | 仅压测脚本：指定被测二进制 |
 
 ---
@@ -119,3 +72,5 @@
 
 - **2026-10-23**: 创建登记册；登记 Meta log（实验，分支 `Feat/meta-log`）、
   协程 worker、Put 微批、Windows Beta；补全回退/调优/诊断开关清单。
+- **2026-12-23**: 退役并移除未达收益门槛的实验：Meta log 追加日志、
+  协程网络 worker、Put 微批（删除实现、测试、环境变量与压测脚本参数）。

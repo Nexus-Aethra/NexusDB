@@ -18,13 +18,15 @@ pub(crate) fn build_extent_bytes(
     data: &[u8],
     record_count: u32,
 ) -> Result<Vec<u8>, VectorTableError> {
-    let total = extent.byte_len();
-    if data.len() > total.saturating_sub(EXTENT_DATA_OFFSET) {
+    let capacity = extent.byte_len().saturating_sub(EXTENT_DATA_OFFSET);
+    if data.len() > capacity {
         return Err(VectorTableError::Corrupt(
             "extent payload exceeds capacity".into(),
         ));
     }
-    let mut bytes = vec![0u8; total];
+    // Only materialize the header plus actual payload; trailing bytes in the
+    // extent run are unspecified and ignored by decode_extent_bytes.
+    let mut bytes = vec![0u8; EXTENT_DATA_OFFSET + data.len()];
     let mut header = vec![0u8; EXTENT_HEADER_PAGE];
     page_init_header(&mut header, PageType::VectorExtent);
     let off = PAGE_HEADER_SIZE;
@@ -40,7 +42,7 @@ pub(crate) fn build_extent_bytes(
     header[off + 36..off + 40].copy_from_slice(&header_crc.to_le_bytes());
     page_set_checksum(&mut header);
     bytes[..EXTENT_HEADER_PAGE].copy_from_slice(&header);
-    bytes[EXTENT_DATA_OFFSET..EXTENT_DATA_OFFSET + data.len()].copy_from_slice(data);
+    bytes[EXTENT_DATA_OFFSET..].copy_from_slice(data);
     Ok(bytes)
 }
 
