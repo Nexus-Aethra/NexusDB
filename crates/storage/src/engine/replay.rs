@@ -202,21 +202,25 @@ impl StorageEngine {
         // segment must continue the durable checkpoint watermark: replay
         // either starts at segment 1 with the first LSN, or the watermark is
         // non-zero and the first record directly follows it.
-        if let Some(first) = segs.first() {
-            let first_seq = Self::expected_seq(first)?;
-            if first_seq > 1 && checkpoint_lsn == 0 {
-                // A legacy v2 directory (its checkpoint path never wrote a
-                // manifest) or a lost manifest can legitimately start above
-                // segment 1 with no watermark to verify against. Refusing to
-                // open would strand a recoverable database, so warn and let the
-                // idempotent replay rebuild the watermark from what survived.
-                eprintln!(
-                    "[storage] WAL replay WARN: first segment {} starts above 1 with no checkpoint watermark; replaying surviving segments",
-                    first.display()
-                );
-            }
+        let first_seq = match segs.first() {
+            Some(first) => Some(Self::expected_seq(first)?),
+            None => None,
+        };
+        if let (Some(seq), Some(first)) = (first_seq, segs.first())
+            && seq > 1
+            && checkpoint_lsn == 0
+        {
+            // A legacy v2 directory (its checkpoint path never wrote a
+            // manifest) or a lost manifest can legitimately start above
+            // segment 1 with no watermark to verify against. Refusing to open
+            // would strand a recoverable database, so warn and let the
+            // idempotent replay rebuild the watermark from what survived.
+            eprintln!(
+                "[storage] WAL replay WARN: first segment {} starts above 1 with no checkpoint watermark; replaying surviving segments",
+                first.display()
+            );
         }
-        let expected_first_lsn = checkpoint_lsn.saturating_add(1);
+        let first_lsn_cap = first_lsn_limit(checkpoint_lsn, first_seq);
         let mut scan_flags = Vec::with_capacity(segs.len());
         for seg in segs {
             let inspect = crate::wal::inspect_has_txn_records(seg).map_err(|e| {
@@ -329,15 +333,17 @@ impl StorageEngine {
                 // legacy v2 prefix cannot be compared against it. A crash between
                 // persisting the watermark and deleting the covered segments
                 // leaves records at or below it on disk; replaying those is
-                // idempotent, so only a gap above `checkpoint + 1` means records
-                // are actually missing.
+                // idempotent, so only a gap above the limit means records are
+                // actually missing.
                 if is_v3 && idx == 0 && !first_record_checked {
                     first_record_checked = true;
-                    if rec.lsn > expected_first_lsn {
+                    if let Some(limit) = first_lsn_cap
+                        && rec.lsn > limit
+                    {
                         let err = StorageError::Io(io::Error::new(
                             io::ErrorKind::InvalidData,
                             format!(
-                                "WAL replay gap in segment {}: expected at most {expected_first_lsn}, got {}; segments retained for retry",
+                                "WAL replay gap in segment {}: expected at most {limit}, got {}; segments retained for retry",
                                 seg.display(),
                                 rec.lsn
                             ),
@@ -446,4 +452,50 @@ pub(super) fn is_stale_replay_err(e: &RegistryError) -> bool {
         e,
         RegistryError::DbNotFound(_) | RegistryError::TableNotFound(..)
     )
+}
+
+/// Upper bound for the first replayed LSN.
+///
+/// A record above the bound means whole segments are missing. A record at or
+/// below it only means the watermark was persisted before the covered segments
+/// were removed; replaying those records is idempotent, so they must be
+/// accepted. Without a durable watermark there is nothing to compare against
+/// unless the directory still starts at segment 1, because a fresh shard has to
+/// begin at LSN 1. A lost manifest above segment 1 stays recoverable: replay
+/// what survived and rebuild the watermark from it.
+pub(super) fn first_lsn_limit(checkpoint_lsn: u64, first_seq: Option<u64>) -> Option<u64> {
+    match (checkpoint_lsn, first_seq) {
+        (0, Some(1)) => Some(1),
+        (0, _) => None,
+        (watermark, _) => Some(watermark.saturating_add(1)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::first_lsn_limit;
+
+    #[test]
+    fn fresh_shard_must_start_at_lsn_one() {
+        assert_eq!(first_lsn_limit(0, Some(1)), Some(1));
+    }
+
+    /// A lost manifest (or a legacy v2 directory that never wrote one) starts
+    /// above segment 1 with no watermark to verify against. Refusing it would
+    /// strand a recoverable database, so the bound must not exist.
+    #[test]
+    fn missing_watermark_above_segment_one_has_no_bound() {
+        assert_eq!(first_lsn_limit(0, Some(7)), None);
+        assert_eq!(first_lsn_limit(0, None), None);
+    }
+
+    /// A crash between persisting the watermark and deleting the covered
+    /// segments leaves older records on disk; only a record beyond the
+    /// watermark proves that segments are missing.
+    #[test]
+    fn watermark_bounds_the_first_replayed_lsn() {
+        assert_eq!(first_lsn_limit(100, Some(1)), Some(101));
+        assert_eq!(first_lsn_limit(100, Some(9)), Some(101));
+        assert_eq!(first_lsn_limit(u64::MAX, Some(3)), Some(u64::MAX));
+    }
 }
