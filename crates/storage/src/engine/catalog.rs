@@ -37,6 +37,12 @@ impl StorageEngine {
     pub async fn create_table_directory(
         &mut self,
     ) -> Result<TableDirectory, crate::table_directory::TableDirError> {
+        if self.registry.replay_required {
+            return Err(crate::table_directory::TableDirError::PageOp(
+                "storage engine must be reopened: a committed write set needs replay or reconciliation"
+                    .into(),
+            ));
+        }
         TableDirectory::create_new(&mut self.pager, self.default_page_size).await
     }
 

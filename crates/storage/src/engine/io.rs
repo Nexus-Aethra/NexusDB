@@ -10,6 +10,11 @@ use super::types::StorageEngine;
 impl StorageEngine {
     /// 写一个 page. 分配新 vpid, 走 nowchunks.
     pub async fn put(&mut self, data: [u8; PAGE_SIZE]) -> io::Result<u64> {
+        if self.registry.replay_required {
+            return Err(io::Error::other(
+                "storage engine must be reopened: a committed write set needs replay or reconciliation",
+            ));
+        }
         self.pager
             .create(crate::page_pool::PageBuf::from_array(data))
             .await
