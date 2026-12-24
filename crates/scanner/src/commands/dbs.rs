@@ -6,7 +6,7 @@ use std::io::Write;
 use crate::cli::Globals;
 use crate::dir;
 use crate::error::Result;
-use crate::meta::{decode_meta_entries, list_table_dir_entries, DbEntry, TableDirEntry};
+use crate::meta::{decode_meta_entries, DbEntry, TableDirEntry};
 use crate::output::{
     format_vpid, human_header, human_row, human_summary, json_row, ColumnName, HumanRow, JsonObject,
 };
@@ -63,56 +63,25 @@ pub fn run<W: Write>(globals: &Globals, mut out: W) -> Result<u8> {
             }
         };
 
-        // 2. For each db, read its table_dir root and list tables.
+        // 2. For each db, walk its table_dir btree and list every table.
+        //    The directory root becomes an internal page once it splits, so a
+        //    single-leaf read would miss the tables in the right-half leaves.
         let mut tables: Vec<(String, u16, TableDirEntry)> = Vec::new(); // (db, db_page_size, entry)
         for db_entry in &dbs {
-            let db = &db_entry.name;
-            let table_dir_vpid = db_entry.root_vpid;
-            let coord =
-                match locate.resolve(table_dir_vpid, crate::pid::Strategy::MateThenArithmetic) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        write_bad_table_dir(
-                            &mut out,
-                            globals,
-                            shard.id,
-                            db,
-                            table_dir_vpid,
-                            &e.to_string(),
-                        )?;
-                        continue;
-                    }
-                };
-            let buf = match page_io::read_page(shard, coord) {
-                page_io::PageRead::Ok(b) => b,
-                other => {
-                    write_bad_table_dir_page(
-                        &mut out,
-                        globals,
-                        shard.id,
-                        db,
-                        table_dir_vpid,
-                        &other,
-                    )?;
-                    continue;
-                }
-            };
-            match list_table_dir_entries(&buf) {
-                Ok(t) => {
-                    for entry in t {
-                        tables.push((db.clone(), db_entry.page_size, entry));
-                    }
-                }
-                Err(e) => {
-                    write_bad_table_dir(
-                        &mut out,
-                        globals,
-                        shard.id,
-                        db,
-                        table_dir_vpid,
-                        &e.to_string(),
-                    )?;
-                }
+            let (entries, complete) =
+                crate::commands::rescue::scan_table_dir(shard, &locate, db_entry.root_vpid);
+            if !complete {
+                write_bad_table_dir(
+                    &mut out,
+                    globals,
+                    shard.id,
+                    &db_entry.name,
+                    db_entry.root_vpid,
+                    "table directory tree is damaged or incomplete; listing decodable tables",
+                )?;
+            }
+            for entry in entries {
+                tables.push((db_entry.name.clone(), db_entry.page_size, entry));
             }
         }
         per_shard.push((shard, tables));
@@ -267,25 +236,4 @@ fn write_bad_table_dir<W: Write>(
         }
     }
     Ok(())
-}
-
-fn write_bad_table_dir_page<W: Write>(
-    out: &mut W,
-    globals: &Globals,
-    shard_id: u32,
-    db: &str,
-    vpid: u64,
-    page_io: &page_io::PageRead,
-) -> Result<()> {
-    let reason = match page_io {
-        page_io::PageRead::BlockFileMissing { file_id } => {
-            format!("block file {file_id}.block missing")
-        }
-        page_io::PageRead::BlockFileTruncated { file_id, size, .. } => {
-            format!("block {file_id} truncated (size={size})")
-        }
-        page_io::PageRead::IoError { source, .. } => format!("io error: {source}"),
-        page_io::PageRead::Ok(_) => "page unreadable (tolerated)".to_string(),
-    };
-    write_bad_table_dir(out, globals, shard_id, db, vpid, &reason)
 }

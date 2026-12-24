@@ -159,14 +159,13 @@ fn read_meta_page(shard: &dir::ShardDir, locate: &Locate) -> Option<Vec<(String,
     crate::meta::decode_meta_page(&buf).ok()
 }
 
-/// Read a single table directory leaf page.
+/// Walk a table directory btree (its root is an internal page once it splits).
 fn read_table_dir(shard: &dir::ShardDir, locate: &Locate, vpid: u64) -> Option<Vec<(String, u64)>> {
-    let coord = locate
-        .resolve(vpid, crate::pid::Strategy::MateThenArithmetic)
-        .ok()?;
-    let buf = match page_io::read_page(shard, coord) {
-        page_io::PageRead::Ok(b) => b,
-        _ => return None,
-    };
-    crate::meta::list_table_dir_leaf(&buf).ok()
+    let (entries, _complete) = crate::commands::rescue::scan_table_dir(shard, locate, vpid);
+    Some(
+        entries
+            .into_iter()
+            .map(|entry| (entry.name, entry.root_vpid))
+            .collect(),
+    )
 }

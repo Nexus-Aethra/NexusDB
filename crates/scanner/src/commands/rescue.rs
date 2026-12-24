@@ -290,8 +290,8 @@ pub(crate) fn discover_tables_checked(
         if !complete {
             readable = false;
         }
-        for (name, root_vpid) in entries {
-            out.push((db_entry.name.clone(), name, root_vpid));
+        for entry in entries {
+            out.push((db_entry.name.clone(), entry.name, entry.root_vpid));
         }
     }
     (out, readable)
@@ -299,11 +299,14 @@ pub(crate) fn discover_tables_checked(
 
 /// Walk one `TableDirectory` btree. Returns every decodable entry plus whether
 /// the whole directory was structurally sound.
-fn scan_table_dir(
+///
+/// The root is an internal page once the directory outgrew one leaf, so every
+/// reachable leaf has to be visited (the same walker backs `dbs` and `blame`).
+pub(crate) fn scan_table_dir(
     shard: &dir::ShardDir,
     locate: &Locate,
     root_vpid: u64,
-) -> (Vec<(String, u64)>, bool) {
+) -> (Vec<crate::meta::TableDirEntry>, bool) {
     let mut entries = Vec::new();
     let mut complete = true;
     let mut visited: BTreeSet<u64> = BTreeSet::new();
@@ -345,7 +348,7 @@ fn scan_table_dir(
                 if decoded.error.is_some() || decoded.end != report.free_off as usize {
                     complete = false;
                 }
-                entries.extend(decoded.entries.into_iter().map(|e| (e.name, e.root_vpid)));
+                entries.extend(decoded.entries);
             }
             PageType::Internal => {
                 let (children, ok) =
