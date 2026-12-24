@@ -188,6 +188,7 @@ impl StorageEngine {
             commit_epoch: crate::snapshot::CommitEpoch::ZERO,
             vector_tables: std::collections::HashMap::new(),
             extent_allocator,
+            txn_replay_required: false,
         };
         // ⭐ M3-1b: 加载持久化统计 (缺失/损坏 → 空统计, 无碍)
         engine.load_stats();

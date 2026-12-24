@@ -164,6 +164,11 @@ pub struct StorageEngine {
         std::collections::HashMap<(String, String), crate::vector_table::VectorTable>,
     /// Global bump allocator for contiguous vector extents inside .block files.
     pub(crate) extent_allocator: crate::extent::ExtentAllocator,
+    /// A staged transaction's TxnCommit record is durable but its publish phase
+    /// failed. Recovery replays the whole transaction, so WAL segments holding
+    /// that commit must survive until then: purging them (clean close or
+    /// watermark drop) would persist only the published prefix and lose the rest.
+    pub(crate) txn_replay_required: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]

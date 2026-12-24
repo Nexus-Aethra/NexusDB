@@ -66,8 +66,12 @@ fn scan_block_file_recovers_vector_meta_and_chain_pages() {
     drop(f);
 
     let mut fill = std::collections::HashMap::new();
-    let (_max, _last, seen) = scan_block_file(0, &path, &mut fill).unwrap();
+    let (max_vpid, _last, seen) = scan_block_file(0, &path, &mut fill).unwrap();
     assert!(seen, "vector pages must be observed by the scan");
+    assert_eq!(
+        max_vpid, 9,
+        "the vpid high-water mark must include the COW chain page"
+    );
     let meta_pid = crate::types::offset_to_pid_sized(0, 0, 0, page_size);
     let chain_pid = crate::types::offset_to_pid_sized(0, 0, 1, page_size);
     assert_eq!(

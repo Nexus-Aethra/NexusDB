@@ -77,7 +77,24 @@ impl DbRegistry {
                 // failed, so keep in-process reads on the new root instead of
                 // the stale pre-split one.
                 self.open_db(db)?.update_table_root(table, root_vpid);
-                return Err(e.into());
+                // Retry once: the update is an idempotent in-place value write,
+                // and a transient batch failure would otherwise leave the
+                // directory entry on disk pointing at the pre-split root.
+                let retry = self
+                    .open_db(db)?
+                    .table_dir_mut()
+                    .update_table(pager, table, root_vpid)
+                    .await;
+                match retry {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(RegistryError::TableNotFound(
+                            db.to_string(),
+                            table.to_string(),
+                        ));
+                    }
+                    Err(_) => return Err(e.into()),
+                }
             }
         }
         // The directory entry now points at the new root, so mirror it in the

@@ -266,6 +266,9 @@ impl StorageEngine {
             w.append_txn_commit(&first_db, &first_table, txn_id, last_seq + 1)?;
         }
         self.wal_barrier().await?;
+        // WAL off means no TxnCommit exists, so a publish failure can never be
+        // repaired by replay; the two cases must not share one error.
+        let wal_enabled = self.wal.is_some();
 
         // Publish phase: handle mappings + B+Tree inserts (idempotent on replay).
         let publish_result: Result<(), RegistryError> = async {
@@ -327,13 +330,20 @@ impl StorageEngine {
         }
         .await;
         if let Err(e) = publish_result {
-            // The TxnCommit record is durable, so a crash or a later replay
-            // applies the whole transaction. Surface the committed-but-
-            // unpublished state instead of implying the transaction aborted.
-            return Err(RegistryError::TxnCommittedButPublishFailed {
-                txn_id,
-                detail: e.to_string(),
-            });
+            if wal_enabled {
+                // The TxnCommit record is durable, so recovery applies the whole
+                // transaction. Keep WAL segments alive until that happens (see
+                // txn_replay_required guards in close/watermark drop) and tell
+                // the caller the commit exists instead of implying an abort.
+                self.txn_replay_required = true;
+                return Err(RegistryError::TxnCommittedButPublishFailed {
+                    txn_id,
+                    detail: e.to_string(),
+                });
+            }
+            return Err(RegistryError::TableOp(format!(
+                "transaction {txn_id} partially applied with WAL disabled: {e}"
+            )));
         }
 
         // Feed index bloom filters (only-add; false positives harmless).

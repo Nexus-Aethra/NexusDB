@@ -53,7 +53,12 @@ impl StorageEngine {
         self.save_stats();
         // ⭐ WAL (F60): 正常关闭 = 全量已落盘, 全部段可删 (重启免重放).
         // 删除失败必须向上传播, 避免残留旧段在下次启动被重放.
-        if let Some(w) = self.wal.take() {
+        //
+        // 例外: 已提交但发布失败的事务只有 WAL 里的 TxnCommit 能补齐, 删段会
+        // 把可见状态永久固化成"只有前缀". 此时保留段, 交给下次 open 重放.
+        if let Some(w) = self.wal.take()
+            && !self.txn_replay_required
+        {
             w.purge_all()?;
         }
         Ok(())
@@ -120,6 +125,7 @@ impl StorageEngine {
             && !self.pager.has_dirty_nowchunks()
             && self.segments_clean()
             && self.vector_tables_checkpointed()
+            && !self.txn_replay_required
         {
             self.mark_vector_free_extents_durable();
             if let Some(w) = self.wal.as_mut() {
