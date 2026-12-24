@@ -188,6 +188,23 @@ impl MetaPage {
         Ok(())
     }
 
+    /// Update the recorded table-directory root for an existing db while
+    /// keeping its immutable page size. Returns false when the db is absent.
+    ///
+    /// The directory is a btree: when its root leaf splits, the tree adopts a
+    /// new internal root that lives only in `DbHandle::table_dir` until it is
+    /// written back here. Without this write-back a reopen starts at the old
+    /// (now left-half) leaf and silently loses the right half of the tables.
+    pub fn update_db_root(&mut self, name: &str, root_vpid: u64) -> bool {
+        match self.dbs.get_mut(name) {
+            Some(entry) => {
+                entry.root_vpid = root_vpid;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// 删除一个 db. 返回 true 表示存在并删除, false 表示不存在.
     ///
     /// ⭐ T12.14: 注意, 不从 resolver 删除 name (id 永不重用).

@@ -39,16 +39,21 @@ impl TableDirectory {
     pub async fn open(root_vpid: Vpid, pager: &mut Pager) -> Result<Self, TableDirError> {
         let page = pager.read(root_vpid).await?;
         page_check_magic(&page).map_err(|_| TableDirError::BadMagic)?;
-        let v = page::page_vpid(&page);
-        if v != root_vpid {
-            return Err(TableDirError::InvalidVpid {
-                expected: root_vpid,
-                got: v,
-            });
-        }
         let pt = page_type(&page);
         if pt != PageType::Leaf && pt != PageType::Internal {
             return Err(TableDirError::InvalidPageType { got: pt });
+        }
+        // Internal pages reuse the header vpid field as `first_child` (page
+        // crate convention), so only a leaf root carries its own vpid. A
+        // split directory root is internal and must be accepted here.
+        if pt == PageType::Leaf {
+            let v = page::page_vpid(&page);
+            if v != root_vpid {
+                return Err(TableDirError::InvalidVpid {
+                    expected: root_vpid,
+                    got: v,
+                });
+            }
         }
         let page_size = page.len() as u16;
         if !is_supported_page_size(page_size as usize) {

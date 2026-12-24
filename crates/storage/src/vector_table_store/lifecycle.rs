@@ -72,9 +72,9 @@ impl StorageEngine {
                 ))),
             };
         }
-        let db_handle = self.registry.open_db(db)?;
-        let root = db_handle
-            .create_table_vector(&mut self.pager, table, page_size, index_type)
+        let root = self
+            .registry
+            .create_table_vector(&mut self.pager, db, table, page_size, index_type)
             .await?;
         let entry = TableEntry::vector(root, page_size, index_type);
         self.commit_epoch.advance();
