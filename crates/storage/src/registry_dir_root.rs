@@ -174,10 +174,14 @@ impl DbRegistry {
             }
         };
         if dropped {
-            // Inserting the table may have split the directory btree. A failed
-            // MetaPage write-back here stays retryable (the in-memory catalog
-            // rolled back); a later create/flush retries persist_table_dir_root.
-            self.persist_table_dir_root(pager, db).await?;
+            // Inserting the table may have split the directory btree; the old
+            // MetaPage root then points at the left half only. A failed
+            // write-back here must fail-stop until reopen (close retries the
+            // root write-back before retaining the WAL).
+            if let Err(e) = self.persist_table_dir_root(pager, db).await {
+                self.replay_required = true;
+                return Err(e);
+            }
         }
         Ok(())
     }

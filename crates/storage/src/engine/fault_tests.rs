@@ -4,7 +4,7 @@ use std::path::Path;
 
 use crate::engine::{OpenOptions, StorageEngine};
 use crate::registry::RegistryError;
-use crate::types::{IoBackend, IoBackendConfig};
+use crate::types::{IoBackend, IoBackendConfig, PAGE_SIZE};
 use crate::vector_table::VectorIndexType;
 use crate::wal::{WalMode, WalWriter};
 
@@ -373,6 +373,170 @@ fn non_txn_split_root_failure_fails_stop_and_replays() {
             );
         }
         reopened.close().await.expect("close 2");
+    });
+}
+
+/// close() must sync the WAL tail before any fallible flush step, so an early
+/// error return cannot lose a buffered delete and let replay resurrect a key.
+#[test]
+fn close_barrier_survives_an_early_flush_error() {
+    run_async(async {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let mut engine = StorageEngine::open(opts(&root, WalMode::Periodic))
+            .await
+            .expect("open");
+        engine.create_db("app").await.expect("create db");
+        engine
+            .create_table("app", "kv")
+            .await
+            .expect("create table");
+        engine.flush().await.expect("flush ddl");
+        engine
+            .table_put("app", "kv", b"k", b"v")
+            .await
+            .expect("put");
+        engine.wal_barrier().await.expect("barrier put");
+        engine.wal_seal().expect("seal put segment");
+        assert!(
+            engine
+                .table_delete("app", "kv", b"k")
+                .await
+                .expect("delete")
+        );
+
+        // Force close() to fail in persist_all_table_dir_roots after the
+        // leading barrier: free the MetaPage mapping and pretend the db
+        // directory root moved.
+        let meta_pid = engine.meta().read(0).expect("meta vpid mapped");
+        let original_root = engine
+            .registry
+            .open_db("app")
+            .expect("db handle")
+            .table_dir
+            .root_vpid;
+        engine.meta().free_slot(0);
+        engine
+            .registry
+            .open_db("app")
+            .expect("db handle")
+            .table_dir
+            .root_vpid = original_root + 100;
+        assert!(
+            engine.close().await.is_err(),
+            "close must surface the MetaPage write failure"
+        );
+        let _ = meta_pid;
+
+        // Deleting the fake in-memory root change never reached disk; the
+        // active WAL segment retained by the early error must still contain
+        // the synced delete.
+        let mut reopened = StorageEngine::open(opts(&root, WalMode::Periodic))
+            .await
+            .expect("reopen");
+        assert_eq!(
+            reopened.table_get("app", "kv", b"k").await.expect("get"),
+            None,
+            "close must sync the active WAL segment before flushing can fail"
+        );
+        reopened.close().await.expect("close 2");
+    });
+}
+
+/// A failed directory-root write-back during flush() (persist_all) must
+/// fail-stop further mutations.
+#[test]
+fn failed_flush_dir_root_write_marks_replay_required() {
+    run_async(async {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let mut engine = StorageEngine::open(opts(&root, WalMode::Off))
+            .await
+            .expect("open");
+        engine.create_db("app").await.expect("create db");
+        engine
+            .create_table("app", "kv")
+            .await
+            .expect("create table");
+        let meta_pid = engine.meta().read(0).expect("meta vpid mapped");
+        let original_root = engine
+            .registry
+            .open_db("app")
+            .expect("db handle")
+            .table_dir
+            .root_vpid;
+        engine.meta().free_slot(0);
+        engine
+            .registry
+            .open_db("app")
+            .expect("db handle")
+            .table_dir
+            .root_vpid = original_root + 1;
+        engine
+            .flush()
+            .await
+            .expect_err("flush must fail when the directory root cannot be written");
+        assert!(engine.replay_required());
+        assert!(matches!(
+            engine.table_put("app", "kv", b"k", b"v").await,
+            Err(RegistryError::ReplayRequired)
+        ));
+
+        // Restore the mapping/root so close can finish cleanly.
+        engine
+            .registry
+            .open_db("app")
+            .expect("db handle")
+            .table_dir
+            .root_vpid = original_root;
+        engine.meta().write(0, meta_pid);
+        engine.close().await.expect("close");
+    });
+}
+
+/// Low-level and maintenance writers must also fail-stop while replay is
+/// pending.
+#[test]
+fn replay_required_guards_low_level_and_maintenance_writers() {
+    run_async(async {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let mut engine = StorageEngine::open(opts(&root, WalMode::Off))
+            .await
+            .expect("open");
+        engine.create_db("app").await.expect("create db");
+        engine
+            .create_table("app", "kv")
+            .await
+            .expect("create table");
+        engine.registry.replay_required = true;
+
+        assert!(engine.put([0u8; PAGE_SIZE]).await.is_err());
+        assert!(matches!(
+            engine.create_table_directory().await,
+            Err(crate::table_directory::TableDirError::PageOp(_))
+        ));
+        assert!(matches!(
+            engine.maybe_segment_maintenance().await,
+            Err(RegistryError::ReplayRequired)
+        ));
+        assert!(matches!(
+            engine.run_segment_maintenance().await,
+            Err(RegistryError::ReplayRequired)
+        ));
+        assert!(matches!(
+            engine.compact_segment_store("app").await,
+            Err(RegistryError::ReplayRequired)
+        ));
+        assert!(matches!(
+            engine.purge_segment_tombstones("app", "kv").await,
+            Err(RegistryError::ReplayRequired)
+        ));
+        assert!(matches!(
+            engine.ensure_table("app", "fresh").await,
+            Err(RegistryError::ReplayRequired)
+        ));
+        engine.close().await.expect("close");
     });
 }
 

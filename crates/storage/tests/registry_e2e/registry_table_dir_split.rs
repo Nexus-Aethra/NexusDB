@@ -128,8 +128,9 @@ fn drop_db_write_failure_keeps_db_and_retries() {
     });
 }
 
-/// A failed MetaPage write must leave the recorded root unchanged (so the
-/// write-back stays retryable) and must not leave a half-created table behind.
+/// A failed MetaPage write must fail-stop mutations until the root is written
+/// back on close; reopening then sees every committed table in the split
+/// directory and none of the rolled-back one.
 #[test]
 fn table_directory_root_write_failure_is_retryable() {
     run_async(async move {
@@ -161,12 +162,17 @@ fn table_directory_root_write_failure_is_retryable() {
             "failed create must be rolled back from the in-memory catalog"
         );
 
-        // Restore META_VPID; the next catalog mutation retries the write-back.
+        // The directory root split and the rollback left the MetaPage root
+        // stale: mutations must fail-stop until the root is persisted.
         e.meta().write(0, meta_pid);
-        e.create_table("big", "after_retry")
-            .await
-            .expect("retry create");
-        created.push("after_retry".to_string());
+        assert!(
+            matches!(
+                e.create_table("big", "after_retry").await,
+                Err(storage::registry::RegistryError::ReplayRequired)
+            ),
+            "stale directory root must fail-stop new mutations"
+        );
+        // close() retries the directory root write-back and keeps the WAL.
         e.close().await.expect("close");
 
         let mut e2 = StorageEngine::open(opts).await.expect("reopen");
