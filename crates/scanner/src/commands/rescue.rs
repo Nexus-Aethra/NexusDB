@@ -242,36 +242,55 @@ pub(crate) fn discover_tables(
     shard: &dir::ShardDir,
     locate: &Locate,
 ) -> Vec<(String, String, u64)> {
+    discover_tables_checked(shard, locate).0
+}
+
+/// Discover all (db, table, root_vpid) triples, plus whether the catalog could
+/// be decoded at all.
+///
+/// A `TableDirectory` is a real btree: once it splits, its root is an internal
+/// page. Reading only the root as a leaf used to drop every table of that db
+/// silently, so every leaf has to be visited.
+pub(crate) fn discover_tables_checked(
+    shard: &dir::ShardDir,
+    locate: &Locate,
+) -> (Vec<(String, String, u64)>, bool) {
     let mut out = Vec::new();
     let meta_vpid = match locate.resolve(0, crate::pid::Strategy::MateThenArithmetic) {
         Ok(c) => c,
-        Err(_) => return out,
+        Err(_) => return (out, false),
     };
     let meta_buf = match page_io::read_page(shard, meta_vpid) {
         page_io::PageRead::Ok(b) => b,
-        _ => return out,
+        _ => return (out, false),
     };
     let dbs = match crate::meta::decode_meta_page(&meta_buf) {
         Ok(v) => v,
-        Err(_) => return out,
+        Err(_) => return (out, false),
     };
     for (db, table_dir_vpid) in &dbs {
-        let td_coord =
-            match locate.resolve(*table_dir_vpid, crate::pid::Strategy::MateThenArithmetic) {
+        let mut leaves = Vec::new();
+        tree::walk_tree(shard, locate, *table_dir_vpid, false, |node| {
+            if matches!(node.page_type, Some(page::PageType::Leaf)) {
+                leaves.push(node.vpid);
+            }
+        });
+        for leaf_vpid in leaves {
+            let coord = match locate.resolve(leaf_vpid, crate::pid::Strategy::MateThenArithmetic) {
                 Ok(c) => c,
                 Err(_) => continue,
             };
-        let td_buf = match page_io::read_page(shard, td_coord) {
-            page_io::PageRead::Ok(b) => b,
-            _ => continue,
-        };
-        let tables = match crate::meta::list_table_dir_leaf(&td_buf) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        for (table, root_vpid) in &tables {
-            out.push((db.clone(), table.clone(), *root_vpid));
+            let buf = match page_io::read_page(shard, coord) {
+                page_io::PageRead::Ok(b) => b,
+                _ => continue,
+            };
+            let Ok(entries) = crate::meta::list_table_dir_entries(&buf) else {
+                continue;
+            };
+            for entry in entries {
+                out.push((db.clone(), entry.name, entry.root_vpid));
+            }
         }
     }
-    out
+    (out, true)
 }

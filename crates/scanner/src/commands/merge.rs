@@ -307,9 +307,10 @@ impl MergeFormat {
 /// Resolve the (db, table) that owns `tree_root` so WAL replay can be scoped.
 ///
 /// Explicit `--db`/`--table` wins (needed when the catalog is unreadable in a
-/// rescue); otherwise the catalog is consulted and must name exactly one table.
-/// Ambiguity or a miss is an error rather than a fallback: replaying another
-/// table's records would corrupt the export.
+/// rescue), but a readable catalog must confirm it: replaying a table that does
+/// not own `tree_root` would mix another table's records, which is exactly what
+/// this scoping exists to prevent. Ambiguity or a miss is an error rather than
+/// a fallback.
 fn resolve_wal_target(
     layout: &dir::DataDir,
     globals: &Globals,
@@ -317,42 +318,69 @@ fn resolve_wal_target(
     db_filter: Option<&str>,
     table_filter: Option<&str>,
 ) -> Result<(String, String)> {
-    match (db_filter, table_filter) {
-        (Some(db), Some(table)) => Ok((db.to_string(), table.to_string())),
-        (None, None) => {
-            let mut matches: Vec<(String, String)> = Vec::new();
-            for shard in &layout.shards {
-                let Ok(locate) = Locate::open_with_override(shard, globals.block_file_id_override)
-                else {
-                    continue;
-                };
-                for (db, table, root) in crate::commands::rescue::discover_tables(shard, &locate) {
-                    if root == tree_root && !matches.iter().any(|(d, t)| *d == db && *t == table) {
-                        matches.push((db, table));
-                    }
-                }
-            }
-            match matches.len() {
-                1 => Ok(matches.pop().expect("len checked")),
-                0 => Err(ScannerError::InvalidFlags(format!(
-                    "merge: cannot resolve which table owns root vpid {tree_root}; \
-                     pass --db and --table to scope WAL replay"
-                ))),
-                _ => {
-                    let names = matches
-                        .iter()
-                        .map(|(db, table)| format!("{db}.{table}"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    Err(ScannerError::InvalidFlags(format!(
-                        "merge: root vpid {tree_root} matches multiple tables ({names}); \
-                         pass --db and --table to scope WAL replay"
-                    )))
-                }
+    // Every (db, table, root) the catalog still describes, deduped across
+    // shards. A damaged catalog may yield nothing, which is why readability is
+    // tracked separately from an empty result.
+    let mut catalog: Vec<(String, String, u64)> = Vec::new();
+    let mut catalog_readable = false;
+    for shard in &layout.shards {
+        let Ok(locate) = Locate::open_with_override(shard, globals.block_file_id_override) else {
+            continue;
+        };
+        let (found, readable) = crate::commands::rescue::discover_tables_checked(shard, &locate);
+        catalog_readable |= readable;
+        for (db, table, root) in found {
+            if !catalog
+                .iter()
+                .any(|(d, t, r)| *d == db && *t == table && *r == root)
+            {
+                catalog.push((db, table, root));
             }
         }
-        _ => Err(ScannerError::InvalidFlags(
+    }
+
+    if let (Some(db), Some(table)) = (db_filter, table_filter) {
+        if catalog_readable
+            && !catalog
+                .iter()
+                .any(|(d, t, root)| d == db && t == table && *root == tree_root)
+        {
+            return Err(ScannerError::InvalidFlags(format!(
+                "merge: catalog does not map root vpid {tree_root} to {db}.{table}; \
+                 omit --db/--table to auto-resolve from the catalog"
+            )));
+        }
+        return Ok((db.to_string(), table.to_string()));
+    }
+    if db_filter.is_some() || table_filter.is_some() {
+        return Err(ScannerError::InvalidFlags(
             "merge: pass both --db and --table (or neither) to scope WAL replay".into(),
-        )),
+        ));
+    }
+
+    let matches: Vec<&(String, String, u64)> = catalog
+        .iter()
+        .filter(|(_, _, root)| *root == tree_root)
+        .collect();
+    match matches.len() {
+        1 => {
+            let (db, table, _) = matches[0];
+            Ok((db.clone(), table.clone()))
+        }
+        0 => Err(ScannerError::InvalidFlags(format!(
+            "merge: cannot resolve which table owns root vpid {tree_root} \
+             (catalog empty or unreadable); pass --db and --table to scope WAL replay"
+        ))),
+        _ => {
+            let names = matches
+                .iter()
+                .map(|(db, table, _)| format!("{db}.{table}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(ScannerError::InvalidFlags(format!(
+                "merge: root vpid {tree_root} matches multiple tables ({names}); \
+                 pass --db and --table to scope WAL replay"
+            )))
+        }
     }
 }

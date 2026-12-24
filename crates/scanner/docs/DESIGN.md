@@ -375,18 +375,18 @@ are inspected, not applied.
 The full rescue pipeline. **Not implemented in the first three PRs.**
 
 ```
-nexusdb-scanner --dir <PATH> merge -tree <root_vpid> -out <PATH>
-                [-include-wal]
+nexusdb-scanner --dir <PATH> merge <root_vpid> [-f kv|json] [--include-wal]
+                [--db <DB> --table <TABLE>]
 ```
 
 Runs `export` against the current page pool and, optionally, replays unapplied
 WAL segments on top. WAL segments are per-shard and shared by every table in
-that shard, so `--include-wal` replays only the records of the table that owns
-`<root_vpid>`: pass `--db` and `--table` to select it explicitly, or let the
-command resolve it from the catalog (it fails rather than mixing tables when
-the owner cannot be determined). The output file is a deterministic, sorted
-(jsonl / nsv) stream suitable for piping into a fresh NexusDB instance via
-any ingest tool we provide later.
+that shard, so `--include-wal` only replays the records of the table that owns
+`<root_vpid>`: pass `--db` and `--table` (together, and only with
+`--include-wal`) to select it explicitly, or let the command resolve it from the
+catalog. An ambiguous or unresolvable root is an error, never a mixed-table
+replay. The output file is a deterministic, sorted (jsonl / nsv) stream suitable
+for piping into a fresh NexusDB instance via any ingest tool we provide later.
 
 ---
 

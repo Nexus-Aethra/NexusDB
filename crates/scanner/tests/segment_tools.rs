@@ -409,3 +409,75 @@ fn merge_include_wal_ignores_other_tables() {
     assert_eq!(summary["wal_dels"], 0);
     assert_eq!(summary["wal_skipped_other_table"], 3);
 }
+
+/// An explicit scope that does not own the exported root must fail: replaying
+/// it would mix another table's records, which is the bug this scoping fixes.
+#[test]
+fn merge_include_wal_rejects_mismatched_scope() {
+    let fx = setup_segment_v2(2);
+    let (_stdout, stderr, code) = run_scan(
+        &fx.root,
+        true,
+        &[
+            "--json",
+            "merge",
+            "2",
+            "-f",
+            "json",
+            "--include-wal",
+            "--db",
+            "app",
+            "--table",
+            "other",
+        ],
+    );
+    assert_eq!(
+        code, 2,
+        "mismatched --db/--table must fail instead of replaying another table"
+    );
+    assert!(
+        stderr.contains("does not map root vpid"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn merge_include_wal_requires_paired_scope_flags() {
+    let fx = setup_segment_v2(2);
+    let (_stdout, stderr, code) = run_scan(
+        &fx.root,
+        true,
+        &[
+            "--json",
+            "merge",
+            "2",
+            "-f",
+            "json",
+            "--include-wal",
+            "--db",
+            "app",
+        ],
+    );
+    assert_eq!(code, 2, "a lone --db must fail");
+    assert!(
+        stderr.contains("pass both --db and --table"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn merge_scope_flags_require_include_wal() {
+    let fx = setup_segment_v2(2);
+    let (_stdout, stderr, code) = run_scan(
+        &fx.root,
+        true,
+        &[
+            "--json", "merge", "2", "-f", "json", "--db", "app", "--table", "kv",
+        ],
+    );
+    assert_eq!(code, 2, "--db/--table without --include-wal must fail");
+    assert!(
+        stderr.contains("require --include-wal"),
+        "unexpected stderr: {stderr}"
+    );
+}
