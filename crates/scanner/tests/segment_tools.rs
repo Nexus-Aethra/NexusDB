@@ -441,6 +441,41 @@ fn merge_include_wal_rejects_mismatched_scope() {
     );
 }
 
+/// An explicit scope that matches the catalog must still be accepted: the
+/// mismatched-scope validation must not block a legitimate rescue run.
+#[test]
+fn merge_include_wal_accepts_matching_scope() {
+    let fx = setup_segment_v2(2);
+    let encoded = hex::decode(phys_key("key000")).unwrap();
+    let segment = v2_frame("app", "kv", 3, &encoded, Some(b"scoped-update"), 1);
+    std::fs::write(fx.root.join("shard_0.wal.000001"), &segment).unwrap();
+
+    let (stdout, stderr, code) = run_scan(
+        &fx.root,
+        true,
+        &[
+            "--json",
+            "merge",
+            "2",
+            "-f",
+            "json",
+            "--include-wal",
+            "--db",
+            "app",
+            "--table",
+            "kv",
+        ],
+    );
+    assert_eq!(code, 0, "matching scope must be accepted: {stderr}");
+    let rows = json_lines(&stdout);
+    let summary = rows
+        .iter()
+        .find(|r| r["type"] == "summary")
+        .unwrap_or_else(|| panic!("summary expected: {stdout}"));
+    assert_eq!(summary["wal_puts"], 1, "scoped WAL put must apply");
+    assert_eq!(summary["wal_skipped_other_table"], 0);
+}
+
 #[test]
 fn merge_include_wal_requires_paired_scope_flags() {
     let fx = setup_segment_v2(2);

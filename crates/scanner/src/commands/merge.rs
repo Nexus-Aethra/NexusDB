@@ -340,15 +340,25 @@ fn resolve_wal_target(
     }
 
     if let (Some(db), Some(table)) = (db_filter, table_filter) {
-        if catalog_readable
-            && !catalog
+        // Reject only when a fully readable catalog names a different owner for
+        // this root. A damaged or partial catalog proves nothing, and rescue is
+        // exactly when the operator must be able to name the table by hand.
+        if catalog_readable {
+            let owners: Vec<&(String, String, u64)> = catalog
                 .iter()
-                .any(|(d, t, root)| d == db && t == table && *root == tree_root)
-        {
-            return Err(ScannerError::InvalidFlags(format!(
-                "merge: catalog does not map root vpid {tree_root} to {db}.{table}; \
-                 omit --db/--table to auto-resolve from the catalog"
-            )));
+                .filter(|(_, _, root)| *root == tree_root)
+                .collect();
+            if !owners.is_empty() && !owners.iter().any(|(d, t, _)| d == db && t == table) {
+                let names = owners
+                    .iter()
+                    .map(|(d, t, _)| format!("{d}.{t}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(ScannerError::InvalidFlags(format!(
+                    "merge: catalog does not map root vpid {tree_root} to {db}.{table} (found {names}); \
+                     pass the owning table or omit --db/--table"
+                )));
+            }
         }
         return Ok((db.to_string(), table.to_string()));
     }

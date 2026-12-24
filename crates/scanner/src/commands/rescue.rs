@@ -268,23 +268,37 @@ pub(crate) fn discover_tables_checked(
         Ok(v) => v,
         Err(_) => return (out, false),
     };
+    // Readable means the whole catalog decoded, not just the MetaPage: one bad
+    // table-directory page or unreadable leaf leaves the table list incomplete,
+    // and callers must not treat a partial list as authoritative.
+    let mut readable = true;
     for (db, table_dir_vpid) in &dbs {
-        let mut leaves = Vec::new();
-        tree::walk_tree(shard, locate, *table_dir_vpid, false, |node| {
-            if matches!(node.page_type, Some(page::PageType::Leaf)) {
+        let mut leaves: Vec<u64> = Vec::new();
+        let summary = tree::walk_tree(shard, locate, *table_dir_vpid, false, |node| {
+            if matches!(node.page_type, Some(page::PageType::Leaf)) && node.bad.is_none() {
                 leaves.push(node.vpid);
             }
         });
+        if summary.bad > 0 || summary.unread > 0 || leaves.is_empty() {
+            readable = false;
+        }
         for leaf_vpid in leaves {
             let coord = match locate.resolve(leaf_vpid, crate::pid::Strategy::MateThenArithmetic) {
                 Ok(c) => c,
-                Err(_) => continue,
+                Err(_) => {
+                    readable = false;
+                    continue;
+                }
             };
             let buf = match page_io::read_page(shard, coord) {
                 page_io::PageRead::Ok(b) => b,
-                _ => continue,
+                _ => {
+                    readable = false;
+                    continue;
+                }
             };
             let Ok(entries) = crate::meta::list_table_dir_entries(&buf) else {
+                readable = false;
                 continue;
             };
             for entry in entries {
@@ -292,5 +306,5 @@ pub(crate) fn discover_tables_checked(
             }
         }
     }
-    (out, true)
+    (out, readable)
 }

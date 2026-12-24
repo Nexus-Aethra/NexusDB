@@ -77,7 +77,7 @@ nexusdb-scanner --dir /var/data/nexusdb wal list
 nexusdb-scanner --dir /var/data/nexusdb wal dump -seq 1
 
 # 6. Full rescue with WAL replay
-nexusdb-scanner --dir /var/data/nexusdb merge -tree 192 -include-wal -format json > full_rescue.ndjson
+nexusdb-scanner --dir /var/data/nexusdb merge 192 --include-wal -f json > full_rescue.ndjson
 
 # 7. Inspect the vpid map
 nexusdb-scanner --dir /var/data/nexusdb map
