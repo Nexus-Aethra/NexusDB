@@ -12,7 +12,6 @@ pub(super) fn process_task_batch(
     reply_bus_set: &Arc<crate::task_reply_bus::ReplyBusSet>,
     deferred_tasks: &mut VecDeque<(u64, ShardTask)>,
     tasks: Vec<(u64, ShardTask)>,
-    put_batching: bool,
     turn_budget: &ForegroundTurnBudget,
     should_shutdown: bool,
 ) -> usize {
@@ -23,11 +22,6 @@ pub(super) fn process_task_batch(
         // 轮末一次 fsync 后统一 push (N 个写共享一次 fsync)
         let strict = e.wal_mode() == storage::wal::WalMode::Strict;
         let mut held: Vec<(u32, crate::request::TaskResult)> = Vec::new();
-        // A network pipeline reaches a shard as many independent
-        // `BatchOp::Put`s.  Execute adjacent writes for one table via
-        // the existing storage batch path: it sorts keys and reuses a
-        // LeafGuide/page write batch.  Non-Put commands are strict
-        // barriers, preserving the observable order of SET/GET/DEL.
         let mut pending_tasks: VecDeque<_> = tasks.into();
         let mut previous_task_was_long = false;
         while !pending_tasks.is_empty() {
@@ -64,139 +58,6 @@ pub(super) fn process_task_batch(
                             op,
                         },
                     ));
-                continue;
-            }
-
-            if put_batching
-                && let crate::request::BatchOp::Put {
-                    db,
-                    table,
-                    key,
-                    val,
-                } = op
-            {
-                let mut replies = vec![PutReply {
-                    conn_id,
-                    req_id,
-                    worker_id,
-                    group,
-                }];
-                let mut pairs = vec![(key, val)];
-
-                // Keep the run contiguous: an intervening operation
-                // may observe or modify one of these keys.
-                while pairs.len() < PUT_RUN_MAX {
-                    let same_table = matches!(
-                        pending_tasks.front(),
-                        Some((
-                            _,
-                            crate::request::ShardTask {
-                                conn_id: next_conn_id,
-                                op: crate::request::BatchOp::Put { db: next_db, table: next_table, .. },
-                                ..
-                            }
-                        )) if next_conn_id == &conn_id
-                            && next_db == &db
-                            && next_table == &table
-                            && !blocked_vector_tasks.contains_key(next_conn_id)
-                    );
-                    if !same_table {
-                        break;
-                    }
-                    let (_, next) = pending_tasks.pop_front().expect("front checked above");
-                    let crate::request::ShardTask {
-                        conn_id,
-                        req_id,
-                        worker_id,
-                        group,
-                        op: crate::request::BatchOp::Put { key, val, .. },
-                    } = next
-                    else {
-                        unreachable!("front checked as Put")
-                    };
-                    replies.push(PutReply {
-                        conn_id,
-                        req_id,
-                        worker_id,
-                        group,
-                    });
-                    pairs.push((key, val));
-                    served_task_count += 1;
-                }
-
-                // A one-item run keeps the old single-Put path.  This
-                // avoids adding batch-vector/sort overhead for normal
-                // unpipelined clients and keeps its exact row-count
-                // accounting behaviour.
-                if pairs.len() == 1 {
-                    let (key, val) = pairs.pop().expect("one pair");
-                    let reply = replies.pop().expect("one reply");
-                    let result = if let Err(err) = block_on_io(e.ensure_table(&db, &table)) {
-                        crate::request::BatchResult::Error(err.to_string())
-                    } else {
-                        exec_task_op(
-                            e,
-                            &mut *vector_indices,
-                            crate::request::BatchOp::Put {
-                                db,
-                                table,
-                                key,
-                                val,
-                            },
-                        )
-                    };
-                    let tr = crate::request::TaskResult {
-                        conn_id: reply.conn_id,
-                        req_id: reply.req_id,
-                        group: reply.group,
-                        result,
-                    };
-                    if strict && e.wal_needs_sync() {
-                        held.push((reply.worker_id, tr));
-                    } else {
-                        reply_bus_set.get(reply.worker_id).push(tr);
-                    }
-                    if let Some(start) = task_start {
-                        let elapsed_ns = start.elapsed().as_nanos() as u64;
-                        if crate::PROBE.is_enabled() {
-                            crate::PROBE.task_exec_ns.record(elapsed_ns);
-                        }
-                        previous_task_was_long = turn_budget.task_is_long(elapsed_ns);
-                    }
-                    continue;
-                }
-
-                let batch_result = match block_on_io(e.ensure_table(&db, &table)) {
-                    Err(err) => crate::request::BatchResult::Error(err.to_string()),
-                    Ok(()) => match block_on_io(e.table_put_many(&db, &table, &pairs)) {
-                        Ok(()) => crate::request::BatchResult::PutOk,
-                        // A batch storage failure has no per-key
-                        // attribution.  Report the same error to every
-                        // original request rather than retrying a
-                        // partially-applied batch.
-                        Err(err) => crate::request::BatchResult::Error(err.to_string()),
-                    },
-                };
-                for reply in replies {
-                    let tr = crate::request::TaskResult {
-                        conn_id: reply.conn_id,
-                        req_id: reply.req_id,
-                        group: reply.group,
-                        result: batch_result.clone(),
-                    };
-                    if strict && e.wal_needs_sync() {
-                        held.push((reply.worker_id, tr));
-                    } else {
-                        reply_bus_set.get(reply.worker_id).push(tr);
-                    }
-                }
-                if let Some(start) = task_start {
-                    let elapsed_ns = start.elapsed().as_nanos() as u64;
-                    if crate::PROBE.is_enabled() {
-                        crate::PROBE.put_run_exec_ns.record(elapsed_ns);
-                    }
-                    previous_task_was_long = turn_budget.task_is_long(elapsed_ns);
-                }
                 continue;
             }
 

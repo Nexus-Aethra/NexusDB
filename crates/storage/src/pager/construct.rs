@@ -13,7 +13,7 @@ use crate::types::{
     CHUNKS_PER_BLOCK, DEFAULT_DB_NAME, DEFAULT_SHARD_ID, PageKey, PidLocation, ShardId,
 };
 
-use super::jobs::{COMPACT_MIN_INTERVAL_MS, META_LOG_DRAIN_INTERVAL_MS, next_bump_chunk};
+use super::jobs::{COMPACT_MIN_INTERVAL_MS, next_bump_chunk};
 use super::types::{Pager, PagerPathTrace};
 
 impl Pager {
@@ -84,15 +84,6 @@ impl Pager {
             meta_flush_due: false,
             meta_flush_promote_prefix: 0,
             meta_flush_failed: false,
-            // 首次 drain 立即触发 (缓冲非空时); 合并等满一个间隔或超字节阈值
-            last_meta_log_drain: std::time::Instant::now()
-                .checked_sub(std::time::Duration::from_millis(META_LOG_DRAIN_INTERVAL_MS))
-                .unwrap_or_else(std::time::Instant::now),
-            last_meta_log_merge: std::time::Instant::now(),
-            // 空闲回收 tick: 首次可立即触发 (有延迟释放时)
-            last_idle_reclaim: std::time::Instant::now()
-                .checked_sub(std::time::Duration::from_millis(500))
-                .unwrap_or_else(std::time::Instant::now),
             liveness: ChunkLiveness::new(),
             compact_inflight: false,
             pid_bump_next,
@@ -183,15 +174,6 @@ impl Pager {
             meta_flush_due: false,
             meta_flush_promote_prefix: 0,
             meta_flush_failed: false,
-            // 首次 drain 立即触发 (缓冲非空时); 合并等满一个间隔或超字节阈值
-            last_meta_log_drain: std::time::Instant::now()
-                .checked_sub(std::time::Duration::from_millis(META_LOG_DRAIN_INTERVAL_MS))
-                .unwrap_or_else(std::time::Instant::now),
-            last_meta_log_merge: std::time::Instant::now(),
-            // 空闲回收 tick: 首次可立即触发 (有延迟释放时)
-            last_idle_reclaim: std::time::Instant::now()
-                .checked_sub(std::time::Duration::from_millis(500))
-                .unwrap_or_else(std::time::Instant::now),
             liveness: ChunkLiveness::new(),
             compact_inflight: false,
             pid_bump_next,

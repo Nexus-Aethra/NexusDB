@@ -17,7 +17,7 @@ use storage::{StorageEngine, vector, vector_table::VectorIndexType};
 
 use crate::manager::block_on_io;
 use crate::vector_index::{
-    CpuComputeBackend, IndexError, IndexMetadata, IndexSearchRequest, VectorIndex, VectorRef,
+    CpuComputeBackend, IndexError, IndexMetadata, IndexSearchRequest, VectorRef,
 };
 use crate::vector_table_index::search_snapshot;
 
@@ -33,46 +33,33 @@ struct ScopeKey {
 
 /// Owns per-shard vector metadata/search helpers.
 pub struct VectorIndexManager {
-    #[allow(dead_code)]
-    root: PathBuf,
-    #[allow(dead_code)]
-    wal_mode: WalMode,
     backend: Arc<dyn crate::vector_index::ComputeBackend>,
     epoch: Arc<AtomicU64>,
     cache: HostVectorCache,
     metadata: HashMap<ScopeKey, IndexMetadata>,
 }
 
-pub type IndexManager = VectorIndexManager;
-
-impl Default for VectorIndexManager {
-    fn default() -> Self {
-        Self::new(PathBuf::from("./data/vector_arena"), WalMode::default())
-    }
-}
-
 impl VectorIndexManager {
-    pub fn new(root: PathBuf, wal_mode: WalMode) -> Self {
-        Self::with_backend(root, wal_mode, Arc::new(CpuComputeBackend))
+    /// Compatibility constructor; WAL/root ownership lives in StorageEngine.
+    pub fn new(_root: PathBuf, _wal_mode: WalMode) -> Self {
+        Self::with_backend(_root, _wal_mode, Arc::new(CpuComputeBackend))
     }
 
     pub fn with_backend(
-        root: PathBuf,
-        wal_mode: WalMode,
+        _root: PathBuf,
+        _wal_mode: WalMode,
         backend: Arc<dyn crate::vector_index::ComputeBackend>,
     ) -> Self {
-        Self::with_backend_and_epoch(root, wal_mode, backend, Arc::new(AtomicU64::new(0)))
+        Self::with_backend_and_epoch(_root, _wal_mode, backend, Arc::new(AtomicU64::new(0)))
     }
 
     pub fn with_backend_and_epoch(
-        root: PathBuf,
-        wal_mode: WalMode,
+        _root: PathBuf,
+        _wal_mode: WalMode,
         backend: Arc<dyn crate::vector_index::ComputeBackend>,
         epoch: Arc<AtomicU64>,
     ) -> Self {
         Self {
-            root,
-            wal_mode,
             backend,
             epoch,
             cache: HostVectorCache::with_budget(VectorBudget::default()),
@@ -100,18 +87,28 @@ impl VectorIndexManager {
         self.cache.stats()
     }
 
-    /// WAL sync/checkpoint is owned by the engine's shared shard WAL.
-    pub fn sync_wal(&mut self) -> Result<(), IndexError> {
-        Ok(())
+    /// Train (or retrain) a static IVF index over the table's live vectors.
+    pub fn train_ivf(
+        &mut self,
+        engine: &mut StorageEngine,
+        db: &str,
+        table: &str,
+        nlist: u32,
+        nprobe: u32,
+    ) -> Result<storage::IvfTrainSummary, IndexError> {
+        let summary = block_on_io(engine.train_vector_ivf(db, table, nlist, nprobe))
+            .map_err(storage_error)?;
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        Ok(summary)
     }
 
-    pub fn checkpoint(&mut self) -> Result<(), IndexError> {
-        Ok(())
-    }
-
-    /// Engine flush already seals vector tables before pager flush.
-    pub fn flush(&mut self) -> Result<(), IndexError> {
-        Ok(())
+    /// Perform a real idle-time vector checkpoint against the shared storage
+    /// engine and release obsolete WAL segments. Returns true when work ran.
+    pub fn checkpoint_with_engine(
+        &mut self,
+        engine: &mut StorageEngine,
+    ) -> Result<bool, IndexError> {
+        block_on_io(engine.checkpoint_vector_tables()).map_err(storage_error)
     }
 
     pub fn compact(&mut self, engine: &mut StorageEngine) -> Result<(), IndexError> {
@@ -342,10 +339,4 @@ impl VectorIndexManager {
 
 fn storage_error(error: RegistryError) -> IndexError {
     IndexError::Storage(error.to_string())
-}
-
-// Keep the old trait import used by callers/tests that only need metadata.
-#[allow(dead_code)]
-fn _vector_index_is_object_safe(index: &dyn VectorIndex) -> IndexMetadata {
-    index.metadata()
 }

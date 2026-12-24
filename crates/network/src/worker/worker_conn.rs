@@ -111,10 +111,10 @@ mod tests {
     }
 
     #[test]
-    fn coro_send_bytes_buffers_without_blocking_and_flushes_in_order() {
+    fn buffered_send_bytes_without_blocking_and_flushes_in_order() {
         let bus = Arc::new(TaskReplyBus::with_capacity(4));
         let (mut conn, mut client) = make_conn(bus, ProtocolKind::Resp);
-        conn.coro_worker = true;
+        conn.enable_epoll_write_buffering();
         set_small_sndbuf(conn.fd);
 
         let payload: Vec<u8> = (0..512 * 1024).map(|i| (i % 251) as u8).collect();
@@ -122,7 +122,7 @@ mod tests {
         conn.send_bytes(&payload);
         assert!(
             t0.elapsed() < Duration::from_millis(500),
-            "coro send_bytes 不得在调度线程阻塞"
+            "send_bytes 不得在调度线程阻塞"
         );
         assert!(conn.has_pending_output(), "小 sndbuf 下应留下待写缓冲");
         assert!(!conn.output_overflowed);
@@ -149,10 +149,10 @@ mod tests {
     }
 
     #[test]
-    fn coro_send_bytes_overflow_marks_connection_for_close() {
+    fn buffered_send_bytes_overflow_marks_connection_for_close() {
         let bus = Arc::new(TaskReplyBus::with_capacity(4));
         let (mut conn, _client) = make_conn(bus, ProtocolKind::Resp);
-        conn.coro_worker = true;
+        conn.enable_epoll_write_buffering();
         set_small_sndbuf(conn.fd);
 
         let payload = vec![b'x'; 8 * 1024 * 1024];
@@ -169,7 +169,6 @@ mod tests {
     fn queue_output_compacts_written_prefix_bounds_growth() {
         let bus = Arc::new(TaskReplyBus::with_capacity(4));
         let (mut conn, _client) = make_conn(bus, ProtocolKind::Resp);
-        conn.coro_worker = true;
 
         // 2MiB 缓冲中已有 1.5MiB 写入 socket; 再追加 1MiB 仍在上限内.
         // 旧实现不清已写前缀, write_buf.len() 会长到 3MiB 并随写入量无界增长.

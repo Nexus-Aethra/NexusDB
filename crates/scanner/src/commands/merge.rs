@@ -17,7 +17,7 @@ use std::io::Write;
 use crate::cli::Globals;
 use crate::dir;
 use crate::error::Result;
-use crate::output::OutputMode;
+use crate::output::{self, JsonObject, OutputMode};
 use crate::pid::Locate;
 use crate::tree;
 use crate::wal;
@@ -80,27 +80,108 @@ pub fn run<W: Write>(
         }
         segments.sort_by_key(|s| (s.shard_id, s.seq));
 
+        // First pass: decode each segment once and report torn tails / corrupt
+        // frames. A rescue export must never look complete when the WAL was
+        // truncated, so damage is counted instead of silently dropped.
+        let mut scans: Vec<wal::SegmentScan> = Vec::with_capacity(segments.len());
+        let mut committed: std::collections::HashSet<u64> = std::collections::HashSet::new();
         for seg in &segments {
-            match wal::read_wal_file(&seg.path) {
-                Ok(recs) => {
-                    for rec in &recs {
-                        match rec.value {
-                            Some(ref val) => {
-                                merged.insert(rec.pkey.clone(), val.clone());
-                                wal_puts += 1;
-                            }
-                            None => {
-                                merged.remove(&rec.pkey);
-                                wal_dels += 1;
-                            }
+            let data = match std::fs::read(&seg.path) {
+                Ok(data) => data,
+                Err(e) => {
+                    match globals.output_mode() {
+                        OutputMode::Human => {
+                            writeln!(&mut out, "[WAL-READ-ERROR] {}: {e}", seg.path.display()).ok();
+                        }
+                        OutputMode::Json => {
+                            let obj = JsonObject::new()
+                                .field("type", "wal_read_error")
+                                .field("path", seg.path.display().to_string())
+                                .field("error", e.to_string());
+                            output::json_row(&mut out, &obj).ok();
                         }
                     }
+                    wal_bad += 1;
+                    continue;
                 }
-                Err(e) => {
-                    if matches!(globals.output_mode(), OutputMode::Human) {
-                        writeln!(&mut out, "[WAL-READ-ERROR] {}: {e}", seg.path.display()).ok();
+            };
+            let scan = wal::scan_segment(&data);
+            match scan.end {
+                wal::SegmentEnd::CleanEof | wal::SegmentEnd::Complete { .. } => {}
+                wal::SegmentEnd::TornTail { offset } => {
+                    match globals.output_mode() {
+                        OutputMode::Human => {
+                            writeln!(
+                                &mut out,
+                                "[WAL-TORN-TAIL] {} offset={offset}",
+                                seg.path.display()
+                            )
+                            .ok();
+                        }
+                        OutputMode::Json => {
+                            let obj = JsonObject::new()
+                                .field("type", "wal_torn_tail")
+                                .field("path", seg.path.display().to_string())
+                                .field("offset", offset as u64);
+                            output::json_row(&mut out, &obj).ok();
+                        }
                     }
                     wal_bad += 1;
+                }
+                wal::SegmentEnd::Corrupt { offset, reason } => {
+                    match globals.output_mode() {
+                        OutputMode::Human => {
+                            writeln!(
+                                &mut out,
+                                "[WAL-CORRUPT] {} offset={offset} reason={reason}",
+                                seg.path.display()
+                            )
+                            .ok();
+                        }
+                        OutputMode::Json => {
+                            let obj = JsonObject::new()
+                                .field("type", "wal_corrupt")
+                                .field("path", seg.path.display().to_string())
+                                .field("offset", offset as u64)
+                                .field("reason", reason);
+                            output::json_row(&mut out, &obj).ok();
+                        }
+                    }
+                    wal_bad += 1;
+                }
+            }
+            for rec in &scan.records {
+                if rec.kind == wal::WalRecordKind::TxnCommit {
+                    committed.insert(rec.txn_id);
+                }
+            }
+            scans.push(scan);
+        }
+
+        // Second pass: replay only committed records, matching engine semantics.
+        for scan in &scans {
+            for rec in &scan.records {
+                if !matches!(rec.kind, wal::WalRecordKind::TxnCommit)
+                    && rec.txn_id != 0
+                    && !committed.contains(&rec.txn_id)
+                {
+                    continue;
+                }
+                match rec.kind {
+                    wal::WalRecordKind::SegmentPut => {
+                        if let Some(val) = &rec.value {
+                            merged.insert(rec.pkey.clone(), val.clone());
+                            wal_puts += 1;
+                        }
+                    }
+                    wal::WalRecordKind::SegmentDelete => {
+                        merged.remove(&rec.pkey);
+                        wal_dels += 1;
+                    }
+                    // TxnCommit and vector records do not carry segment-tree KV data.
+                    wal::WalRecordKind::TxnCommit
+                    | wal::WalRecordKind::VectorPut
+                    | wal::WalRecordKind::VectorDelete => {}
                 }
             }
         }
@@ -125,21 +206,45 @@ pub fn run<W: Write>(
     }
 
     // Summary
-    if matches!(globals.output_mode(), OutputMode::Human) {
-        writeln!(
-            &mut out,
-            "[MERGE-SUMMARY] page_pool: {} ok, {} bad; wal: {} puts, {} dels, {} bad; total rows: {}",
-            page_pool_ok, page_pool_bad, wal_puts, wal_dels, wal_bad, row_count
-        )
-        .ok();
+    match globals.output_mode() {
+        OutputMode::Human => {
+            writeln!(
+                &mut out,
+                "[MERGE-SUMMARY] page_pool: {} ok, {} bad; wal: {} puts, {} dels, {} bad; total rows: {}",
+                page_pool_ok, page_pool_bad, wal_puts, wal_dels, wal_bad, row_count
+            )
+            .ok();
+            if wal_bad > 0 {
+                writeln!(
+                    &mut out,
+                    "[WAL-DAMAGED] {} WAL segment(s) had damage; merged output may be incomplete",
+                    wal_bad
+                )
+                .ok();
+            }
+        }
+        OutputMode::Json => {
+            let obj = JsonObject::new()
+                .field("type", "summary")
+                .field("page_pool_ok", page_pool_ok)
+                .field("page_pool_bad", page_pool_bad)
+                .field("wal_puts", wal_puts)
+                .field("wal_dels", wal_dels)
+                .field("wal_bad", wal_bad)
+                .field("rows", row_count);
+            output::json_row(&mut out, &obj).ok();
+        }
     }
 
-    if row_count == 0 && page_pool_bad > 0 {
+    let zero_rows_bad_pages = row_count == 0 && page_pool_bad > 0;
+    if zero_rows_bad_pages && matches!(globals.output_mode(), OutputMode::Human) {
         writeln!(
             &mut out,
             "merge: zero rows emitted (all pages were bad or unreadable)"
         )
         .ok();
+    }
+    if wal_bad > 0 || zero_rows_bad_pages {
         Ok(1)
     } else {
         Ok(0)

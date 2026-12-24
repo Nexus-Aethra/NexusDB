@@ -72,7 +72,6 @@ identical across Windows / Linux / macOS. This means:
 | `thiserror` | error ergonomics |
 | `serde` / `serde_json` | JSON output |
 | `hex` | hex encoding |
-| `memmap2` (feature-gated) | large-file reads; platform-neutral wrapper itself |
 
 **Currently banned (would need a written exception):**
 

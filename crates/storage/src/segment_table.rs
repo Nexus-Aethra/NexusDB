@@ -19,9 +19,7 @@ pub use types::{SegPutResult, SegmentBackend, SegmentError, VECTOR_REF_VALUE_LEN
 pub(crate) use types::{encode_vector_ref, parse_vector_ref, payload_crc_required};
 pub use vector_ref::{delete_vector_ref, lookup_vector_ref, put_vector_ref, scan_vector_refs};
 #[allow(unused_imports)]
-pub(crate) use vector_ref::{
-    delete_vector_ref_raw, lookup_vector_ref_raw, put_vector_ref_raw, scan_vector_refs_mixed,
-};
+pub(crate) use vector_ref::{delete_vector_ref_raw, lookup_vector_ref_raw, put_vector_ref_raw};
 pub use write::{
     lookup_data_id, seg_table_delete, seg_table_delete_replay, seg_table_exists, seg_table_get,
     seg_table_put, seg_table_put_replay,

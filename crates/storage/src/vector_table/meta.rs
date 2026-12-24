@@ -7,9 +7,11 @@ use crate::vector::{self, VectorDtype, VectorMetric};
 use crate::wal::crc32;
 
 use super::error::VectorTableError;
+use super::ivf::{IvfListRange, IvfMeta};
 
 const META_BLOB_MAGIC: [u8; 4] = *b"NXBM";
-const META_BLOB_VERSION: u16 = 2;
+const META_BLOB_VERSION: u16 = 3;
+const META_BLOB_VERSION_V2: u16 = 2;
 const META_BLOB_VERSION_V1: u16 = 1;
 
 /// Index family fixed when a vector table is created.
@@ -91,6 +93,8 @@ pub struct VectorTableMeta {
     pub tombstones: BTreeMap<u64, u64>,
     /// Runs reclaimed by compaction, reusable after metadata checkpoint.
     pub free_extents: Vec<ExtentRef>,
+    /// Optional static IVF sidecar metadata (derived index).
+    pub ivf: Option<IvfMeta>,
 }
 
 impl VectorTableMeta {
@@ -109,6 +113,7 @@ impl VectorTableMeta {
             extents: Vec::new(),
             tombstones: BTreeMap::new(),
             free_extents: Vec::new(),
+            ivf: None,
         }
     }
 }
@@ -130,6 +135,10 @@ fn decode_metric(code: u8) -> Option<Option<VectorMetric>> {
         3 => Some(Some(VectorMetric::Cosine)),
         _ => None,
     }
+}
+
+pub(crate) fn push_u16(out: &mut Vec<u8>, value: u16) {
+    out.extend_from_slice(&value.to_le_bytes());
 }
 
 pub(crate) fn push_u32(out: &mut Vec<u8>, value: u32) {
@@ -156,6 +165,40 @@ pub(crate) fn read_u64(bytes: &[u8], off: usize) -> Option<u64> {
     Some(u64::from_le_bytes(
         bytes.get(off..off + 8)?.try_into().ok()?,
     ))
+}
+
+fn encode_extent_descriptor(out: &mut Vec<u8>, descriptor: &ExtentDescriptor) {
+    descriptor.extent.encode(out);
+    push_u32(out, descriptor.length);
+    push_u32(out, descriptor.record_count);
+    push_u32(out, descriptor.dead_count);
+}
+
+fn decode_extent_descriptor(
+    body: &[u8],
+    off: &mut usize,
+) -> Result<ExtentDescriptor, VectorTableError> {
+    let extent = ExtentRef::decode(
+        body.get(*off..)
+            .ok_or_else(|| VectorTableError::Corrupt("meta extent truncated".into()))?,
+    )
+    .ok_or_else(|| VectorTableError::Corrupt("meta extent truncated".into()))?;
+    *off += ExtentRef::SERIALIZED_LEN;
+    let length = read_u32(body, *off)
+        .ok_or_else(|| VectorTableError::Corrupt("meta extent truncated".into()))?;
+    *off += 4;
+    let record_count = read_u32(body, *off)
+        .ok_or_else(|| VectorTableError::Corrupt("meta extent truncated".into()))?;
+    *off += 4;
+    let dead_count = read_u32(body, *off)
+        .ok_or_else(|| VectorTableError::Corrupt("meta extent truncated".into()))?;
+    *off += 4;
+    Ok(ExtentDescriptor {
+        extent,
+        length,
+        record_count,
+        dead_count,
+    })
 }
 
 /// Serialize table metadata into the COW blob stored inline or in a block chain.
@@ -194,6 +237,27 @@ pub fn encode_meta_blob(meta: &VectorTableMeta) -> Vec<u8> {
     for extent in &meta.free_extents {
         extent.encode(&mut out);
     }
+    if let Some(ivf) = &meta.ivf {
+        out.push(1);
+        push_u32(&mut out, ivf.nlist);
+        push_u32(&mut out, ivf.nprobe);
+        push_u64(&mut out, ivf.trained_epoch);
+        push_u64(&mut out, ivf.indexed_vectors);
+        push_u64(&mut out, ivf.indexed_digest);
+        encode_extent_descriptor(&mut out, &ivf.centroid);
+        push_u32(&mut out, ivf.posting_extents.len() as u32);
+        push_u32(&mut out, ivf.list_dir.len() as u32);
+        for descriptor in &ivf.posting_extents {
+            encode_extent_descriptor(&mut out, descriptor);
+        }
+        for range in &ivf.list_dir {
+            push_u64(&mut out, range.extent_id);
+            push_u32(&mut out, range.byte_offset);
+            push_u32(&mut out, range.count);
+        }
+    } else {
+        out.push(0);
+    }
     let crc = crc32(&out);
     push_u32(&mut out, crc);
     out
@@ -223,7 +287,10 @@ pub fn decode_meta_blob(bytes: &[u8]) -> Result<VectorTableMeta, VectorTableErro
         ));
     }
     let version = read_u16(body, 4);
-    if version != Some(META_BLOB_VERSION) && version != Some(META_BLOB_VERSION_V1) {
+    if !matches!(
+        version,
+        Some(META_BLOB_VERSION) | Some(META_BLOB_VERSION_V2) | Some(META_BLOB_VERSION_V1)
+    ) {
         return Err(VectorTableError::Corrupt(
             "vector meta blob version mismatch".into(),
         ));
@@ -252,7 +319,10 @@ pub fn decode_meta_blob(bytes: &[u8]) -> Result<VectorTableMeta, VectorTableErro
     off += 8;
     let next_extent_id = read_u64(body, off).unwrap_or(0);
     off += 8;
-    let wal_seq = if version == Some(META_BLOB_VERSION) {
+    let wal_seq = if matches!(
+        version,
+        Some(META_BLOB_VERSION) | Some(META_BLOB_VERSION_V2)
+    ) {
         let value = read_u64(body, off)
             .ok_or_else(|| VectorTableError::Corrupt("meta wal_seq truncated".into()))?;
         off += 8;
@@ -318,6 +388,83 @@ pub fn decode_meta_blob(bytes: &[u8]) -> Result<VectorTableMeta, VectorTableErro
             "vector meta blob trailing truncation".into(),
         ));
     }
+    let ivf = if version == Some(META_BLOB_VERSION) {
+        let marker = *body
+            .get(off)
+            .ok_or_else(|| VectorTableError::Corrupt("meta ivf marker truncated".into()))?;
+        off += 1;
+        match marker {
+            0 => None,
+            1 => {
+                let nlist = read_u32(body, off)
+                    .ok_or_else(|| VectorTableError::Corrupt("meta ivf truncated".into()))?;
+                off += 4;
+                let nprobe = read_u32(body, off)
+                    .ok_or_else(|| VectorTableError::Corrupt("meta ivf truncated".into()))?;
+                off += 4;
+                let trained_epoch = read_u64(body, off)
+                    .ok_or_else(|| VectorTableError::Corrupt("meta ivf truncated".into()))?;
+                off += 8;
+                let indexed_vectors = read_u64(body, off)
+                    .ok_or_else(|| VectorTableError::Corrupt("meta ivf truncated".into()))?;
+                off += 8;
+                let indexed_digest = read_u64(body, off)
+                    .ok_or_else(|| VectorTableError::Corrupt("meta ivf truncated".into()))?;
+                off += 8;
+                let centroid = decode_extent_descriptor(body, &mut off)?;
+                let posting_count = read_u32(body, off)
+                    .ok_or_else(|| VectorTableError::Corrupt("meta ivf truncated".into()))?
+                    as usize;
+                off += 4;
+                let list_count = read_u32(body, off)
+                    .ok_or_else(|| VectorTableError::Corrupt("meta ivf truncated".into()))?
+                    as usize;
+                off += 4;
+                let mut posting_extents = Vec::with_capacity(posting_count.min(1 << 20));
+                for _ in 0..posting_count {
+                    posting_extents.push(decode_extent_descriptor(body, &mut off)?);
+                }
+                let mut list_dir = Vec::with_capacity(list_count.min(1 << 20));
+                for _ in 0..list_count {
+                    let extent_id = read_u64(body, off).ok_or_else(|| {
+                        VectorTableError::Corrupt("meta ivf list truncated".into())
+                    })?;
+                    off += 8;
+                    let byte_offset = read_u32(body, off).ok_or_else(|| {
+                        VectorTableError::Corrupt("meta ivf list truncated".into())
+                    })?;
+                    off += 4;
+                    let count = read_u32(body, off).ok_or_else(|| {
+                        VectorTableError::Corrupt("meta ivf list truncated".into())
+                    })?;
+                    off += 4;
+                    list_dir.push(IvfListRange {
+                        extent_id,
+                        byte_offset,
+                        count,
+                    });
+                }
+                if off > body.len() {
+                    return Err(VectorTableError::Corrupt("meta ivf truncated".into()));
+                }
+                Some(IvfMeta {
+                    nlist,
+                    nprobe,
+                    trained_epoch,
+                    indexed_vectors,
+                    indexed_digest,
+                    centroid,
+                    posting_extents,
+                    list_dir,
+                })
+            }
+            _ => {
+                return Err(VectorTableError::Corrupt("invalid meta ivf marker".into()));
+            }
+        }
+    } else {
+        None
+    };
     Ok(VectorTableMeta {
         dim,
         metric,
@@ -332,5 +479,6 @@ pub fn decode_meta_blob(bytes: &[u8]) -> Result<VectorTableMeta, VectorTableErro
         extents,
         tombstones,
         free_extents,
+        ivf,
     })
 }

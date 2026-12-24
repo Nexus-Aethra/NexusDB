@@ -359,13 +359,16 @@ mtime as raw integers. No bytes are read yet.
 Decode one or a range of WAL segments byte-by-byte.
 
 ```
-nexusdb-scanner --dir <PATH> wal dump -seq <N> [-to <M>] [-limit F]
+nexusdb-scanner --dir <PATH> [--limit N] wal dump -seq <N> [-to <M>]
 ```
 
-For each segment, parses the segment header, then iterates frames. For each
-frame: prints `(op_type, encoded_key_len, encoded_key_hex,
-encoded_value_len, encoded_value_hex, checksum_ok, frame_crc_ok)`. There is
-no replay — frames are inspected, not applied.
+`--limit N` is the global flag (0 = unlimited).
+
+For each segment, parses the segment header, then iterates frames. Only
+records that pass CRC verification are decoded and printed as
+`(shard_id, seq, op, db, table, encoded_key_hex, encoded_value_hex)`;
+there are no per-record checksum/crc fields. There is no replay — frames
+are inspected, not applied.
 
 #### `merge` [x] (PR4)
 

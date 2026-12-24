@@ -35,11 +35,7 @@ the embedded API carry every operation you need under normal conditions.
 ## Building
 
 ```bash
-# Default (no optional features)
 cargo build -p nexusdb-scanner
-
-# With memmap-backed page reader (faster for very large directories; opt-in)
-cargo build -p nexusdb-scanner --features mmap
 ```
 
 The crate is `edition = "2021"` with `rust-version = "1.75"`. The binary
@@ -132,7 +128,8 @@ If the directory also has WAL segments with live but uncheckpointed writes
 
 ```bash
 nexusdb-scanner --dir E:\study wal list
-nexusdb-scanner --dir E:\study wal dump -seq 180 -limit 50
+nexusdb-scanner --dir E:\study --limit 50 wal dump -seq 180
+# --limit is the global flag; 0 = unlimited
 # (full WAL replay into a clean database is on the roadmap under `merge`)
 ```
 
@@ -149,7 +146,7 @@ the same directory across multiple sessions.
 | `--tolerant` | default; never exit non-zero on bad pages |
 | `--strict` | abort on first bad page (CI use) |
 | `--json` | machine-readable JSON output |
-| `--limit N` | cap emitted rows |
+| `--limit N` | cap emitted rows / `wal dump` frames (0 = unlimited) |
 | `--hex-vpid` | vpid values are hex in input and output |
 | `--block-file-id-override N` | add N to every resolved DiskCoord.file_id (fixes engine bug where page.mate stores file_id=0 but blocks live under file_id=1). All commands benefit. |
 | `--no-color` | disable ANSI escapes |

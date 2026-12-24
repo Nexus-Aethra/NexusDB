@@ -1,7 +1,6 @@
 //! # `network` crate
 //!
-//! NexusDB 的网络层. 基于已存在的 per-shard-thread 协程调度 (`scheduler`),
-//! 接入 TCP listener, 把外部 client 流量路由到对应的 shard.
+//! NexusDB 的网络层: TCP listener 接入，把外部 client 流量路由到对应的 shard.
 //!
 //! ## 分层
 //!
@@ -9,8 +8,8 @@
 //! - `kv_to_shard` — Application Layer: KV ↔ ShardManager API 转换
 //! - `acceptor` — 每协议一个 acceptor 线程, accept 新 conn + 按端口打标协议 + LB
 //! - `worker` — 全局共享 worker 池 (线程数 = 用户配置, 不随协议数膨胀);
-//!   每 worker 一个 Scheduler (协程 worker) 或 epoll 事件循环 (epoll worker),
-//!   按连接上下文 (NewConn.protocol + per-conn 配置) 处理对应协议
+//!   每 worker 一个 epoll 事件循环, 按连接上下文 (NewConn.protocol + per-conn
+//!   配置) 处理对应协议
 //! - `reply_bus` — ShardManager → Worker 的 reply 通道 (crossbeam mpmc)
 //!
 //! ## 范围

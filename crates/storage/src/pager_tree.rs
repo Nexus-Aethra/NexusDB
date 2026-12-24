@@ -7,7 +7,9 @@ use std::collections::HashMap;
 
 use crate::chunk_lru::ChunkKey;
 use crate::pager::{Pager, TaskId};
-use crate::types::{CHUNK_SIZE, DEFAULT_DB_ID, PageKey};
+use crate::types::DEFAULT_DB_ID;
+#[cfg(test)]
+use crate::types::{CHUNK_SIZE, PageKey};
 
 pub struct TravelTree {
     map: HashMap<Vec<u8>, u64>,
@@ -109,6 +111,7 @@ impl Drop for TravelTreeGuard<'_> {
 ///
 /// **重要**: 每个 .block 文件是独立的物理文件, offset 总是从 0 开始.
 /// file_id 选择哪个 .block 文件, chunk_idx 决定文件内的 1MB 段偏移.
+#[cfg(test)]
 pub(crate) fn chunk_offset(key: PageKey) -> u64 {
     // ⭐ 修复 (2026-07-21): 每个 .block 文件独立 offset 空间.
     // 早期实现把 `file_id * BLOCK_SIZE + chunk_idx * CHUNK_SIZE` 当作全局 offset,

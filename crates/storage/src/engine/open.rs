@@ -6,12 +6,12 @@ use crate::engine_io::init_meta_page;
 use crate::meta_page::META_VPID;
 use crate::pager::Pager;
 use crate::pager_io::PagerIo;
-use crate::recover::{recover_for_shard_with_log, recover_with_log, shard_dir_path};
+use crate::recover::{recover, recover_for_shard, shard_dir_path};
 use crate::registry::DbRegistry;
 use crate::table_directory::TABLE_DEFAULT_PAGE_SIZE;
 use crate::types::{DEFAULT_DB_ID, DEFAULT_DB_NAME, DEFAULT_SHARD_ID, IoBackend};
 
-use super::types::{OpenOptions, StorageEngine, StorageError, meta_log_enabled};
+use super::types::{OpenOptions, StorageEngine, StorageError};
 
 impl StorageEngine {
     /// 打开或创建存储引擎.
@@ -74,13 +74,10 @@ impl StorageEngine {
         }
 
         // 2. recover (直达目录 / shard 目录模式)
-        // ⭐ meta log (实验): NEXUSDB_META_LOG=1 开启 (分支实验开关; 关闭时
-        // 若目录已有日志尾巴, open 会先合并进 mate 再删段, 数据不丢).
-        let meta_log = meta_log_enabled();
         let mut recovered = if opts.block_dir.is_some() {
-            recover_with_log(&block_dir_for_io, meta_log)?
+            recover(&block_dir_for_io)?
         } else {
-            recover_for_shard_with_log(&block_root, &db_name, shard_id, meta_log)?
+            recover_for_shard(&block_root, &db_name, shard_id)?
         };
 
         // ⭐ P3: 记录 init 前 mate 是否已有 MetaPage — 只有可信 checkpoint
@@ -208,16 +205,28 @@ impl StorageEngine {
         } else {
             block_root.clone()
         };
-        let segs = crate::wal::WalWriter::existing_segments(&wal_dir, shard_id);
+        let segs = crate::wal::WalWriter::existing_segments(&wal_dir, shard_id)
+            .map_err(StorageError::Io)?;
         if !segs.is_empty() {
-            let replay_result = engine.replay_wal_segments(&segs).await;
+            let checkpoint_lsn =
+                crate::wal::load_checkpoint_lsn(&wal_dir, shard_id).map_err(StorageError::Io)?;
+            let replay_result = engine
+                .replay_wal_segments(&segs, shard_id, checkpoint_lsn)
+                .await;
             // 无论重放是否完整, 已成功的产物先落盘, 保证重试幂等。
             engine.flush_vector_tables().await?;
             engine.pager.flush().await?;
             engine.mark_vector_free_extents_durable();
             engine.sync_segment_backends()?;
-            replay_result?;
-            crate::wal::WalWriter::purge_replayed(&segs);
+            let summary = replay_result?;
+            // Replayed state is now durable: advance the checkpoint watermark
+            // before removing replayed segments so LSNs and prefix reclamation
+            // restart above everything already covered.
+            if summary.max_lsn > 0 {
+                crate::wal::persist_checkpoint_lsn(&wal_dir, shard_id, summary.max_lsn)
+                    .map_err(StorageError::Io)?;
+            }
+            crate::wal::WalWriter::purge_replayed(&segs).map_err(StorageError::Io)?;
         }
         if opts.wal_mode != crate::wal::WalMode::Off {
             engine.wal = Some(

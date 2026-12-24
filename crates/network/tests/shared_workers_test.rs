@@ -4,7 +4,7 @@
 //! - 线程数 = 池大小 (2), 不随 server 数膨胀 (各协议仍各建池则为 4)
 //! - RESP 门面与 SQL 门面在同一批 worker 上正常服务 (协议 per-conn 分发)
 //!
-//! 运行: 支持 epoll + 协程 worker (NEXUS_CORO_WORKER=1).
+//! 运行: epoll worker.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -165,7 +165,7 @@ fn sql_ping(addr: SocketAddr) {
     }
 }
 
-/// 进程内 network-worker 线程数 (epoll: network-worker-*; coro: network-worker-coro-*).
+/// 进程内 network-worker 线程数.
 fn worker_thread_count() -> usize {
     let mut count = 0;
     if let Ok(entries) = std::fs::read_dir("/proc/self/task") {

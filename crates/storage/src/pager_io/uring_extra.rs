@@ -1,6 +1,4 @@
-use std::fs::OpenOptions;
 use std::io;
-use std::os::fd::AsRawFd;
 use std::path::Path;
 
 use super::uring_state::IoUringBackend;
@@ -83,33 +81,6 @@ impl IoUringBackend {
             }
         }
         scheduler::io_ops::fsync(fd).await
-    }
-
-    /// ⭐ meta log: 一次性追加写 (open → write → fsync → close).
-    /// 不进入 fd 缓存: 段文件会被合并删除, 缓存会指向已删除 inode.
-    pub(super) async fn write_plain_file_once(
-        &self,
-        path: &Path,
-        off: u64,
-        data: &[u8],
-    ) -> io::Result<()> {
-        let f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
-        let fd = f.as_raw_fd();
-        let n = scheduler::io_ops::write(fd, data, off).await?;
-        scheduler::io_ops::fsync(fd).await?;
-        drop(f);
-        if n != data.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                format!("meta log append short: {} of {}", n, data.len()),
-            ));
-        }
-        Ok(())
     }
 
     pub(super) fn evict_path(&self, path: &Path) {

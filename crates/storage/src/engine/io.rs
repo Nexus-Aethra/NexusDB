@@ -43,9 +43,10 @@ impl StorageEngine {
         self.pager.drive_write_queue().await?;
         // ⭐ M3-1b: 统计落盘 (close 直调 pager.flush 绕过 engine.flush, 需显式 save)
         self.save_stats();
-        // ⭐ WAL (F60): 正常关闭 = 全量已落盘, 全部段可删 (重启免重放)
-        if let Some(mut w) = self.wal.take() {
-            w.purge_all();
+        // ⭐ WAL (F60): 正常关闭 = 全量已落盘, 全部段可删 (重启免重放).
+        // 删除失败必须向上传播, 避免残留旧段在下次启动被重放.
+        if let Some(w) = self.wal.take() {
+            w.purge_all()?;
         }
         Ok(())
     }
@@ -93,11 +94,11 @@ impl StorageEngine {
     }
 
     /// 刷盘快照触发时调用 (同轮内无并发写): seal 当前段.
-    pub fn wal_seal(&mut self) {
-        if let Some(w) = self.wal.as_mut()
-            && let Err(e) = w.seal()
-        {
-            eprintln!("[storage] WAL seal failed (segment kept): {e}");
+    /// 失败时返回错误且不切换/不删除任何段; 调用方不得视为 seal 成功.
+    pub fn wal_seal(&mut self) -> io::Result<()> {
+        match self.wal.as_mut() {
+            Some(w) => w.seal(),
+            None => Ok(()),
         }
     }
 
@@ -106,7 +107,7 @@ impl StorageEngine {
     /// ⭐ P0: 还必须无 nowchunks 驻留页 — meta 持久 ≠ 数据页持久; 若页面仅
     /// 在 RAM, 删段后 crash 会丢已确认写. 驻留页由 128MB 上限触发的全量
     /// flush 清理 (见 shard 主循环).
-    pub fn wal_drop_sealed_if_meta_flushed(&mut self) {
+    pub fn wal_drop_sealed_if_meta_flushed(&mut self) -> io::Result<()> {
         if self.pager.meta_all_flushed()
             && !self.pager.has_dirty_nowchunks()
             && self.segments_clean()
@@ -114,14 +115,27 @@ impl StorageEngine {
         {
             self.mark_vector_free_extents_durable();
             if let Some(w) = self.wal.as_mut() {
-                w.drop_sealed();
+                w.drop_sealed()?;
             }
         }
+        Ok(())
     }
 
     /// sealed WAL 段总字节数 (保留上限判据).
     pub fn wal_sealed_bytes(&self) -> u64 {
         self.wal.as_ref().map_or(0, |w| w.sealed_bytes())
+    }
+
+    /// Durable checkpoint LSN watermark (0 when no checkpoint has persisted).
+    pub fn wal_checkpoint_lsn(&self) -> u64 {
+        self.wal.as_ref().map_or(0, |w| w.checkpoint_lsn())
+    }
+
+    /// Cumulative WAL counters (zero when WAL is disabled).
+    pub fn wal_stats(&self) -> crate::wal::WalStats {
+        self.wal
+            .as_ref()
+            .map_or_else(crate::wal::WalStats::default, |w| w.stats())
     }
 
     /// chunk_list 缓存大小 (测试 helper).

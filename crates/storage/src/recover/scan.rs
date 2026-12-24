@@ -1,5 +1,4 @@
 use std::io;
-use std::io::Read;
 use std::path::Path;
 
 use crate::file_at::FileAt;
@@ -106,6 +105,7 @@ pub(super) fn scan_block_files(
 }
 
 /// Compatibility wrapper used by unit tests.
+#[cfg(test)]
 pub(super) fn scan_block_file(
     file_id: u32,
     path: &Path,
@@ -194,10 +194,4 @@ fn is_pid_after(a: (u32, u8, u16), b: (u32, u8, u16)) -> bool {
         return a.1 > b.1;
     }
     a.2 > b.2
-}
-
-// 抑制 unused 警告
-#[allow(dead_code)]
-fn _unused_read_import() {
-    let _ = std::io::stdin().read(&mut [0u8; 1]);
 }

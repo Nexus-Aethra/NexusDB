@@ -58,14 +58,14 @@ fn vector_checkpoint_allows_sealed_wal_drop_and_extent_reuse() {
             .await
             .unwrap();
         engine.wal_barrier().await.unwrap();
-        engine.wal_seal();
-        engine.wal_drop_sealed_if_meta_flushed();
+        engine.wal_seal().unwrap();
+        engine.wal_drop_sealed_if_meta_flushed().unwrap();
         assert!(
             engine.wal_sealed_bytes() > 0,
             "uncheckpointed vector WAL must stay"
         );
         engine.flush().await.unwrap();
-        engine.wal_drop_sealed_if_meta_flushed();
+        engine.wal_drop_sealed_if_meta_flushed().unwrap();
         assert_eq!(
             engine.wal_sealed_bytes(),
             0,
@@ -333,7 +333,7 @@ fn vector_wal_replay_error_retains_segment_across_retries() {
         .unwrap();
         wal.flush_and_sync().await.unwrap();
         drop(wal);
-        let segments = storage::wal::WalWriter::existing_segments(root, 0);
+        let segments = storage::wal::WalWriter::existing_segments(root, 0).unwrap();
         assert!(!segments.is_empty());
 
         let first = StorageEngine::open(options(root, WalMode::Off)).await;

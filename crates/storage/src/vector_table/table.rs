@@ -11,6 +11,7 @@ use crate::vector::{self, VectorDtype, VectorRef};
 
 use super::error::VectorTableError;
 use super::extent_page::{VECTOR_EXTENT_CAPACITY, decode_extent_bytes};
+use super::ivf::IvfState;
 use super::meta::{ExtentDescriptor, VectorTableMeta};
 use super::record::{VECTOR_RECORD_HEADER_LEN, encode_record, parse_record};
 use super::snapshot::{VectorSnapshotEntry, VectorTableSnapshot};
@@ -47,6 +48,8 @@ pub struct VectorTable {
     pub block_dir: PathBuf,
     /// Prefix of `meta.free_extents` that is covered by durable metadata.
     durable_free_extent_count: usize,
+    /// Optional static IVF sidecar shared with search snapshots.
+    pub ivf: Option<Arc<IvfState>>,
 }
 
 impl VectorTable {
@@ -70,6 +73,7 @@ impl VectorTable {
             incarnation: next_incarnation(),
             block_dir,
             durable_free_extent_count,
+            ivf: None,
         }
     }
 
@@ -221,7 +225,12 @@ impl VectorTable {
         if self.record_len_for(key, payload) > self.remaining_capacity() {
             return Err(VectorTableError::ActiveFull);
         }
-        let _view = self.validate_payload(payload)?;
+        let view = self.validate_payload(payload)?;
+        let ivf_list = self.ivf.as_ref().and_then(|ivf| {
+            let metric = self.meta.metric?;
+            let values: Vec<f32> = view.values().collect();
+            ivf.nearest_list(&values, metric)
+        });
         let old = self.live.get(key).cloned();
         let vector_ref = match &old {
             Some(old) => VectorRef {
@@ -247,6 +256,15 @@ impl VectorTable {
         if let Some(old) = &old {
             self.mark_location_dead(old);
         }
+        if let Some(list) = ivf_list
+            && let Some(ivf) = &mut self.ivf
+        {
+            let state = Arc::make_mut(ivf);
+            if let Some(bucket) = state.postings.get_mut(list) {
+                bucket.push(vector_ref.vector_id);
+                state.dirty = true;
+            }
+        }
         self.meta.wal_seq = self.meta.wal_seq.saturating_add(1);
         Ok((vector_ref, old.is_some()))
     }
@@ -267,7 +285,7 @@ impl VectorTable {
         {
             return Ok(());
         }
-        let _view = self.validate_payload(payload)?;
+        let view = self.validate_payload(payload)?;
         if let Some(old) = self.live.get(key).cloned() {
             match old.vector_ref.vector_id.cmp(&vector_ref.vector_id) {
                 std::cmp::Ordering::Greater => return Ok(()),
@@ -278,7 +296,21 @@ impl VectorTable {
             }
             self.mark_location_dead(&old);
         }
+        let ivf_list = self.ivf.as_ref().and_then(|ivf| {
+            let metric = self.meta.metric?;
+            let values: Vec<f32> = view.values().collect();
+            ivf.nearest_list(&values, metric)
+        });
         self.append_record_inner(key, payload, vector_ref)?;
+        if let Some(list) = ivf_list
+            && let Some(ivf) = &mut self.ivf
+        {
+            let state = Arc::make_mut(ivf);
+            if let Some(bucket) = state.postings.get_mut(list) {
+                bucket.push(vector_ref.vector_id);
+                state.dirty = true;
+            }
+        }
         if vector_ref.vector_id >= self.meta.next_vector_id {
             self.meta.next_vector_id = vector_ref
                 .vector_id
@@ -297,6 +329,9 @@ impl VectorTable {
             .entry(old.vector_ref.vector_id)
             .and_modify(|generation| *generation = (*generation).max(old.vector_ref.generation))
             .or_insert(old.vector_ref.generation);
+        if let Some(ivf) = &mut self.ivf {
+            Arc::make_mut(ivf).dirty = true;
+        }
         self.meta.epoch = self.meta.epoch.saturating_add(1);
         self.meta.wal_seq = self.meta.wal_seq.saturating_add(1);
         self.meta_dirty = true;
@@ -375,6 +410,7 @@ impl VectorTable {
             extents: self.extents_map(),
             entries,
             active: Arc::clone(&self.active),
+            ivf: self.ivf.clone(),
         }
     }
 }

@@ -74,12 +74,7 @@ pub(crate) fn process_pg_input(
                             match code {
                                 // ⭐ F83: SSLRequest — 配置了 TLS → 回 'S' 并升级; 否则回 'N' 明文回落
                                 pg::SSL_REQUEST_CODE => {
-                                    // ⭐ 2026-10-17 (审计新 P1-4): 协程 worker
-                                    // 无 TLS 解密分支, 升级即挂死 — 回落明文
-                                    // ('N' 与未配置 TLS 时行为一致).
-                                    if let Some(cfg) = tls_config
-                                        && !conn.coro_worker
-                                    {
+                                    if let Some(cfg) = tls_config {
                                         conn.send_bytes(b"S"); // 明文 'S' (升级前最后一个明文字节)
                                         if !conn.start_tls(cfg.clone()) {
                                             conn.close_after_flush = true;

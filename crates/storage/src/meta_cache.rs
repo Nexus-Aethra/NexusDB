@@ -26,7 +26,6 @@
 mod bits;
 mod cache;
 mod dirty;
-mod log;
 mod types;
 
 #[cfg(test)]
@@ -34,7 +33,5 @@ mod tests;
 
 pub use cache::MetaCache;
 pub use types::{
-    META_LOG_BATCH_ENTRIES, META_WINDOW_SIZE, MetaLogBatch, MetaLogDone, MetaLogState,
-    MetaMergeBatch, MetaMergeDone, MetaWindowItem, SLOTS_PER_WINDOW, SUB_SIZE, SUB_SLOTS,
-    SUBRANGES_PER_WINDOW,
+    META_WINDOW_SIZE, MetaWindowItem, SLOTS_PER_WINDOW, SUB_SIZE, SUB_SLOTS, SUBRANGES_PER_WINDOW,
 };

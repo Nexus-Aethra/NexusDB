@@ -1,13 +1,26 @@
 // inline 阻塞请求处理（从 shard_thread.rs 拆出）。
 use super::*;
+use crate::reply::ReplySender;
+
+pub(crate) struct DeferredWalReply {
+    reply: ReplySender,
+    req_id: u64,
+    result: ShardResponse,
+}
 
 /// **inline 处理请求**: 同步阻塞当前 shard 线程, 跑 engine async API.
+/// Strict 写请求的成功回复延迟到批末统一 WAL barrier (组提交), 与
+/// ShardTask/Batch 路径保持同一持久化语义.
 pub(crate) fn handle_request_blocking(
     engine: &std::rc::Rc<std::cell::RefCell<Option<StorageEngine>>>,
     req: ShardRequest,
     shard_id: usize,
     reply_sink: &StdMutex<Option<Arc<dyn ReplySink>>>,
+    deferred_wal: &mut Vec<DeferredWalReply>,
 ) {
+    // 每个请求持有独立的 ReplySlot (reply.rs), 网络回包由 req_id +
+    // next_to_send 重排, 因此不存在"回复乱序"问题; strict 写回复统一延迟到
+    // 批末共享一次 WAL barrier (组提交), 提前 flush 会让每个写各做一次 fsync.
     // 从 req 中取出 reply 句柄
     let reply = match &req {
         ShardRequest::Put { reply, .. }
@@ -67,24 +80,17 @@ pub(crate) fn handle_request_blocking(
             ..
         } => {
             let r = block_on_io(e.table_put(&db, &table, &key, &val));
-            // ⭐ WAL (F60) strict: 同步慢路径也保证回复前持久化;
-            // ⭐ 2026-10-17 (审计 P2): barrier 失败同样要回错误 (旧实现 `let _ =` 吞掉).
-            let mut wal_err: Option<String> = None;
-            if e.wal_mode() == storage::wal::WalMode::Strict
-                && e.wal_needs_sync()
-                && let Err(err) = block_on_io(e.wal_barrier())
-            {
-                nlog::error!("shard", "WAL barrier failed: {err}");
-                wal_err = Some(format!("WAL persist failed: {err}"));
+            match r {
+                Ok(_) if e.wal_mode() == storage::wal::WalMode::Strict && e.wal_needs_sync() => {
+                    deferred_wal.push(DeferredWalReply {
+                        reply: reply.clone(),
+                        req_id,
+                        result: Ok(ShardReply::PutOk),
+                    });
+                }
+                Ok(_) => send_reply(Ok(ShardReply::PutOk), req_id),
+                Err(err) => send_reply(Err(ShardErrorKind::from_storage_display(&err)), req_id),
             }
-            send_reply(
-                match (r, wal_err) {
-                    (_, Some(msg)) => Err(ShardErrorKind::StorageError(msg)),
-                    (Ok(_), None) => Ok(ShardReply::PutOk),
-                    (Err(err), None) => Err(ShardErrorKind::from_storage_display(&err)),
-                },
-                req_id,
-            );
         }
         ShardRequest::Get {
             db,
@@ -110,23 +116,17 @@ pub(crate) fn handle_request_blocking(
             ..
         } => {
             let r = block_on_io(e.table_delete(&db, &table, &key));
-            // ⭐ 2026-10-17 (审计 P2): barrier 失败回错误 (同 Put 路径).
-            let mut wal_err: Option<String> = None;
-            if e.wal_mode() == storage::wal::WalMode::Strict
-                && e.wal_needs_sync()
-                && let Err(err) = block_on_io(e.wal_barrier())
-            {
-                nlog::error!("shard", "WAL barrier failed: {err}");
-                wal_err = Some(format!("WAL persist failed: {err}"));
+            match r {
+                Ok(b) if e.wal_mode() == storage::wal::WalMode::Strict && e.wal_needs_sync() => {
+                    deferred_wal.push(DeferredWalReply {
+                        reply: reply.clone(),
+                        req_id,
+                        result: Ok(ShardReply::DeleteExisted(b)),
+                    });
+                }
+                Ok(b) => send_reply(Ok(ShardReply::DeleteExisted(b)), req_id),
+                Err(err) => send_reply(Err(ShardErrorKind::from_storage_display(&err)), req_id),
             }
-            send_reply(
-                match (r, wal_err) {
-                    (_, Some(msg)) => Err(ShardErrorKind::StorageError(msg)),
-                    (Ok(b), None) => Ok(ShardReply::DeleteExisted(b)),
-                    (Err(err), None) => Err(ShardErrorKind::from_storage_display(&err)),
-                },
-                req_id,
-            );
         }
         ShardRequest::CreateTable { db, table, .. } => {
             let r = block_on_io(e.create_table(&db, &table));
@@ -253,5 +253,68 @@ pub(crate) fn handle_request_blocking(
                 "batch should be handled in main loop".into(),
             )));
         }
+    }
+}
+
+/// Flush replies deferred by strict blocking writes after one shared WAL
+/// barrier for the whole shard request batch.
+pub(crate) fn flush_deferred_wal_replies(
+    engine: &std::rc::Rc<std::cell::RefCell<Option<StorageEngine>>>,
+    deferred: &mut Vec<DeferredWalReply>,
+    shard_id: usize,
+    reply_sink: &StdMutex<Option<Arc<dyn ReplySink>>>,
+) {
+    if deferred.is_empty() {
+        return;
+    }
+    let mut wal_err: Option<String> = None;
+    {
+        let mut e_borrow = engine.borrow_mut();
+        match e_borrow.as_mut() {
+            Some(e) => {
+                if e.wal_mode() == storage::wal::WalMode::Strict && e.wal_needs_sync() {
+                    // ⭐ 爆炸半径收敛 (F2): barrier 失败立即重试一次, 两次都失败
+                    // 才把整批回复标记为错误, 并记录两次失败原因.
+                    match block_on_io(e.wal_barrier()) {
+                        Ok(()) => {}
+                        Err(first_err) => {
+                            nlog::error!(
+                                "shard",
+                                "WAL blocking-batch barrier failed (attempt 1), retrying: {first_err}"
+                            );
+                            match block_on_io(e.wal_barrier()) {
+                                Ok(()) => {}
+                                Err(second_err) => {
+                                    nlog::error!(
+                                        "shard",
+                                        "WAL blocking-batch barrier failed (attempt 2): {second_err} (first: {first_err})"
+                                    );
+                                    wal_err = Some(format!(
+                                        "WAL persist failed (after retry): {second_err} (first: {first_err})"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // ⭐ F3: engine 已被 take 时不能把延迟写当成功回复.
+            None => {
+                wal_err = Some("engine not init".into());
+            }
+        }
+    }
+    for item in deferred.drain(..) {
+        let resp = match &wal_err {
+            Some(msg) => Err(ShardErrorKind::StorageError(msg.clone())),
+            None => item.result,
+        };
+        if item.req_id > 0 {
+            let sink_opt = reply_sink.lock().expect("reply_sink lock").clone();
+            if let Some(sink) = sink_opt {
+                sink.push_reply(item.req_id, shard_id as u32, resp.clone());
+            }
+        }
+        let _ = item.reply.send(resp);
     }
 }

@@ -31,6 +31,28 @@ impl StorageEngine {
         }
     }
 
+    /// True when at least one loaded vector table has active records or
+    /// uncheckpointed metadata. Derived from `vector_tables_checkpointed` so
+    /// the idle checkpoint and WAL segment deletion cannot drift apart.
+    pub fn has_pending_vector_checkpoint(&self) -> bool {
+        !self.vector_tables_checkpointed()
+    }
+
+    /// Idle-time vector checkpoint used by the shard loop. Only runs when the
+    /// async pager pipeline is empty; flushes vector state plus pager metadata
+    /// and then releases WAL segments made obsolete by the checkpoint.
+    pub async fn checkpoint_vector_tables(&mut self) -> Result<bool, RegistryError> {
+        if self.pager.total_async_backlog() != 0 || !self.has_pending_vector_checkpoint() {
+            return Ok(false);
+        }
+        self.flush().await.map_err(RegistryError::Io)?;
+        self.wal_barrier().await.map_err(RegistryError::Io)?;
+        self.wal_seal().map_err(RegistryError::Io)?;
+        self.wal_drop_sealed_if_meta_flushed()
+            .map_err(RegistryError::Io)?;
+        Ok(true)
+    }
+
     /// Seal active buffers and publish metadata before the pager checkpoints.
     pub async fn flush_vector_tables(&mut self) -> std::io::Result<()> {
         let keys: Vec<(String, String)> = self.vector_tables.keys().cloned().collect();
@@ -47,7 +69,18 @@ impl StorageEngine {
             let sealed = table
                 .seal_active(extent_allocator)
                 .map_err(|error| std::io::Error::other(error.to_string()))?;
-            if sealed || table.meta_dirty {
+            if table.meta.index_type == crate::vector_table::VectorIndexType::Ivf
+                && table.ivf.is_none()
+                && !table.live.is_empty()
+            {
+                table
+                    .train_ivf_in_place(extent_allocator, 0, 0)
+                    .map_err(|error| std::io::Error::other(error.to_string()))?;
+            }
+            let ivf_changed = table
+                .persist_ivf_if_dirty(extent_allocator)
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            if sealed || ivf_changed || table.meta_dirty {
                 table
                     .persist_meta(pager)
                     .await

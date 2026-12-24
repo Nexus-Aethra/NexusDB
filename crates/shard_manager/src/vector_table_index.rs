@@ -1,10 +1,11 @@
-//! Flat exact search over a single-layer `VectorTableSnapshot`.
+//! Search over a single-layer `VectorTableSnapshot`: exact Flat scan, or
+//! static IVF probing when the table has a trained sidecar.
 //!
 //! Blocks are read as whole contiguous extents through the existing bounded
 //! host cache and asynchronous reader pool.  Active-buffer records are read
 //! directly from the snapshot's in-memory bytes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,8 +14,8 @@ use storage::file_at::FileAt;
 use storage::vector::{self, ArenaLocation, VectorMetric, VectorRef};
 use storage::vector_cache::HostVectorCache;
 use storage::vector_table::{
-    ExtentDescriptor, VectorSnapshotEntry, VectorTableSnapshot, payload_from_active,
-    payload_from_extent, validate_extent_bytes,
+    ExtentDescriptor, VectorIndexType, VectorSnapshotEntry, VectorTableSnapshot,
+    payload_from_active, payload_from_extent, validate_extent_bytes,
 };
 use storage::vector_tier::{ShardVectorStore, VectorArenaReader, VectorDirectory};
 
@@ -195,7 +196,58 @@ fn decode_batch(
     Ok(())
 }
 
-/// Run exact Flat search over a snapshot; caller handles epoch stability.
+/// Select candidate vector ids by probing the static IVF sidecar.
+///
+/// Returns `None` when the table is not IVF or has no usable trained index, in
+/// which case the caller falls back to the exact Flat scan.
+fn select_ivf_candidates(
+    snapshot: &VectorTableSnapshot,
+    request: &IndexSearchRequest,
+    backend: &dyn ComputeBackend,
+) -> Result<Option<HashSet<u64>>, IndexError> {
+    if snapshot.index_type != VectorIndexType::Ivf {
+        return Ok(None);
+    }
+    let Some(ivf) = snapshot.ivf.as_ref() else {
+        return Ok(None);
+    };
+    let dim = request.query.len();
+    let nlist = ivf.nlist as usize;
+    if nlist == 0 || ivf.postings.len() != nlist || ivf.centroids.len() != nlist.saturating_mul(dim)
+    {
+        return Ok(None);
+    }
+    let mut scored = Vec::with_capacity(nlist);
+    for list in 0..nlist {
+        let start = list * dim;
+        let distance = backend.distance(
+            &request.query,
+            &ivf.centroids[start..start + dim],
+            request.metric,
+        )?;
+        if !distance.is_finite() {
+            return Err(IndexError::NonFiniteDistance);
+        }
+        scored.push((distance, list));
+    }
+    scored.sort_by(|left, right| {
+        left.0
+            .partial_cmp(&right.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| left.1.cmp(&right.1))
+    });
+    let nprobe = (ivf.nprobe.max(1) as usize).min(nlist);
+    let mut ids = HashSet::new();
+    for (_, list) in scored.into_iter().take(nprobe) {
+        if let Some(bucket) = ivf.postings.get(list) {
+            ids.extend(bucket.iter().copied());
+        }
+    }
+    Ok(Some(ids))
+}
+
+/// Run Flat exact search or static IVF probing over a snapshot; caller handles
+/// epoch stability.
 pub(crate) async fn search_snapshot(
     snapshot: &VectorTableSnapshot,
     request: &IndexSearchRequest,
@@ -225,11 +277,19 @@ pub(crate) async fn search_snapshot(
             actual: request.metric,
         });
     }
+    let ivf_candidates = select_ivf_candidates(snapshot, request, backend.as_ref())?;
     let prefix = format!("vec:{}:", request.scope).into_bytes();
     let mut active_entries: Vec<&VectorSnapshotEntry> = Vec::new();
     let mut by_extent: HashMap<u64, Vec<&VectorSnapshotEntry>> = HashMap::new();
     for entry in &snapshot.entries {
         if !entry.key.starts_with(&prefix) {
+            continue;
+        }
+        if entry.extent_id != 0
+            && ivf_candidates
+                .as_ref()
+                .is_some_and(|ids| !ids.contains(&entry.vector_ref.vector_id))
+        {
             continue;
         }
         if entry.extent_id == 0 {

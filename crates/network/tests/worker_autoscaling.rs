@@ -1,4 +1,4 @@
-//! WorkerManager 动态扩缩容测试 (epoll / 协程 worker 两条路径).
+//! WorkerManager 动态扩缩容测试.
 //!
 //! 覆盖:
 //! - SharedWorkerPool 手动 scale_up / scale_down_idle 与线程数变化
@@ -21,32 +21,6 @@ static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn lock() -> MutexGuard<'static, ()> {
     TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-struct ModeEnv {
-    coro: bool,
-}
-
-impl ModeEnv {
-    fn set(coro: bool) -> Self {
-        // SAFETY: 本测试二进制内由 TEST_LOCK 串行化, 且只在建池之前设置.
-        unsafe {
-            if coro {
-                std::env::set_var("NEXUS_CORO_WORKER", "1");
-            } else {
-                std::env::remove_var("NEXUS_CORO_WORKER");
-            }
-        }
-        Self { coro }
-    }
-}
-
-impl Drop for ModeEnv {
-    fn drop(&mut self) {
-        if self.coro {
-            unsafe { std::env::remove_var("NEXUS_CORO_WORKER") };
-        }
-    }
 }
 
 fn open_mgr() -> (Arc<ShardManager>, tempfile::TempDir) {

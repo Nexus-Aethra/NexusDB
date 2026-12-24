@@ -94,6 +94,7 @@ impl VectorTable {
         meta.epoch = meta.epoch.saturating_add(1);
         let mut table = Self::new_loaded(root_vpid, page_size, block_dir.to_path_buf(), meta, live);
         table.meta_dirty = statistics_dirty;
+        table.load_ivf()?;
         Ok(table)
     }
 }

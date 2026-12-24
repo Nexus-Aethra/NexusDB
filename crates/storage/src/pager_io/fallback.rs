@@ -25,10 +25,6 @@ impl IoUringBackend {
         self.0.write_chunks_file_batch(path, items).await
     }
 
-    async fn write_plain_file_once(&self, path: &Path, off: u64, data: &[u8]) -> io::Result<()> {
-        self.0.write_chunks_file_batch(path, &[(off, data)]).await
-    }
-
     fn evict_path(&self, _path: &Path) {}
 }
 

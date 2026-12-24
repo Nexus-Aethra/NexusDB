@@ -1,16 +1,11 @@
-//! ⭐ 审计 P3-3: 协议分派公共层 — epoll worker 与协程 worker 共用.
+//! ⭐ 审计 P3-3: 协议分派公共层.
 //!
-//! `match conn.proto` 的**输入分派**与**回复分派**曾在 `worker_epoll.rs` 与
-//! `worker_coro.rs` 各写一份: 新增协议/改 `process_*_input` 参数时改一处漏
-//! 一处, 两条事件循环行为静默漂移 (审计 P3-3). 现收敛到本模块单份实现.
+//! `match conn.proto` 的**输入分派**与**回复分派**收敛到本模块单份实现,
+//! 由 epoll worker 构造 `ConnDispatch` 调用.
 //!
-//! 两处调用方的差异 (epoll 克隆 per-conn 配置避免 `&conn`/`&mut conn` 双重
-//! 借用; 协程持有配置) 由各自构造 `ConnDispatch` 消化, 分派逻辑不再有第二份.
-//!
-//! 关闭语义统一为"处理后一律 `resp_should_close()`": Binary 旧 epoll 路径
-//! 不查该标志, 但 Binary 仅在 TLS 写 30s 卡死/空闲回收时才置
-//! `close_after_flush`, 此时关闭正是预期结果 (且 `resp_should_close` 要求
-//! 回复全部排空, 不会丢回包) — 与协程路径原行为一致.
+//! 关闭语义统一为"处理后一律 `resp_should_close()`": Binary 旧路径不查该
+//! 标志, 但 Binary 仅在 TLS 写 30s 卡死/空闲回收时才置 `close_after_flush`,
+//! 此时关闭正是预期结果 (且 `resp_should_close` 要求回复全部排空, 不会丢回包).
 
 use std::sync::Arc;
 
@@ -22,7 +17,7 @@ use super::{
     process_http_input, process_pg_input, process_resp_input, process_sql_input,
 };
 
-/// 协议分派上下文: 两个 worker 实现按各自生命周期提供同一组资源.
+/// 协议分派上下文.
 pub(crate) struct ConnDispatch<'a> {
     pub conn_id: u64,
     pub worker_id: u32,

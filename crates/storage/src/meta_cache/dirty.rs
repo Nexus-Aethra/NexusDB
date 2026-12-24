@@ -1,8 +1,6 @@
 use std::io;
-use std::path::PathBuf;
 
 use crate::file_at::FileAt;
-use crate::meta_log;
 
 use super::cache::MetaCache;
 
@@ -19,9 +17,6 @@ impl MetaCache {
     /// **前提**: 无 in-flight 快照 (caller 先 drain 异步 backlog);
     /// 否则协程稍后写入的旧快照会乱序覆盖这里的新数据.
     pub fn flush_dirty(&mut self) -> io::Result<()> {
-        if self.log.is_some() {
-            return self.flush_dirty_log();
-        }
         // ⭐ 审计 P2 (2026-10-17): 前置条件从 debug_assert 升级为**运行时硬错误**.
         // 旧实现只在 debug 下断言: release 里若真有 in-flight 快照 (异步刷盘
         // 协程还握着旧快照), 这里写的"新数据"会被协程稍后写出的旧快照**乱序
@@ -86,13 +81,7 @@ impl MetaCache {
     }
 
     /// 是否还有未确认落盘的 meta (dirty ∪ in-flight 非空).
-    ///
-    /// log 模式: pending 缓冲 + 在飞 append/merge = 未持久; 已 append 进日志
-    /// 但未合并进 mate 的条目**算持久** (崩溃后重放日志可恢复).
     pub fn has_unflushed(&self) -> bool {
-        if let Some(log) = &self.log {
-            return !self.pending.is_empty() || log.in_flight > 0 || log.merge_in_flight;
-        }
         self.dirty_sub
             .iter()
             .chain(self.in_flight_sub.iter())
@@ -102,58 +91,6 @@ impl MetaCache {
     /// in-flight 快照子区总数 (Pager backlog 判空用).
     pub fn in_flight_subrange_count(&self) -> usize {
         self.in_flight_sub.iter().map(bit_popcount).sum()
-    }
-
-    /// log 模式的同步全量 flush (flush()/close 契约: 返回即 mate 权威):
-    /// pending → 日志 (fsync) → 脏子区 → mate (fsync) → 删段.
-    pub(super) fn flush_dirty_log(&mut self) -> io::Result<()> {
-        if self.log_busy() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "flush_dirty requires no in-flight meta log append/merge",
-            ));
-        }
-        // 单批上限 32K 条: 循环 drain 直到 pending 清空 (同步路径必须全量).
-        while !self.pending.is_empty() {
-            let Some(b) = self.take_log_batch(0) else {
-                break;
-            };
-            let r = meta_log::append_sync(&b.path, b.offset, &b.bytes);
-            let done = b.done_info();
-            let ok = r.is_ok();
-            self.complete_log_append(done, ok);
-            r?;
-        }
-        self.sync_write_dirty_runs()?;
-        if let Some(log) = self.log.as_mut() {
-            let paths: Vec<PathBuf> = log.segments.iter().map(|(_, p)| p.clone()).collect();
-            meta_log::delete_segments(&paths);
-            log.segments.clear();
-            log.unmerged_bytes = 0;
-            log.cur_seq = None;
-            log.cur_off = 0;
-        }
-        Ok(())
-    }
-
-    /// 同步把全部脏子区写进 page.mate 并 fsync; 成功后才清 dirty 位
-    /// (失败保留, 下轮重试; 部分写 + 重放幂等无害).
-    pub(super) fn sync_write_dirty_runs(&mut self) -> io::Result<()> {
-        let runs = self.dirty_runs();
-        let mut written: Vec<(usize, usize, usize)> = Vec::with_capacity(runs.len());
-        for (w, sub_start, sub_len) in runs {
-            let bytes = self.window_bytes_range(w, sub_start, sub_len);
-            let offset = w as u64 * META_WINDOW_SIZE as u64 + sub_start as u64 * SUB_SIZE as u64;
-            self.mate_file.write_all_at(&bytes, offset)?;
-            written.push((w, sub_start, sub_len));
-        }
-        if !written.is_empty() {
-            self.mate_file.sync_all()?;
-        }
-        for (w, s, l) in written {
-            bit_range_clear(&mut self.dirty_sub[w], s, l);
-        }
-        Ok(())
     }
 
     /// 连续脏子区段扫描: (window, sub_start, sub_len), dirty ∧ ¬in-flight,
@@ -189,10 +126,6 @@ impl MetaCache {
         if windows > self.dirty_sub.len() {
             self.dirty_sub.resize(windows, [0u64; 2]);
             self.in_flight_sub.resize(windows, [0u64; 2]);
-        }
-        let words = self.slots.len().div_ceil(64);
-        if words > self.pending_bits.len() {
-            self.pending_bits.resize(words, 0);
         }
     }
 

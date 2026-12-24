@@ -173,3 +173,138 @@ fn segment_toolchain_inspects_segment_v2_store() {
         assert_eq!(got, &hex::encode(v), "value mismatch for {k}");
     }
 }
+
+/// Encode one legacy v2 SegmentPut frame (enough for scanner WAL tests).
+fn v2_put_frame(key: &[u8], value: &[u8], seq: u64) -> Vec<u8> {
+    let mut payload = vec![3u8];
+    payload.extend_from_slice(&(3u16).to_le_bytes()); // db len
+    payload.extend_from_slice(b"app");
+    payload.extend_from_slice(&(2u16).to_le_bytes()); // table len
+    payload.extend_from_slice(b"kv");
+    payload.extend_from_slice(&(key.len() as u32).to_le_bytes());
+    payload.extend_from_slice(key);
+    payload.extend_from_slice(&1u64.to_le_bytes());
+    payload.extend_from_slice(&0u64.to_le_bytes());
+    payload.extend_from_slice(&seq.to_le_bytes());
+    payload.extend_from_slice(&(value.len() as u32).to_le_bytes());
+    payload.extend_from_slice(value);
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&storage::wal::crc32(&payload).to_le_bytes());
+    frame.extend_from_slice(&payload);
+    frame
+}
+
+/// One valid record followed by a frame with a bad CRC (reported as Corrupt).
+fn corrupt_tail_segment() -> Vec<u8> {
+    let mut buf = v2_put_frame(b"wal-key", b"wal-val", 1);
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+    buf
+}
+
+/// Minimal valid v3 segment header (no records, no footer).
+fn v3_header(shard_id: u32, seq: u64) -> Vec<u8> {
+    let mut header = vec![0u8; 32];
+    header[0..8].copy_from_slice(b"NXWAL\0\0\0");
+    header[8..10].copy_from_slice(&3u16.to_le_bytes());
+    header[12..16].copy_from_slice(&shard_id.to_le_bytes());
+    header[16..24].copy_from_slice(&seq.to_le_bytes());
+    let crc = storage::wal::crc32(&header[0..24]);
+    header[24..28].copy_from_slice(&crc.to_le_bytes());
+    header
+}
+
+#[test]
+fn merge_include_wal_reports_corrupt_segment_in_json() {
+    let fx = setup_segment_v2(2);
+    std::fs::write(fx.root.join("shard_0.wal.042424"), corrupt_tail_segment()).unwrap();
+    let (stdout, _stderr, code) = run_scan(
+        &fx.root,
+        true,
+        &["--json", "merge", "2", "-f", "json", "--include-wal"],
+    );
+    assert_eq!(code, 1, "merge with damaged WAL must exit 1: {stdout}");
+    let rows = json_lines(&stdout);
+    assert!(
+        rows.iter()
+            .any(|r| r["type"] == "wal_corrupt" || r["type"] == "wal_torn_tail"),
+        "JSON damage row expected: {stdout}"
+    );
+    let summary = rows
+        .iter()
+        .find(|r| r["type"] == "summary")
+        .unwrap_or_else(|| panic!("summary row missing: {stdout}"));
+    assert!(
+        summary["wal_bad"].as_u64().unwrap_or(0) > 0,
+        "summary must count bad WAL segments: {stdout}"
+    );
+}
+
+#[test]
+fn wal_dump_limit_still_reports_tail_damage() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("shard_0.wal.000001"),
+        corrupt_tail_segment(),
+    )
+    .unwrap();
+    let (stdout, _stderr, code) = run_scan(
+        tmp.path(),
+        false,
+        &["--json", "wal-dump", "--seq", "1", "--limit", "1"],
+    );
+    assert_eq!(code, 0, "wal-dump is diagnostic and exits 0: {stdout}");
+    let rows = json_lines(&stdout);
+    let records: Vec<_> = rows.iter().filter(|r| r["op"].is_string()).collect();
+    assert_eq!(
+        records.len(),
+        1,
+        "limit should cap emitted records: {stdout}"
+    );
+    assert!(
+        records.iter().all(|r| r.get("crc_ok").is_none()),
+        "crc_ok field should be removed: {stdout}"
+    );
+    assert!(
+        rows.iter().any(|r| r["corrupt"] == true),
+        "tail corruption after limit must still be reported: {stdout}"
+    );
+    assert!(
+        rows.iter().any(|r| r["type"] == "wal_limit"),
+        "wal_limit truncation notice expected: {stdout}"
+    );
+    let summary = rows
+        .iter()
+        .find(|r| r["type"] == "summary")
+        .unwrap_or_else(|| panic!("summary expected: {stdout}"));
+    assert_eq!(summary["frames"], 1);
+    assert_eq!(summary["bad"], 1);
+}
+
+#[test]
+fn wal_dump_reports_header_filename_mismatch() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("shard_0.wal.000001"), v3_header(7, 9)).unwrap();
+    let (stdout, _stderr, code) = run_scan(tmp.path(), false, &["wal-dump", "--seq", "1"]);
+    assert_eq!(code, 0);
+    assert!(
+        stdout.contains("[WAL-CORRUPT]"),
+        "human header mismatch report expected: {stdout}"
+    );
+    let (stdout, _stderr, code) =
+        run_scan(tmp.path(), false, &["--json", "wal-dump", "--seq", "1"]);
+    assert_eq!(code, 0);
+    let rows = json_lines(&stdout);
+    let mismatch = rows
+        .iter()
+        .find(|r| r["type"] == "wal_header_mismatch")
+        .unwrap_or_else(|| panic!("wal_header_mismatch expected: {stdout}"));
+    assert_eq!(mismatch["header_shard_id"], 7);
+    assert_eq!(mismatch["header_segment_seq"], 9);
+    let summary = rows
+        .iter()
+        .find(|r| r["type"] == "summary")
+        .unwrap_or_else(|| panic!("summary expected: {stdout}"));
+    assert_eq!(summary["bad"], 1);
+}

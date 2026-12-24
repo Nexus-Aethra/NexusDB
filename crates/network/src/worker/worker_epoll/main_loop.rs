@@ -203,7 +203,7 @@ pub(crate) fn worker_main_epoll(cfg: WorkerConfig) {
                                     conn.limits,
                                     conn.tls_config.clone(),
                                 );
-                                // ⭐ 审计 P3-3: 协议分派收敛到公共层 (与协程 worker 共用).
+                                // ⭐ 审计 P3-3: 协议分派收敛到公共层.
                                 let d = ConnDispatch {
                                     conn_id,
                                     worker_id,

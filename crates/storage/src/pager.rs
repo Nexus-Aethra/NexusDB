@@ -28,12 +28,11 @@ pub use crate::pager_write::{MAX_BATCH_PAGES, PageWriteBatch};
 #[allow(unused_imports)]
 pub(crate) use jobs::{
     BLOCK_DRAIN_ACTIVE_THRESHOLD, COMPACT_LIVE_THRESHOLD, COMPACT_MIN_INTERVAL_MS,
-    GC_DEBT_MIN_EXTRA_CHUNKS, GC_DEBT_RATIO, MAX_INFLIGHT_CHUNKS, META_LOG_DRAIN_INTERVAL_MS,
-    META_LOG_MERGE_BYTES, META_LOG_MERGE_INTERVAL_MS, count_valid_pages, gc_debug, next_bump_chunk,
-    parse_page_vpid,
+    GC_DEBT_MIN_EXTRA_CHUNKS, GC_DEBT_RATIO, MAX_INFLIGHT_CHUNKS, count_valid_pages, gc_debug,
+    next_bump_chunk, parse_page_vpid,
 };
 pub use jobs::{
     ChunkPromotionJob, CompactLayout, CompactReadDone, CompactReadJob, CompactWriteJob, FlushBatch,
-    GcStats, MetaFlushBatch, MetaLogDoneBundle, MetaLogJob, MetaMergePart,
+    GcStats, MetaFlushBatch,
 };
 pub use types::{Pager, PagerPathTrace, TaskId};

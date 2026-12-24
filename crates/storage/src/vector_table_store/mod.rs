@@ -3,6 +3,7 @@
 //! Split by lifecycle: catalog creation/lazy load, point mutations, async
 //! search snapshots, maintenance (flush/compaction) and WAL replay.
 
+mod ivf;
 mod lifecycle;
 mod maintenance;
 mod mutation;

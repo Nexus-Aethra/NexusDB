@@ -1,7 +1,7 @@
 //! Acceptor 线程: TCP listener + LB 分发 fd 到 worker.
 //!
-//! **简化版**: acceptor 线程无 scheduler. pure blocking accept + send(fd) 到 worker inbox.
-//! Worker 用 `from_raw_fd` 重建 TcpStream (在 worker 自有 scheduler + io_uring 上跑 read/write).
+//! **简化版**: acceptor 线程 pure blocking accept + send(fd) 到 worker inbox.
+//! Worker 用 `from_raw_fd` 重建 TcpStream, 在自己的 epoll 循环里跑 read/write.
 
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::io::{FromRawFd, IntoRawFd, RawFd};

@@ -131,11 +131,7 @@ fn run_manual_scale() {
 }
 
 #[test]
-fn manual_scaling_epoll_and_coro() {
+fn manual_scaling() {
     let _guard = lock();
-    let _mode = ModeEnv::set(false);
-    run_manual_scale();
-    drop(_mode);
-    let _mode = ModeEnv::set(true);
     run_manual_scale();
 }

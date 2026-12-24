@@ -1,12 +1,8 @@
-//! ⭐ 审计 P3-3: epoll worker 与协程 worker 的协议分派 parity.
+//! ⭐ 审计 P3-3: 多协议分派回归.
 //!
-//! 协议分派 `match conn.proto` 曾在 `worker_epoll.rs` 与 `worker_coro.rs`
-//! 各写一份 (输入 + 回复两条 match) — 新增协议/改参数时改一处漏一处,
-//! 两路径行为静默漂移 (审计 P3-3). 现已收敛到 `worker::dispatch` 公共层.
-//!
-//! 本测试把同一组多协议客户端行为在两种 worker 模式下各跑一遍并逐项断言
-//! 一致: 公共层把某协议接错线 (如 Sql 臂接成 Pg 处理器) 时, 只有对应
-//! 模式失败 — 立即暴露, 不靠人眼对比两份 match.
+//! 协议分派 `match conn.proto` 收敛在 `worker::dispatch` 公共层. 本测试通过
+//! 真实客户端把 5 个协议门面的本地路径各跑一遍并逐项断言, 公共层把某协议
+//! 接错线 (如 Sql 臂接成 Pg 处理器) 时立即暴露.
 //!
 //! 覆盖 5 个协议门面的本地路径 (不依赖 shard 数据面):
 //! - RESP: SET/GET 往返 (含 shard 路由 + 回复重排)
@@ -14,26 +10,16 @@
 //! - PG: SSLRequest → 'N' 明文回落
 //! - HTTP: `GET /v1/status` → 200
 //! - Binary: PING 帧 → PONG 帧
-//!
-//! 运行: 默认 epoll worker; `NEXUS_CORO_WORKER=1` 切协程 worker (env 是
-//! 进程级的, 本文件用互斥锁串行化并在用完即删 — 不同测试文件是独立进程).
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 use std::time::Duration;
 
 use network::protocol::mysql as my;
 use network::{KvLimits, NetworkServer, NetworkServerConfig, ProtocolKind};
 use shard_manager::{ShardManager, ShardManagerOptions};
 use storage::{IoBackend, IoBackendConfig};
-
-static MODE_GUARD: Mutex<()> = Mutex::new(());
-
-fn mode_lock() -> MutexGuard<'static, ()> {
-    // 忽略 poison: 前一个模式 panic 不应连带本模式
-    MODE_GUARD.lock().unwrap_or_else(|e| e.into_inner())
-}
 
 fn open_mgr() -> Arc<ShardManager> {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -241,11 +227,7 @@ fn binary_put_get(addr: SocketAddr) -> bool {
     }
 }
 
-fn run_smoke(mgr: &Arc<ShardManager>, coro: bool) -> Smoke {
-    if coro {
-        // SAFETY: 进程级 env, 由 MODE_GUARD 串行化; 仅本测试二进制读写.
-        unsafe { std::env::set_var("NEXUS_CORO_WORKER", "1") };
-    }
+fn run_smoke(mgr: &Arc<ShardManager>) -> Smoke {
     let servers: Vec<NetworkServer> = [
         cfg(mgr, ProtocolKind::Resp, 0),
         cfg(mgr, ProtocolKind::Sql, 1),
@@ -269,27 +251,16 @@ fn run_smoke(mgr: &Arc<ShardManager>, coro: bool) -> Smoke {
     for s in servers {
         let _ = s.shutdown();
     }
-    if coro {
-        // SAFETY: 同上, 用完即删, 不波及其他测试.
-        unsafe { std::env::remove_var("NEXUS_CORO_WORKER") };
-    }
     out
 }
 
 #[test]
-fn dispatch_parity_between_epoll_and_coro_worker() {
-    let _lock = mode_lock();
+fn dispatch_covers_all_protocols() {
     let mgr = open_mgr();
-    let epoll = run_smoke(&mgr, false);
-    let coro = run_smoke(&mgr, true);
-    assert_eq!(
-        epoll, coro,
-        "两种 worker 模式的协议分派行为不一致 (公共层接错线?)"
-    );
-    // 健全性: 不能两边一起坏 (parity 相等但全坏也意味着公共层接错)
-    assert!(epoll.resp_set_get, "RESP SET/GET 应成功");
-    assert_eq!(epoll.mysql_select1_cols, 1, "SELECT 1 应返回 1 列结果集");
-    assert_eq!(epoll.pg_ssl_reply, b'N', "PG SSLRequest 应回落明文 'N'");
-    assert!(epoll.http_ok, "HTTP /v1/status 应 200");
-    assert!(epoll.binary_ping_pong, "Binary PING 应回 PONG");
+    let smoke = run_smoke(&mgr);
+    assert!(smoke.resp_set_get, "RESP SET/GET 应成功");
+    assert_eq!(smoke.mysql_select1_cols, 1, "SELECT 1 应返回 1 列结果集");
+    assert_eq!(smoke.pg_ssl_reply, b'N', "PG SSLRequest 应回落明文 'N'");
+    assert!(smoke.http_ok, "HTTP /v1/status 应 200");
+    assert!(smoke.binary_ping_pong, "Binary PING 应回 PONG");
 }

@@ -121,7 +121,6 @@ pub(super) struct ChunkSlot {
 }
 
 pub(super) struct PoolState {
-    pub(super) kind: PoolKind,
     pub(super) min_reserve_bytes: usize,
     pub(super) reserved_chunks: usize,
     pub(super) max_bytes: Option<usize>,
@@ -136,9 +135,8 @@ pub(super) struct PoolState {
 }
 
 impl PoolState {
-    pub(super) fn new(kind: PoolKind, cfg: PoolConfig, reserved_chunks: usize) -> Self {
+    pub(super) fn new(_kind: PoolKind, cfg: PoolConfig, reserved_chunks: usize) -> Self {
         Self {
-            kind,
             min_reserve_bytes: cfg.min_reserve_bytes,
             reserved_chunks,
             max_bytes: cfg.max_bytes,

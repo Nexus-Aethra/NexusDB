@@ -175,7 +175,9 @@ fn wal_crash_recovers_mixed_4k_and_32k_databases_without_allocator_regression() 
         }
         engine.wal_barrier().await.expect("WAL barrier");
         assert!(
-            !storage::wal::WalWriter::existing_segments(&root, 0).is_empty(),
+            !storage::wal::WalWriter::existing_segments(&root, 0)
+                .unwrap()
+                .is_empty(),
             "crash recovery must exercise a real WAL segment"
         );
 
