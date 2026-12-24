@@ -10,6 +10,11 @@ use super::types::StorageEngine;
 impl StorageEngine {
     /// 写一个 page. 分配新 vpid, 走 nowchunks.
     pub async fn put(&mut self, data: [u8; PAGE_SIZE]) -> io::Result<u64> {
+        if self.registry.replay_required {
+            return Err(io::Error::other(
+                "storage engine must be reopened: a committed write set needs replay or reconciliation",
+            ));
+        }
         self.pager
             .create(crate::page_pool::PageBuf::from_array(data))
             .await
@@ -37,6 +42,10 @@ impl StorageEngine {
 
     /// 隐式 flush 后 drop. **不**保证 fsync (调用方应先调 flush).
     pub async fn close(mut self) -> io::Result<()> {
+        // Make the WAL tail durable before any fallible flush step: if one of
+        // them returns early (leaving segments on disk), every record whose
+        // effects the pager may have persisted must already be in the WAL.
+        self.wal_barrier().await?;
         // ⭐ 退出完整性 (2026-07-26): 顺序必须是 **先 flush 后 drive**.
         // flush 写 nowchunks 最新视图并清除同 key 的 stale pending (防回滚);
         // drive_write_queue 再写剩余 pending (nowchunks 中无新版本的 chunk).
@@ -53,7 +62,14 @@ impl StorageEngine {
         self.save_stats();
         // ⭐ WAL (F60): 正常关闭 = 全量已落盘, 全部段可删 (重启免重放).
         // 删除失败必须向上传播, 避免残留旧段在下次启动被重放.
-        if let Some(w) = self.wal.take() {
+        //
+        // 例外: 目录写回失败 / 事务发布失败时, 只有 WAL 能补齐已提交的记录.
+        // 删段会把可见状态永久固化成"只有前缀". 此时先把 WAL 刷盘 (Periodic
+        // 档可能仍有未 fsync 的记录, 丢它们会让重放复活旧值), 再保留段交给
+        // 下次 open() 重放.
+        if self.registry.replay_required {
+            self.wal.take();
+        } else if let Some(w) = self.wal.take() {
             w.purge_all()?;
         }
         Ok(())
@@ -120,11 +136,28 @@ impl StorageEngine {
             && !self.pager.has_dirty_nowchunks()
             && self.segments_clean()
             && self.vector_tables_checkpointed()
+            && !self.registry.replay_required
         {
             self.mark_vector_free_extents_durable();
             if let Some(w) = self.wal.as_mut() {
                 w.drop_sealed()?;
             }
+        }
+        Ok(())
+    }
+
+    /// True when a committed record set still awaits WAL replay. Callers must
+    /// keep the WAL and stop mutating; only a reopen can reconcile.
+    pub fn replay_required(&self) -> bool {
+        self.registry.replay_required
+    }
+
+    /// Reject mutations while a committed record set awaits replay: the live
+    /// state may already be ahead of the durable image, and accepting more
+    /// writes would make replay rebuild a different history.
+    pub(crate) fn ensure_writable(&self) -> Result<(), RegistryError> {
+        if self.registry.replay_required {
+            return Err(RegistryError::ReplayRequired);
         }
         Ok(())
     }

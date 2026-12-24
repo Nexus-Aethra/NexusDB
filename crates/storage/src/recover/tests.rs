@@ -37,6 +37,83 @@ fn recover_with_missing_dir_returns_empty_state() {
     assert_eq!(state.next_file_id, 0);
 }
 
+/// A vector table's metadata blob spills into a COW chain of `VectorMeta` /
+/// `VectorBlock` pages created by `pager.create`. Their vpids are referenced
+/// only from the root page, and recovery only rebuilds mappings it can see in a
+/// page header. Scanning must therefore cover the vector page types; otherwise
+/// a crash between "chain page reached disk" and "page.mate flushed" leaves the
+/// root's `chain_head` dangling and the vector table unreadable.
+#[test]
+fn scan_block_file_recovers_vector_meta_and_chain_pages() {
+    use std::os::unix::fs::FileExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("000001.block");
+    std::fs::File::create(&path)
+        .unwrap()
+        .set_len(BLOCK_FILE_SIZE)
+        .unwrap();
+
+    let page_size = 16 * 1024usize;
+    let mut meta = crate::vector_table::pages::build_root_page(page_size, b"meta-blob", 9);
+    page::page_set_vpid(&mut meta, 5);
+    let mut chain = crate::vector_table::pages::encode_block_page(page_size, b"chunk", 0);
+    page::page_set_vpid(&mut chain, 9);
+
+    let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    f.write_all_at(&meta, 0).unwrap();
+    f.write_all_at(&chain, page_size as u64).unwrap();
+    drop(f);
+
+    let mut fill = std::collections::HashMap::new();
+    let (max_vpid, _last, seen) = scan_block_file(0, &path, &mut fill).unwrap();
+    assert!(seen, "vector pages must be observed by the scan");
+    assert_eq!(
+        max_vpid, 9,
+        "the vpid high-water mark must include the COW chain page"
+    );
+    let meta_pid = crate::types::offset_to_pid_sized(0, 0, 0, page_size);
+    let chain_pid = crate::types::offset_to_pid_sized(0, 0, 1, page_size);
+    assert_eq!(
+        fill.get(&5),
+        Some(&meta_pid),
+        "vector meta root page must be discovered"
+    );
+    assert_eq!(
+        fill.get(&9),
+        Some(&chain_pid),
+        "COW chain page must be discovered"
+    );
+}
+
+#[test]
+fn scan_block_file_ignores_vector_extent_pages() {
+    use std::os::unix::fs::FileExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("000001.block");
+    std::fs::File::create(&path)
+        .unwrap()
+        .set_len(BLOCK_FILE_SIZE)
+        .unwrap();
+
+    let mut extent = vec![0u8; 16 * 1024];
+    page::page_init_header(&mut extent, page::PageType::VectorExtent);
+    page::page_set_vpid(&mut extent, 77);
+    let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    f.write_all_at(&extent, 0).unwrap();
+    drop(f);
+
+    let mut fill = std::collections::HashMap::new();
+    let (max_vpid, _last, seen) = scan_block_file(0, &path, &mut fill).unwrap();
+    assert_eq!(
+        max_vpid, 0,
+        "VectorExtent pages must never feed the vpid high-water mark"
+    );
+    assert!(fill.is_empty());
+    assert!(!seen);
+}
+
 #[test]
 fn scan_block_file_empty_block() {
     let tmp = tempfile::tempdir().unwrap();

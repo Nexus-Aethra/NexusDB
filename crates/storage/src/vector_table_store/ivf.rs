@@ -19,6 +19,7 @@ impl StorageEngine {
         nlist: u32,
         nprobe: u32,
     ) -> Result<IvfTrainSummary, RegistryError> {
+        self.ensure_writable()?;
         let key = Self::vector_key(db, table);
         if !self.vector_tables.contains_key(&key) {
             let existing = {

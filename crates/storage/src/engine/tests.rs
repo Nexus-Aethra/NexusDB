@@ -17,9 +17,79 @@ fn stale_replay_err_classification() {
         RegistryError::WrongType,
         RegistryError::BadValueSize(3),
         RegistryError::NonUtf8Name,
+        RegistryError::TxnCommittedButPublishFailed {
+            txn_id: 9,
+            detail: "publish failed".into(),
+        },
     ] {
         assert!(!is_stale_replay_err(&e), "{e:?} 不得被当作陈旧记录静默吞掉");
     }
+}
+
+/// A transaction whose TxnCommit record is durable but whose publish phase
+/// failed can only be completed by replay. Closing the engine must keep the WAL
+/// segments that hold that commit; purging them would persist the published
+/// prefix and lose the rest forever.
+#[test]
+fn close_keeps_wal_when_a_committed_txn_still_needs_replay() {
+    use crate::wal::{WalMode, WalWriter};
+
+    run_async(async {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let opts = OpenOptions {
+            block_root: root.clone(),
+            block_dir: Some(root.clone()),
+            db_name: None,
+            shard_id: 0,
+            create_if_missing: true,
+            chunk_cache_size: 4,
+            io_backend: IoBackend::StdFs,
+            io_config: IoBackendConfig::default(),
+            wal_mode: WalMode::Strict,
+        };
+        let mut engine = StorageEngine::open(opts.clone()).await.expect("open");
+        engine.create_db("app").await.expect("create db");
+        engine
+            .create_table("app", "kv")
+            .await
+            .expect("create table");
+        engine
+            .table_put("app", "kv", b"k1", b"v1")
+            .await
+            .expect("put");
+        engine.wal_barrier().await.expect("barrier");
+        engine.wal_seal().expect("seal");
+        assert!(
+            !WalWriter::existing_segments(&root, 0)
+                .expect("list segments")
+                .is_empty(),
+            "a sealed WAL segment must exist before the simulated failure"
+        );
+
+        // Simulate "TxnCommit is durable, publish failed": the only durable copy
+        // of the whole transaction is the WAL.
+        engine.registry.replay_required = true;
+        engine.close().await.expect("close");
+
+        assert!(
+            !WalWriter::existing_segments(&root, 0)
+                .expect("list segments")
+                .is_empty(),
+            "close must not purge a WAL that still holds a committed txn"
+        );
+
+        let mut engine2 = StorageEngine::open(opts).await.expect("reopen");
+        assert_eq!(
+            engine2
+                .table_get("app", "kv", b"k1")
+                .await
+                .expect("get")
+                .as_deref(),
+            Some(b"v1".as_ref())
+        );
+        engine2.close().await.expect("close 2");
+    });
 }
 use super::*;
 use crate::registry::RegistryError;

@@ -30,6 +30,9 @@ mod types;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod fault_tests;
+
 #[allow(unused_imports)]
 pub(crate) use catalog::ensure_segment_table_for_kv;
 #[allow(unused_imports)]

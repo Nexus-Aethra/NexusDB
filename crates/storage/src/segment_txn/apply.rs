@@ -23,6 +23,7 @@ impl StorageEngine {
         &mut self,
         ops: &[TxnWriteOp],
     ) -> Result<Option<u64>, RegistryError> {
+        self.ensure_writable()?;
         if ops.is_empty() {
             return Ok(Some(0));
         }
@@ -266,67 +267,85 @@ impl StorageEngine {
             w.append_txn_commit(&first_db, &first_table, txn_id, last_seq + 1)?;
         }
         self.wal_barrier().await?;
+        // WAL off means no TxnCommit exists, so a publish failure can never be
+        // repaired by replay; the two cases must not share one error.
+        let wal_enabled = self.wal.is_some();
 
         // Publish phase: handle mappings + B+Tree inserts (idempotent on replay).
-        let mut grouped: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
-        for (i, p) in prepared.iter().enumerate() {
-            grouped
-                .entry((p.db.clone(), p.table.clone()))
-                .or_default()
-                .push(i);
-        }
-        for ((db, table), idxs) in grouped {
-            let mut cur_root = stage.tables[&(db.clone(), table.clone())].entry.root_vpid;
-            let mut changed = false;
-            self.ensure_segment_backend(&db)?;
-            let Self {
-                pager,
-                segment_backends,
-                registry,
-                commit_epoch,
-                ..
-            } = self;
-            let backend = segment_backends.get_mut(&db).unwrap();
-            for idx in idxs {
-                let p = &prepared[idx];
-                match &p.action {
-                    PrepAction::Put {
-                        data_id,
-                        seq,
-                        loc,
-                        is_new,
-                    } => {
-                        backend.handles.put(*data_id, *loc, *seq)?;
-                        if *is_new
-                            && let Some(nr) = crate::btree::btree_insert(
-                                pager,
-                                cur_root,
-                                &p.pkey,
-                                &data_id.to_le_bytes(),
-                            )
-                            .await?
-                        {
-                            cur_root = nr;
-                            changed = true;
+        let publish_result: Result<(), RegistryError> = async {
+            let mut grouped: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+            for (i, p) in prepared.iter().enumerate() {
+                grouped
+                    .entry((p.db.clone(), p.table.clone()))
+                    .or_default()
+                    .push(i);
+            }
+            for ((db, table), idxs) in grouped {
+                let mut cur_root = stage.tables[&(db.clone(), table.clone())].entry.root_vpid;
+                self.ensure_segment_backend(&db)?;
+                let Self {
+                    pager,
+                    segment_backends,
+                    registry,
+                    commit_epoch,
+                    ..
+                } = self;
+                let backend = segment_backends.get_mut(&db).unwrap();
+                for idx in idxs {
+                    let p = &prepared[idx];
+                    match &p.action {
+                        PrepAction::Put {
+                            data_id,
+                            seq,
+                            loc,
+                            is_new,
+                        } => {
+                            backend.handles.put(*data_id, *loc, *seq)?;
+                            if *is_new
+                                && let Some(nr) = crate::btree::btree_insert(
+                                    pager,
+                                    cur_root,
+                                    &p.pkey,
+                                    &data_id.to_le_bytes(),
+                                )
+                                .await?
+                            {
+                                cur_root = nr;
+                                // Persist per split so a later op in the same
+                                // transaction cannot strand the right half.
+                                registry
+                                    .persist_table_root(pager, &db, &table, cur_root)
+                                    .await?;
+                            }
+                        }
+                        PrepAction::Delete { data_id, seq, loc } => {
+                            backend.handles.tombstone(*data_id, *loc, *seq)?;
                         }
                     }
-                    PrepAction::Delete { data_id, seq, loc } => {
-                        backend.handles.tombstone(*data_id, *loc, *seq)?;
-                    }
+                    // 每个成功发布的操作都是一次逻辑变更. 逐 op 推进可覆盖部分失败,
+                    // 避免事务后段失败时前段已发布但快照仍判稳定.
+                    commit_epoch.advance();
                 }
-                // 每个成功发布的操作都是一次逻辑变更. 逐 op 推进可覆盖部分失败,
-                // 避免事务后段失败时前段已发布但快照仍判稳定.
-                commit_epoch.advance();
             }
-            if changed {
-                let db_handle = registry.open_db(&db)?;
-                db_handle
-                    .table_dir_mut()
-                    .update_table(pager, &table, cur_root)
-                    .await?;
-                let db_handle = registry.open_db(&db)?;
-                db_handle.update_table_root(&table, cur_root);
+            Ok(())
+        }
+        .await;
+        if let Err(e) = publish_result {
+            // Any publish failure leaves state partially applied. Stop
+            // accepting mutations until reopen; with WAL the commit record is
+            // durable and replay completes it, without WAL the partial prefix
+            // is only reconciled by reloading the persisted image.
+            self.registry.replay_required = true;
+            if wal_enabled {
+                return Err(RegistryError::TxnCommittedButPublishFailed {
+                    txn_id,
+                    detail: e.to_string(),
+                });
             }
+            return Err(RegistryError::TxnPartiallyApplied {
+                txn_id,
+                detail: e.to_string(),
+            });
         }
 
         // Feed index bloom filters (only-add; false positives harmless).

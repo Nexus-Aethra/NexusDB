@@ -63,8 +63,74 @@ fn table_directory_root_split_persists_across_reopen() {
     });
 }
 
-/// A failed MetaPage write must leave the recorded root unchanged (so the
-/// write-back stays retryable) and must not leave a half-created table behind.
+/// A failed MetaPage write during create_db must not leave the db visible in
+/// memory: the catalog mirror only advances after the durable write succeeds,
+/// and the retry must still work.
+#[test]
+fn create_db_write_failure_does_not_advance_mirror() {
+    run_async(async move {
+        let (_tmp, opts) = setup();
+        let mut e = StorageEngine::open(opts.clone()).await.expect("open");
+        let meta_pid = e.meta().read(0).expect("meta vpid mapped");
+        e.meta().free_slot(0);
+        assert!(
+            e.create_db("app").await.is_err(),
+            "create_db must fail when the MetaPage write fails"
+        );
+        assert!(
+            !e.list_dbs().contains(&"app".to_string()),
+            "failed create_db must not appear in the in-memory catalog"
+        );
+
+        e.meta().write(0, meta_pid);
+        e.create_db("app").await.expect("retry create_db");
+        e.close().await.expect("close");
+
+        let e2 = StorageEngine::open(opts).await.expect("reopen");
+        assert_eq!(e2.list_dbs(), vec!["app".to_string()]);
+        e2.close().await.expect("close 2");
+    });
+}
+
+/// A failed MetaPage write during drop_db must keep the db usable; the retry
+/// then removes it durably.
+#[test]
+fn drop_db_write_failure_keeps_db_and_retries() {
+    run_async(async move {
+        let (_tmp, opts) = setup();
+        let mut e = StorageEngine::open(opts.clone()).await.expect("open");
+        e.create_db("app").await.expect("create db");
+        e.create_table("app", "kv").await.expect("create table");
+        let meta_pid = e.meta().read(0).expect("meta vpid mapped");
+        e.meta().free_slot(0);
+        assert!(
+            e.drop_db("app").await.is_err(),
+            "drop_db must fail when the MetaPage write fails"
+        );
+        assert!(
+            e.list_dbs().contains(&"app".to_string()),
+            "failed drop_db must keep the db in the in-memory catalog"
+        );
+        assert!(
+            e.list_tables("app")
+                .expect("list")
+                .contains(&"kv".to_string()),
+            "failed drop_db must keep the tables reachable"
+        );
+
+        e.meta().write(0, meta_pid);
+        e.drop_db("app").await.expect("retry drop_db");
+        e.close().await.expect("close");
+
+        let e2 = StorageEngine::open(opts).await.expect("reopen");
+        assert!(e2.list_dbs().is_empty(), "db must be gone after the retry");
+        e2.close().await.expect("close 2");
+    });
+}
+
+/// A failed MetaPage write must fail-stop mutations until the root is written
+/// back on close; reopening then sees every committed table in the split
+/// directory and none of the rolled-back one.
 #[test]
 fn table_directory_root_write_failure_is_retryable() {
     run_async(async move {
@@ -96,12 +162,17 @@ fn table_directory_root_write_failure_is_retryable() {
             "failed create must be rolled back from the in-memory catalog"
         );
 
-        // Restore META_VPID; the next catalog mutation retries the write-back.
+        // The directory root split and the rollback left the MetaPage root
+        // stale: mutations must fail-stop until the root is persisted.
         e.meta().write(0, meta_pid);
-        e.create_table("big", "after_retry")
-            .await
-            .expect("retry create");
-        created.push("after_retry".to_string());
+        assert!(
+            matches!(
+                e.create_table("big", "after_retry").await,
+                Err(storage::registry::RegistryError::ReplayRequired)
+            ),
+            "stale directory root must fail-stop new mutations"
+        );
+        // close() retries the directory root write-back and keeps the WAL.
         e.close().await.expect("close");
 
         let mut e2 = StorageEngine::open(opts).await.expect("reopen");
@@ -116,5 +187,75 @@ fn table_directory_root_write_failure_is_retryable() {
         }
         assert!(!listed.contains(&failed), "failed table must stay absent");
         e2.close().await.expect("close 2");
+    });
+}
+
+/// A table BTree root split must reach the TableDirectory before anything is
+/// flushed: the directory entry is the only durable pointer to the new root,
+/// so a crash right after the split would otherwise reopen through the stale
+/// left-half root and lose every key that moved into the right half.
+#[test]
+fn table_root_split_is_persisted_before_flush() {
+    run_async(async move {
+        let (_tmp, opts) = setup();
+        let mut e = StorageEngine::open(opts).await.expect("open");
+        e.create_db_with_page_size("small", 4096)
+            .await
+            .expect("create db");
+        e.create_table("small", "kv").await.expect("create table");
+        let initial = e
+            .open_table("small", "kv")
+            .await
+            .expect("open table")
+            .expect("table exists");
+        let mut current = initial;
+        let mut split_at = 0u32;
+        for i in 0..4000u32 {
+            let key = format!("key-{i:05}");
+            e.table_put("small", "kv", key.as_bytes(), b"value")
+                .await
+                .expect("put");
+            let now = e
+                .open_table("small", "kv")
+                .await
+                .expect("open table")
+                .expect("table exists");
+            if now != current {
+                current = now;
+                split_at = i;
+                break;
+            }
+        }
+        assert_ne!(current, initial, "table btree must split within 4000 keys");
+
+        let entry = {
+            let (pager, db) = e.pager_and_db("small").expect("pager+db");
+            db.table_dir
+                .get_table_entry(pager, "kv")
+                .await
+                .expect("directory lookup")
+                .expect("table entry")
+        };
+        assert_eq!(
+            entry.root_vpid, current,
+            "the directory must already point at the post-split root (split at key {split_at})"
+        );
+
+        // The key that triggered the split, and the first key, must both be
+        // reachable through the persisted root without any flush/close.
+        let split_key = format!("key-{split_at:05}");
+        assert_eq!(
+            e.table_get("small", "kv", split_key.as_bytes())
+                .await
+                .expect("get split key"),
+            Some(b"value".to_vec())
+        );
+        assert_eq!(
+            e.table_get("small", "kv", b"key-00000")
+                .await
+                .expect("get first key"),
+            Some(b"value".to_vec())
+        );
+        e.close().await.expect("close");
     });
 }

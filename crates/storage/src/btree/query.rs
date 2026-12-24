@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use page::{PageType, Vpid, leaf_get_with, page_type};
 
 use crate::pager::Pager;
@@ -132,11 +134,14 @@ pub async fn btree_collect_leaves(
     root_vpid: Vpid,
 ) -> Result<Vec<Vpid>, BTreeError> {
     let mut acc = Vec::new();
+    let mut visited: BTreeSet<Vpid> = BTreeSet::new();
     let mut stack = vec![root_vpid];
 
     while let Some(vpid) = stack.pop() {
-        if acc.contains(&vpid) {
-            continue;
+        if !visited.insert(vpid) {
+            // Reached twice: a catalog cycle or a shared subtree. Walking it
+            // again would loop forever on a corrupted directory.
+            return Err(BTreeError::CycleDetected { vpid });
         }
         let page = pager.read(vpid).await?;
         match page_type(&page[..]) {
@@ -168,7 +173,13 @@ pub async fn btree_collect_leaves(
                     }
                     loop {
                         let child = ptr.child_vpid();
-                        stack.push(child);
+                        // A right page produced by `internal_split` has no
+                        // sentinel: its first item repeats the header's
+                        // `first_child`. Skip that duplicate so only a genuine
+                        // cycle (or shared subtree) trips the visited check.
+                        if child != first_child {
+                            stack.push(child);
+                        }
                         match ptr.next().map_err(BTreeError::Page)? {
                             Some(next) => ptr = next,
                             None => break,

@@ -25,57 +25,15 @@
 //! borrow checker 静态保证 aliasing 安全.
 
 use std::collections::HashMap;
-use std::io;
 
 use page::Vpid;
 
-use crate::btree::BTreeError;
-use crate::meta_page::{META_VPID, MetaError, MetaPage};
+use crate::meta_page::{META_VPID, MetaPage};
 use crate::pager::Pager;
-use crate::table_directory::{TableDirError, TableDirectory, TableEntry};
+use crate::table_directory::{TableDirectory, TableEntry};
 use crate::types::DbId;
 
-// =====================================================================
-// DbRegistryError
-// =====================================================================
-
-/// DbRegistry 操作错误类型. 统一 catalog 相关错误.
-#[derive(Debug, thiserror::Error)]
-pub enum RegistryError {
-    #[error("io error: {0}")]
-    Io(#[from] io::Error),
-    #[error("meta page error: {0}")]
-    Meta(#[from] MetaError),
-    #[error("table directory error: {0}")]
-    TableDir(#[from] TableDirError),
-    #[error("btree error: {0}")]
-    BTree(#[from] BTreeError),
-    #[error("db not found: {0}")]
-    DbNotFound(String),
-    #[error("db already exists: {0}")]
-    DbAlreadyExists(String),
-    #[error("table not found: {0}.{1}")]
-    TableNotFound(String, String),
-    #[error("bad catalog value size: got {0}")]
-    BadValueSize(usize),
-    #[error("table operation error: {0}")]
-    TableOp(String),
-    #[error("non-utf8 name")]
-    NonUtf8Name,
-    /// ⭐ Phase H: key 已以另一种数据类型存在 (Redis WRONGTYPE 语义).
-    /// 消息文本与 Redis 一致, 协议层 encode_error 直接透传.
-    #[error("WRONGTYPE Operation against a key holding the wrong kind of value")]
-    WrongType,
-    /// ⭐ Q4 (SQL 索引): schema / row 编解码错误 (类型不符/截断/无 schema).
-    #[error("schema error: {0}")]
-    Schema(String),
-}
-
-impl From<page::PageError> for RegistryError {
-    fn from(e: page::PageError) -> Self {
-        RegistryError::TableOp(format!("{:?}", e))
-    }
-}
+pub use crate::registry_error::RegistryError;
 
 // =====================================================================
 // DbHandle
@@ -286,6 +244,14 @@ pub struct DbRegistry {
     pub(crate) dbs: HashMap<String, DbHandle>,
     /// MetaPage 内存镜像 (BTree 写穿透时同时更新)
     pub(crate) meta: MetaPage,
+    /// A committed record set is durable in the WAL but its effects were not
+    /// fully published (transaction publish failure, or a catalog root that
+    /// could not be written back). While set, WAL segments must be kept and
+    /// mutations are refused until a reopen replays them.
+    pub(crate) replay_required: bool,
+    /// Test-only hook: fail the next N table-directory root updates.
+    #[cfg(test)]
+    pub(crate) fail_table_root_updates: u8,
 }
 
 impl DbRegistry {
@@ -333,7 +299,13 @@ impl DbRegistry {
             );
         }
 
-        Ok(Self { dbs, meta })
+        Ok(Self {
+            dbs,
+            meta,
+            replay_required: false,
+            #[cfg(test)]
+            fail_table_root_updates: 0,
+        })
     }
 
     /// 创建一个新 db.
@@ -364,15 +336,15 @@ impl DbRegistry {
         let table_dir = TableDirectory::create_new(pager, page_size).await?;
         let table_dir_root = table_dir.root_vpid;
 
-        // 2. 写 MetaPage 内存镜像
+        // 2. 先落盘 MetaPage, 成功后才提交内存镜像: 写失败可重试, 镜像不前移.
+        let meta_page_bytes = self
+            .meta
+            .flush_with_db_added(name, table_dir_root, page_size)?;
+        pager.write_page(META_VPID, meta_page_bytes).await?;
         self.meta
             .add_db_with_page_size(name, table_dir_root, page_size)?;
 
-        // 3. flush MetaPage 落盘 (走 PageWriteBatch)
-        let meta_page_bytes = self.meta.flush();
-        pager.write_page(META_VPID, meta_page_bytes).await?;
-
-        // 4. 写 HashMap (BTree 已是事实源, 缓存永不超前)
+        // 3. 写 HashMap (BTree 已是事实源, 缓存永不超前)
         self.dbs.insert(
             name.to_string(),
             DbHandle {
@@ -389,18 +361,16 @@ impl DbRegistry {
 
     /// 删除一个 db. 不会清理 db 内 table 的 page (孤儿 vpid), 等 LRU 自然驱逐.
     pub async fn drop_db(&mut self, pager: &mut Pager, name: &str) -> Result<(), RegistryError> {
-        let _db = self
-            .dbs
-            .remove(name)
-            .ok_or_else(|| RegistryError::DbNotFound(name.to_string()))?;
-
-        // 1. 写 MetaPage 内存镜像
-        self.meta.remove_db(name);
-
-        // 2. flush MetaPage 落盘
-        let meta_page_bytes = self.meta.flush();
+        if !self.dbs.contains_key(name) {
+            return Err(RegistryError::DbNotFound(name.to_string()));
+        }
+        // 先落盘 MetaPage, 成功后才从内存镜像/DbHandle 移除 (写失败可重试).
+        let Some(meta_page_bytes) = self.meta.flush_with_db_removed(name) else {
+            return Err(RegistryError::DbNotFound(name.to_string()));
+        };
         pager.write_page(META_VPID, meta_page_bytes).await?;
-
+        self.meta.remove_db(name);
+        self.dbs.remove(name);
         Ok(())
     }
 
@@ -486,6 +456,26 @@ impl DbRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Replay treats only a missing db/table as a stale record and advances the
+    /// checkpoint past it. A transaction whose TxnCommit record is already
+    /// durable must never be classified that way, or replay would silently drop
+    /// a committed transaction.
+    #[test]
+    fn txn_committed_but_publish_failed_is_not_a_stale_record() {
+        let e = RegistryError::TxnCommittedButPublishFailed {
+            txn_id: 7,
+            detail: "pager write failed".into(),
+        };
+        assert!(
+            !matches!(
+                e,
+                RegistryError::DbNotFound(_) | RegistryError::TableNotFound(..)
+            ),
+            "a committed-but-unpublished txn must not be treated as stale"
+        );
+        assert!(e.to_string().contains("committed but publish failed"));
+    }
 
     #[test]
     fn registry_error_display_format() {

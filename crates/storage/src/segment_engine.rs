@@ -57,6 +57,7 @@ impl StorageEngine {
         table: &str,
         page_size: u16,
     ) -> Result<u64, RegistryError> {
+        self.ensure_writable()?;
         self.registry
             .create_table_segment(&mut self.pager, db, table, page_size)
             .await
@@ -183,6 +184,7 @@ impl StorageEngine {
     /// accumulated deletes, and compact segment stores with multiple segments.
     /// Throttled to at most once per second.
     pub async fn maybe_segment_maintenance(&mut self) -> Result<(), RegistryError> {
+        self.ensure_writable()?;
         if self.last_segment_maint.elapsed() < std::time::Duration::from_millis(1000) {
             return Ok(());
         }
@@ -193,6 +195,7 @@ impl StorageEngine {
     /// Run tombstone purge + segment compaction immediately (bypasses the
     /// once-per-second throttle; exposed for maintenance/tests).
     pub async fn run_segment_maintenance(&mut self) -> Result<(), RegistryError> {
+        self.ensure_writable()?;
         let to_purge: Vec<(String, String)> = self
             .segment_tombstone_counts
             .iter()
@@ -221,6 +224,7 @@ impl StorageEngine {
     }
 
     pub async fn compact_segment_store(&mut self, db: &str) -> Result<GcStats, RegistryError> {
+        self.ensure_writable()?;
         self.ensure_segment_backend(db)?;
         let Self {
             segment_backends, ..
@@ -251,6 +255,7 @@ impl StorageEngine {
         db: &str,
         table: &str,
     ) -> Result<usize, RegistryError> {
+        self.ensure_writable()?;
         self.checkpoint_wal_before_handle_reuse().await?;
         let Some(entry) = self.table_entry(db, table).await? else {
             return Err(RegistryError::TableNotFound(
@@ -423,13 +428,18 @@ impl StorageEngine {
             }
         }
         if let Some(nr) = new_root {
-            let db_handle = registry.open_db(&rec.db)?;
-            db_handle
-                .table_dir_mut()
-                .update_table(pager, &rec.table, nr)
-                .await?;
-            let db_handle = registry.open_db(&rec.db)?;
-            db_handle.update_table_root(&rec.table, nr);
+            registry
+                .persist_table_root(pager, &rec.db, &rec.table, nr)
+                .await
+                .map_err(|e| {
+                    // Replay classifies `TableNotFound` as a stale record and
+                    // advances the checkpoint, which would silently drop an
+                    // applied write. A root write-back failure is not stale.
+                    RegistryError::TableOp(format!(
+                        "WAL replay: persist table root for {}.{} failed: {e}",
+                        rec.db, rec.table
+                    ))
+                })?;
         }
         Ok(())
     }

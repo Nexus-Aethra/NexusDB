@@ -139,7 +139,7 @@ impl MetaPage {
     ///
     /// ⭐ T12.14: 头部 [40..104] 写 resolver 序列化段.
     pub fn flush(&self) -> crate::page_pool::PageBuf {
-        self.flush_dbs(&self.dbs)
+        self.flush_snapshot(&self.dbs, &self.resolver)
     }
 
     /// Build a MetaPage image with `name`'s table-directory root overridden.
@@ -154,13 +154,47 @@ impl MetaPage {
     ) -> Option<crate::page_pool::PageBuf> {
         let mut dbs = self.dbs.clone();
         dbs.get_mut(name)?.root_vpid = root_vpid;
-        Some(self.flush_dbs(&dbs))
+        Some(self.flush_snapshot(&dbs, &self.resolver))
     }
 
-    fn flush_dbs(&self, dbs: &BTreeMap<String, DbEntry>) -> crate::page_pool::PageBuf {
+    /// Build a MetaPage image that also records a new db.
+    ///
+    /// The resolver entry is added to the serialized copy only, for the same
+    /// retryability reason as [`Self::flush_with_db_root`]: a failed write must
+    /// leave the in-memory mirror unchanged.
+    pub fn flush_with_db_added(
+        &self,
+        name: &str,
+        root_vpid: u64,
+        page_size: u16,
+    ) -> Result<crate::page_pool::PageBuf, MetaError> {
+        if self.dbs.contains_key(name) {
+            return Err(MetaError::AlreadyExists(name.to_string()));
+        }
+        let mut dbs = self.dbs.clone();
+        dbs.insert(name.to_string(), DbEntry::new(root_vpid, page_size)?);
+        let mut resolver = self.resolver.clone();
+        resolver
+            .get_or_create(name)
+            .map_err(|e| MetaError::PageDecode(format!("resolver get_or_create: {e:?}")))?;
+        Ok(self.flush_snapshot(&dbs, &resolver))
+    }
+
+    /// Build a MetaPage image without `name`; `None` when the db is absent.
+    pub fn flush_with_db_removed(&self, name: &str) -> Option<crate::page_pool::PageBuf> {
+        let mut dbs = self.dbs.clone();
+        dbs.remove(name)?;
+        Some(self.flush_snapshot(&dbs, &self.resolver))
+    }
+
+    fn flush_snapshot(
+        &self,
+        dbs: &BTreeMap<String, DbEntry>,
+        resolver: &crate::db_name_resolver::DbNameResolver,
+    ) -> crate::page_pool::PageBuf {
         let mut page = crate::page_pool::PageBuf::from_array(leaf_new_with_vpid(META_VPID));
         // 写 resolver 段 [PAGE_HEADER_SIZE..PAGE_HEADER_SIZE+RESOLVER_HEADER_SIZE]
-        let resolver_bytes = self.resolver.serialize();
+        let resolver_bytes = resolver.serialize();
         page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + RESOLVER_HEADER_SIZE]
             .copy_from_slice(&resolver_bytes);
         // 按 key 顺序插 (BTreeMap 已排序, 保证确定性)

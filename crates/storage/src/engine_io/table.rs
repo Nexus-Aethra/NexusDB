@@ -81,6 +81,7 @@ impl StorageEngine {
         table: &str,
         pairs: &[(Vec<u8>, Vec<u8>)],
     ) -> Result<(), RegistryError> {
+        self.ensure_writable()?;
         let entry = {
             let db_handle = self.registry.open_db(db)?;
             db_handle
@@ -109,7 +110,6 @@ impl StorageEngine {
         } = self;
         let backend = segment_backends.get_mut(db).unwrap();
         let mut cur_root = entry.root_vpid;
-        let mut root_changed = false;
         let mut wal_records: Vec<(u64, u64)> = Vec::with_capacity(encoded.len());
         for (pkey, value) in &encoded {
             let res = crate::segment_table::seg_table_put(
@@ -125,7 +125,12 @@ impl StorageEngine {
             wal_records.push((res.data_id, res.seq));
             if let Some(nr) = res.new_root {
                 cur_root = nr;
-                root_changed = true;
+                // Persist on every split: a later pair may fail, and a failed
+                // MSET must not leave the catalog pointing at the pre-split
+                // root (keys already moved to the right half would be lost).
+                registry
+                    .persist_table_root(pager, db, table, cur_root)
+                    .await?;
             }
         }
         if let Some(w) = wal.as_mut() {
@@ -136,16 +141,6 @@ impl StorageEngine {
         *row_counts
             .entry((db.to_string(), table.to_string()))
             .or_insert(0) += pairs.len() as u64;
-        if root_changed {
-            let db_handle = registry.open_db(db)?;
-            db_handle
-                .table_dir_mut()
-                .update_table(pager, table, cur_root)
-                .await
-                .map_err(RegistryError::from)?;
-            let db_handle = registry.open_db(db)?;
-            db_handle.update_table_root(table, cur_root);
-        }
         Ok(())
     }
 

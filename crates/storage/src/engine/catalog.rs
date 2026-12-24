@@ -37,6 +37,12 @@ impl StorageEngine {
     pub async fn create_table_directory(
         &mut self,
     ) -> Result<TableDirectory, crate::table_directory::TableDirError> {
+        if self.registry.replay_required {
+            return Err(crate::table_directory::TableDirError::PageOp(
+                "storage engine must be reopened: a committed write set needs replay or reconciliation"
+                    .into(),
+            ));
+        }
         TableDirectory::create_new(&mut self.pager, self.default_page_size).await
     }
 
@@ -68,6 +74,7 @@ impl StorageEngine {
         name: &str,
         page_size: u16,
     ) -> Result<(), RegistryError> {
+        self.ensure_writable()?;
         // DDL 在 registry 内部可能先改内存视图再写 MetaPage. 采用保守推进:
         // 即使后续写失败, 也不能让快照误判为稳定.
         self.commit_epoch.advance();
@@ -84,6 +91,7 @@ impl StorageEngine {
 
     /// 删除一个 db，并同步清理 segment 数据目录。
     pub async fn drop_db(&mut self, name: &str) -> Result<(), RegistryError> {
+        self.ensure_writable()?;
         self.checkpoint_wal_before_handle_reuse().await?;
         // registry 可能先移除内存视图再写 MetaPage; 写失败也必须视为视图可能已变.
         self.commit_epoch.advance();
@@ -143,6 +151,7 @@ impl StorageEngine {
         table: &str,
         page_size: u16,
     ) -> Result<u64, RegistryError> {
+        self.ensure_writable()?;
         if !SUPPORTED_PAGE_SIZES.contains(&page_size) {
             let supported = SUPPORTED_PAGE_SIZES
                 .iter()
@@ -172,6 +181,7 @@ impl StorageEngine {
 
     /// 删除指定 db 中的一张表.
     pub async fn drop_table(&mut self, db: &str, table: &str) -> Result<bool, RegistryError> {
+        self.ensure_writable()?;
         self.checkpoint_wal_before_handle_reuse().await?;
         let entry = self.table_entry(db, table).await?;
         let Some(entry) = entry else {
@@ -227,7 +237,9 @@ impl StorageEngine {
         match self.create_table(db, table).await {
             Ok(_) => Ok(()),
             // shard 单线程无并发窗口, 但保持幂等语义 (重复建表视为成功)
-            Err(RegistryError::TableOp(_)) => Ok(()),
+            Err(RegistryError::TableDir(crate::table_directory::TableDirError::AlreadyExists(
+                _,
+            ))) => Ok(()),
             Err(e) => Err(e),
         }
     }

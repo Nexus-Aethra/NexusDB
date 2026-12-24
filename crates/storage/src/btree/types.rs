@@ -19,6 +19,8 @@ pub enum BTreeError {
     InternalChildNone(Vpid),
     #[error("root vpid {0} not found")]
     RootNotFound(Vpid),
+    #[error("btree page {vpid} was reached twice (cycle or shared subtree)")]
+    CycleDetected { vpid: Vpid },
     #[error("page full: split propagation exhausted (deep tree)")]
     SplitExhausted,
 }

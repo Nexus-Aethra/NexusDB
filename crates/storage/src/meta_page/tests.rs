@@ -69,6 +69,48 @@ fn flush_with_db_root_does_not_mutate_mirror() {
 }
 
 #[test]
+fn flush_with_db_added_does_not_mutate_mirror() {
+    let mut meta = MetaPage::new_empty();
+    meta.add_db_with_page_size("app", 7, 4096).unwrap();
+
+    let page = meta
+        .flush_with_db_added("blog", 11, 8192)
+        .expect("added image");
+    assert_eq!(
+        meta.get_db("blog"),
+        None,
+        "mirror must not gain the db before the write succeeds"
+    );
+    let loaded = MetaPage::load(&page[..]).unwrap();
+    assert_eq!(loaded.get_db("blog"), Some(11));
+    assert_eq!(loaded.get_db_entry("blog").unwrap().page_size, 8192);
+    assert_eq!(loaded.get_db("app"), Some(7));
+    assert!(
+        loaded.resolver().resolve("blog").is_some(),
+        "resolver entry must be persisted in the serialized copy"
+    );
+    assert!(meta.flush_with_db_added("app", 1, 4096).is_err());
+}
+
+#[test]
+fn flush_with_db_removed_does_not_mutate_mirror() {
+    let mut meta = MetaPage::new_empty();
+    meta.add_db_with_page_size("app", 7, 4096).unwrap();
+    meta.add_db_with_page_size("blog", 11, 8192).unwrap();
+
+    let page = meta.flush_with_db_removed("app").expect("removed image");
+    assert_eq!(
+        meta.get_db("app"),
+        Some(7),
+        "mirror must keep the db until the removal is durable"
+    );
+    let loaded = MetaPage::load(&page[..]).unwrap();
+    assert_eq!(loaded.get_db("app"), None);
+    assert_eq!(loaded.get_db("blog"), Some(11));
+    assert!(meta.flush_with_db_removed("missing").is_none());
+}
+
+#[test]
 fn remove_db_returns_true_when_existed() {
     let mut meta = MetaPage::new_empty();
     meta.add_db("default", 1).unwrap();
