@@ -35,6 +35,13 @@ pub struct DbEntry {
 
 /// Decode the `MetaPage` at vpid 0, preserving per-db page sizes.
 pub fn decode_meta_entries(page: &[u8]) -> Result<Vec<DbEntry>, MetaError> {
+    Ok(decode_meta_entries_checked(page)?.0)
+}
+
+/// Like [`decode_meta_entries`], and also returns the byte offset just past
+/// the last decoded item. Callers compare it with the page's `free_off` to
+/// detect a `key_count` that disagrees with the item area.
+pub fn decode_meta_entries_checked(page: &[u8]) -> Result<(Vec<DbEntry>, usize), MetaError> {
     walk_db_entries(page, META_ITEM_AREA_START).map_err(|e| MetaError { reason: e })
 }
 
@@ -83,13 +90,24 @@ pub fn list_table_dir_leaf(page: &[u8]) -> Result<Vec<(String, u64)>, TableDirEr
 }
 
 pub fn list_table_dir_entries(page: &[u8]) -> Result<Vec<TableDirEntry>, TableDirError> {
+    list_table_dir_entries_checked(page).map(|(entries, _)| entries)
+}
+
+/// Like [`list_table_dir_entries`], and also returns the byte offset just past
+/// the last decoded item so callers can check it against the page's `free_off`.
+pub fn list_table_dir_entries_checked(
+    page: &[u8],
+) -> Result<(Vec<TableDirEntry>, usize), TableDirError> {
     // table_dir 页无 resolver 段, item 区从 PAGE_HEADER_SIZE 开始.
     walk_meta_entries(page, PAGE_HEADER_SIZE).map_err(|e| TableDirError { reason: e })
 }
 
 /// Walk a meta-like leaf (sentinel at item 0, then `(utf8 name, value)` pairs).
 /// TableDirectory values must be supported 16-byte entries.
-fn walk_meta_entries(page: &[u8], item_start: usize) -> Result<Vec<TableDirEntry>, String> {
+fn walk_meta_entries(
+    page: &[u8],
+    item_start: usize,
+) -> Result<(Vec<TableDirEntry>, usize), String> {
     let key_count = page::page_key_count(page) as usize;
     let mut out = Vec::new();
     let mut prev_key: Vec<u8> = Vec::new();
@@ -118,7 +136,7 @@ fn walk_meta_entries(page: &[u8], item_start: usize) -> Result<Vec<TableDirEntry
         }
         prev_key = full_key;
     }
-    Ok(out)
+    Ok((out, off))
 }
 
 fn decode_table_value(value: &[u8], item_idx: usize) -> Result<(u64, u16, TableFormat), String> {
@@ -150,7 +168,7 @@ fn decode_table_value(value: &[u8], item_idx: usize) -> Result<(u64, u16, TableF
 }
 
 /// Walk a MetaPage leaf (sentinel at item 0, then db entries).
-fn walk_db_entries(page: &[u8], item_start: usize) -> Result<Vec<DbEntry>, String> {
+fn walk_db_entries(page: &[u8], item_start: usize) -> Result<(Vec<DbEntry>, usize), String> {
     let key_count = page::page_key_count(page) as usize;
     let mut out = Vec::new();
     let mut prev_key = Vec::new();
@@ -188,7 +206,7 @@ fn walk_db_entries(page: &[u8], item_start: usize) -> Result<Vec<DbEntry>, Strin
         }
         prev_key = full_key;
     }
-    Ok(out)
+    Ok((out, off))
 }
 
 #[derive(Debug, Clone)]

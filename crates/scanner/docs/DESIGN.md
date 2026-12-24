@@ -385,7 +385,18 @@ that shard, so `--include-wal` only replays the records of the table that owns
 `<root_vpid>`: pass `--db` and `--table` (together, and only with
 `--include-wal`) to select it explicitly, or let the command resolve it from the
 catalog. An ambiguous or unresolvable root is an error, never a mixed-table
-replay. The output file is a deterministic, sorted (jsonl / nsv) stream suitable
+replay.
+
+A catalog counts as readable only when every shard's MetaPage and the whole
+table-directory btree decode cleanly (valid header fields and checksum, item
+area matching `free_off`, every child visited without cycles). Entries that
+still decode on a damaged page are recovered for rescue, but a readable catalog
+that maps `<root_vpid>` to a different table rejects an explicit scope; when it
+lists no owner at all the explicit scope is accepted with a warning on stderr.
+A damaged catalog never blocks an explicit scope, since rescue is exactly when
+the operator must name the table by hand.
+
+The output file is a deterministic, sorted (jsonl / nsv) stream suitable
 for piping into a fresh NexusDB instance via any ingest tool we provide later.
 
 ---

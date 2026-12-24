@@ -9,12 +9,16 @@
 //! ⭐ 审计 P2-新: 遍历全部 shard (旧实现只救 shard_0 — 默认 6 shard 只救
 //! 1/6). 每个 shard 独立发现表/验证树, 报告按 shard 分组汇总.
 
+use std::collections::BTreeSet;
 use std::io::Write;
+
+use page::PageType;
 
 use crate::cli::Globals;
 use crate::dir;
 use crate::error::Result;
 use crate::output::{format_vpid, json_row, JsonObject};
+use crate::page_decode::PageReport;
 use crate::page_io;
 use crate::pid::Locate;
 use crate::tree::{self, WalkSummary};
@@ -246,11 +250,18 @@ pub(crate) fn discover_tables(
 }
 
 /// Discover all (db, table, root_vpid) triples, plus whether the catalog could
-/// be decoded at all.
+/// be decoded completely.
 ///
 /// A `TableDirectory` is a real btree: once it splits, its root is an internal
 /// page. Reading only the root as a leaf used to drop every table of that db
-/// silently, so every leaf has to be visited.
+/// silently, so every reachable leaf has to be visited.
+///
+/// `readable` is strict: it is true only when the MetaPage and every
+/// table-directory page are structurally intact (valid magic, header fields,
+/// checksum, item area matching `free_off`) and every child was visited.
+/// Entries that still decode on a damaged page are returned anyway — rescue
+/// should recover what it can, while callers that need an authoritative
+/// catalog (e.g. validating an explicit merge scope) must not trust it.
 pub(crate) fn discover_tables_checked(
     shard: &dir::ShardDir,
     locate: &Locate,
@@ -264,47 +275,160 @@ pub(crate) fn discover_tables_checked(
         page_io::PageRead::Ok(b) => b,
         _ => return (out, false),
     };
-    let dbs = match crate::meta::decode_meta_page(&meta_buf) {
+    let meta_report = PageReport::decode(&meta_buf, 0);
+    let mut readable = meta_report.magic_ok
+        && meta_report.page_type == PageType::Leaf
+        && meta_report.vpid_matches
+        && meta_report.free_off_in_range
+        && page::page_validate_checksum(&meta_buf).is_ok();
+    let (dbs, meta_end) = match crate::meta::decode_meta_entries_checked(&meta_buf) {
         Ok(v) => v,
         Err(_) => return (out, false),
     };
-    // Readable means the whole catalog decoded, not just the MetaPage: one bad
-    // table-directory page or unreadable leaf leaves the table list incomplete,
-    // and callers must not treat a partial list as authoritative.
-    let mut readable = true;
-    for (db, table_dir_vpid) in &dbs {
-        let mut leaves: Vec<u64> = Vec::new();
-        let summary = tree::walk_tree(shard, locate, *table_dir_vpid, false, |node| {
-            if matches!(node.page_type, Some(page::PageType::Leaf)) && node.bad.is_none() {
-                leaves.push(node.vpid);
-            }
-        });
-        if summary.bad > 0 || summary.unread > 0 || leaves.is_empty() {
+    if meta_end != meta_report.free_off as usize {
+        readable = false;
+    }
+    for db_entry in &dbs {
+        let (entries, complete) = scan_table_dir(shard, locate, db_entry.root_vpid);
+        if !complete {
             readable = false;
         }
-        for leaf_vpid in leaves {
-            let coord = match locate.resolve(leaf_vpid, crate::pid::Strategy::MateThenArithmetic) {
-                Ok(c) => c,
-                Err(_) => {
-                    readable = false;
-                    continue;
-                }
-            };
-            let buf = match page_io::read_page(shard, coord) {
-                page_io::PageRead::Ok(b) => b,
-                _ => {
-                    readable = false;
-                    continue;
-                }
-            };
-            let Ok(entries) = crate::meta::list_table_dir_entries(&buf) else {
-                readable = false;
-                continue;
-            };
-            for entry in entries {
-                out.push((db.clone(), entry.name, entry.root_vpid));
-            }
+        for (name, root_vpid) in entries {
+            out.push((db_entry.name.clone(), name, root_vpid));
         }
     }
     (out, readable)
 }
+
+/// Walk one `TableDirectory` btree. Returns every decodable entry plus whether
+/// the whole directory was structurally sound.
+fn scan_table_dir(
+    shard: &dir::ShardDir,
+    locate: &Locate,
+    root_vpid: u64,
+) -> (Vec<(String, u64)>, bool) {
+    let mut entries = Vec::new();
+    let mut complete = true;
+    let mut visited: BTreeSet<u64> = BTreeSet::new();
+    let mut frontier = vec![root_vpid];
+
+    while let Some(vpid) = frontier.pop() {
+        if !visited.insert(vpid) {
+            // A page reachable twice means a cycle or shared subtree; the
+            // directory cannot be trusted to describe every table.
+            complete = false;
+            continue;
+        }
+        let coord = match locate.resolve(vpid, crate::pid::Strategy::MateThenArithmetic) {
+            Ok(c) => c,
+            Err(_) => {
+                complete = false;
+                continue;
+            }
+        };
+        let buf = match page_io::read_page(shard, coord) {
+            page_io::PageRead::Ok(b) => b,
+            _ => {
+                complete = false;
+                continue;
+            }
+        };
+        let report = PageReport::decode(&buf, vpid);
+        if report.bad.is_some() || !report.magic_ok || page::page_validate_checksum(&buf).is_err() {
+            complete = false;
+        }
+        // A bad magic byte makes the type byte untrustworthy; never follow
+        // child pointers read out of such a page.
+        if !report.magic_ok {
+            continue;
+        }
+        match report.page_type {
+            PageType::Leaf => match crate::meta::list_table_dir_entries_checked(&buf) {
+                Ok((found, end)) => {
+                    if end != report.free_off as usize {
+                        complete = false;
+                    }
+                    entries.extend(found.into_iter().map(|e| (e.name, e.root_vpid)));
+                }
+                Err(_) => complete = false,
+            },
+            PageType::Internal => {
+                let (children, ok) =
+                    decode_internal_children(&buf, report.key_count, report.free_off as usize);
+                if !ok {
+                    complete = false;
+                }
+                frontier.extend(children);
+            }
+            _ => complete = false,
+        }
+    }
+    (entries, complete)
+}
+
+/// Decode every child pointer out of an internal page while checking that the
+/// item chain is well formed. `internal_split` produces right pages that start
+/// with a real separator instead of the empty sentinel, so both layouts are
+/// accepted; `first_child` always comes from the header's vpid field.
+fn decode_internal_children(buf: &[u8], key_count: u16, free_off: usize) -> (Vec<u64>, bool) {
+    let mut children = Vec::new();
+    let mut complete = true;
+    let first_child = page::page_vpid(buf);
+    if first_child == 0 {
+        complete = false;
+    } else {
+        children.push(first_child);
+    }
+
+    let mut off = page::PAGE_HEADER_SIZE;
+    let mut prev_key: Vec<u8> = Vec::new();
+    let has_sentinel = match page::decode_item(buf, off, page::ItemKind::Internal) {
+        Ok((item, _)) => match item.full_key(&prev_key) {
+            Ok(full) => full.is_empty(),
+            Err(_) => return (children, false),
+        },
+        Err(_) => return (children, false),
+    };
+    let total = key_count as usize + usize::from(has_sentinel);
+    let mut count = 0usize;
+    while count < total {
+        match page::decode_item(buf, off, page::ItemKind::Internal) {
+            Ok((item, n)) => {
+                let Ok(full) = item.full_key(&prev_key) else {
+                    complete = false;
+                    break;
+                };
+                if count == 0 && has_sentinel {
+                    if !full.is_empty() || item.child_vpid != 0 {
+                        complete = false;
+                    }
+                } else if full.is_empty() || item.child_vpid == 0 {
+                    complete = false;
+                } else if count == 0 {
+                    // No sentinel: item 0 repeats the header's first_child and
+                    // is already in `children`.
+                    if item.child_vpid != first_child {
+                        complete = false;
+                    }
+                } else {
+                    children.push(item.child_vpid);
+                }
+                prev_key = full;
+                count += 1;
+                off += n;
+            }
+            Err(_) => {
+                complete = false;
+                break;
+            }
+        }
+    }
+    if count != total || off != free_off {
+        complete = false;
+    }
+    (children, complete)
+}
+
+#[cfg(test)]
+#[path = "rescue_tests.rs"]
+mod tests;

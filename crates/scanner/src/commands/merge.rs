@@ -322,13 +322,16 @@ fn resolve_wal_target(
     // shards. A damaged catalog may yield nothing, which is why readability is
     // tracked separately from an empty result.
     let mut catalog: Vec<(String, String, u64)> = Vec::new();
-    let mut catalog_readable = false;
+    let mut catalog_readable = true;
     for shard in &layout.shards {
         let Ok(locate) = Locate::open_with_override(shard, globals.block_file_id_override) else {
+            // A shard we cannot even open makes the catalog incomplete; one
+            // clean shard must not hide another shard's damage.
+            catalog_readable = false;
             continue;
         };
         let (found, readable) = crate::commands::rescue::discover_tables_checked(shard, &locate);
-        catalog_readable |= readable;
+        catalog_readable &= readable;
         for (db, table, root) in found {
             if !catalog
                 .iter()
@@ -340,25 +343,33 @@ fn resolve_wal_target(
     }
 
     if let (Some(db), Some(table)) = (db_filter, table_filter) {
-        // Reject only when a fully readable catalog names a different owner for
-        // this root. A damaged or partial catalog proves nothing, and rescue is
-        // exactly when the operator must be able to name the table by hand.
-        if catalog_readable {
-            let owners: Vec<&(String, String, u64)> = catalog
+        let owners: Vec<&(String, String, u64)> = catalog
+            .iter()
+            .filter(|(_, _, root)| *root == tree_root)
+            .collect();
+        if owners.is_empty() {
+            // No owner to validate against. Replaying the caller's scope is
+            // the only option in a rescue, but staying silent could mix
+            // another table's WAL records if the root or table name was
+            // mistyped.
+            eprintln!(
+                "warning: merge: catalog lists no table with root vpid {tree_root}; \
+                 replaying WAL scoped to {db}.{table} as requested"
+            );
+        } else if catalog_readable && !owners.iter().any(|(d, t, _)| d == db && t == table) {
+            // Reject only when a fully readable catalog names a different
+            // owner for this root. A damaged or partial catalog proves
+            // nothing, and rescue is exactly when the operator must be able
+            // to name the table by hand.
+            let names = owners
                 .iter()
-                .filter(|(_, _, root)| *root == tree_root)
-                .collect();
-            if !owners.is_empty() && !owners.iter().any(|(d, t, _)| d == db && t == table) {
-                let names = owners
-                    .iter()
-                    .map(|(d, t, _)| format!("{d}.{t}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Err(ScannerError::InvalidFlags(format!(
-                    "merge: catalog does not map root vpid {tree_root} to {db}.{table} (found {names}); \
-                     pass the owning table or omit --db/--table"
-                )));
-            }
+                .map(|(d, t, _)| format!("{d}.{t}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(ScannerError::InvalidFlags(format!(
+                "merge: catalog does not map root vpid {tree_root} to {db}.{table} (found {names}); \
+                 pass the owning table or omit --db/--table"
+            )));
         }
         return Ok((db.to_string(), table.to_string()));
     }
