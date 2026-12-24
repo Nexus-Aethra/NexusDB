@@ -54,11 +54,14 @@ impl StorageEngine {
         // ⭐ WAL (F60): 正常关闭 = 全量已落盘, 全部段可删 (重启免重放).
         // 删除失败必须向上传播, 避免残留旧段在下次启动被重放.
         //
-        // 例外: 已提交但发布失败的事务只有 WAL 里的 TxnCommit 能补齐, 删段会
-        // 把可见状态永久固化成"只有前缀". 此时保留段, 交给下次 open 重放.
-        if let Some(w) = self.wal.take()
-            && !self.txn_replay_required
-        {
+        // 例外: 目录写回失败 / 事务发布失败时, 只有 WAL 能补齐已提交的记录.
+        // 删段会把可见状态永久固化成"只有前缀". 此时先把 WAL 刷盘 (Periodic
+        // 档可能仍有未 fsync 的记录, 丢它们会让重放复活旧值), 再保留段交给
+        // 下次 open() 重放.
+        if self.registry.replay_required {
+            self.wal_barrier().await?;
+            self.wal.take();
+        } else if let Some(w) = self.wal.take() {
             w.purge_all()?;
         }
         Ok(())
@@ -125,12 +128,28 @@ impl StorageEngine {
             && !self.pager.has_dirty_nowchunks()
             && self.segments_clean()
             && self.vector_tables_checkpointed()
-            && !self.txn_replay_required
+            && !self.registry.replay_required
         {
             self.mark_vector_free_extents_durable();
             if let Some(w) = self.wal.as_mut() {
                 w.drop_sealed()?;
             }
+        }
+        Ok(())
+    }
+
+    /// True when a committed record set still awaits WAL replay. Callers must
+    /// keep the WAL and stop mutating; only a reopen can reconcile.
+    pub fn replay_required(&self) -> bool {
+        self.registry.replay_required
+    }
+
+    /// Reject mutations while a committed record set awaits replay: the live
+    /// state may already be ahead of the durable image, and accepting more
+    /// writes would make replay rebuild a different history.
+    pub(crate) fn ensure_writable(&self) -> Result<(), RegistryError> {
+        if self.registry.replay_required {
+            return Err(RegistryError::ReplayRequired);
         }
         Ok(())
     }

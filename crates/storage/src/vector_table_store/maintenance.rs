@@ -42,6 +42,9 @@ impl StorageEngine {
     /// async pager pipeline is empty; flushes vector state plus pager metadata
     /// and then releases WAL segments made obsolete by the checkpoint.
     pub async fn checkpoint_vector_tables(&mut self) -> Result<bool, RegistryError> {
+        if self.registry.replay_required {
+            return Ok(false);
+        }
         if self.pager.total_async_backlog() != 0 || !self.has_pending_vector_checkpoint() {
             return Ok(false);
         }
@@ -95,6 +98,7 @@ impl StorageEngine {
         &mut self,
         threshold_percent: u32,
     ) -> Result<VectorCompactionSummary, RegistryError> {
+        self.ensure_writable()?;
         self.load_all_vector_tables().await?;
         let keys: Vec<(String, String)> = self.vector_tables.keys().cloned().collect();
         let mut summary = VectorCompactionSummary::default();

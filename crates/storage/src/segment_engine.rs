@@ -57,6 +57,7 @@ impl StorageEngine {
         table: &str,
         page_size: u16,
     ) -> Result<u64, RegistryError> {
+        self.ensure_writable()?;
         self.registry
             .create_table_segment(&mut self.pager, db, table, page_size)
             .await

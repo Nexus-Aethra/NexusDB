@@ -60,13 +60,12 @@ impl DbRegistry {
         root_vpid: Vpid,
     ) -> Result<(), RegistryError> {
         let updated = self
-            .open_db(db)?
-            .table_dir_mut()
-            .update_table(pager, table, root_vpid)
+            .update_table_recorded(pager, db, table, root_vpid)
             .await;
         match updated {
             Ok(true) => {}
             Ok(false) => {
+                self.replay_required = true;
                 return Err(RegistryError::TableNotFound(
                     db.to_string(),
                     table.to_string(),
@@ -81,19 +80,21 @@ impl DbRegistry {
                 // and a transient batch failure would otherwise leave the
                 // directory entry on disk pointing at the pre-split root.
                 let retry = self
-                    .open_db(db)?
-                    .table_dir_mut()
-                    .update_table(pager, table, root_vpid)
+                    .update_table_recorded(pager, db, table, root_vpid)
                     .await;
                 match retry {
                     Ok(true) => {}
                     Ok(false) => {
+                        self.replay_required = true;
                         return Err(RegistryError::TableNotFound(
                             db.to_string(),
                             table.to_string(),
                         ));
                     }
-                    Err(_) => return Err(e.into()),
+                    Err(_) => {
+                        self.replay_required = true;
+                        return Err(e);
+                    }
                 }
             }
         }
@@ -102,8 +103,37 @@ impl DbRegistry {
         // process reading through the stale pre-split root.
         self.open_db(db)?.update_table_root(table, root_vpid);
         // A directory leaf update never splits, but the recorded root can still
-        // lag behind if an earlier write-back failed.
-        self.persist_table_dir_root(pager, db).await.map(|_| ())
+        // lag behind if an earlier write-back failed. The table entry already
+        // moved, so a failed write-back here cannot be left behind by a close
+        // that purges the WAL: mark the registry for replay-on-reopen instead.
+        if let Err(e) = self.persist_table_dir_root(pager, db).await {
+            self.replay_required = true;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    async fn update_table_recorded(
+        &mut self,
+        pager: &mut Pager,
+        db: &str,
+        table: &str,
+        root_vpid: Vpid,
+    ) -> Result<bool, RegistryError> {
+        #[cfg(test)]
+        if self.fail_table_root_updates > 0 {
+            self.fail_table_root_updates -= 1;
+            return Err(RegistryError::TableDir(
+                crate::table_directory::TableDirError::PageOp(
+                    "injected update_table failure".into(),
+                ),
+            ));
+        }
+        Ok(self
+            .open_db(db)?
+            .table_dir_mut()
+            .update_table(pager, table, root_vpid)
+            .await?)
     }
 
     /// Persist every db whose table-directory root moved since the last

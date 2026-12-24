@@ -53,6 +53,7 @@ pub mod pager_write;
 pub mod recover;
 pub mod registry;
 mod registry_dir_root;
+mod registry_error;
 pub mod row;
 pub mod schema;
 pub mod segment_engine;

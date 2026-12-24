@@ -263,12 +263,15 @@ pub(crate) fn drive_async_flush(
                 nlog::error!("shard", "WAL periodic sync failed: {err}");
             }
             // ⭐ Phase 2: background tombstone purge + segment compaction.
-            if let Err(err) = block_on_io(e.maybe_segment_maintenance()) {
+            if !e.replay_required()
+                && let Err(err) = block_on_io(e.maybe_segment_maintenance())
+            {
                 nlog::error!("shard", "segment maintenance failed: {err}");
             }
             // ⭐ P0: nowchunks 驻留页阻止删 sealed WAL; 超过保留上限时
             // 强制一次全量 flush (nowchunks+meta) 再删段, 避免 WAL 无限增长.
-            if e.wal_sealed_bytes() >= storage::wal::WAL_SEALED_RETAIN_CAP_BYTES
+            if !e.replay_required()
+                && e.wal_sealed_bytes() >= storage::wal::WAL_SEALED_RETAIN_CAP_BYTES
                 && e.pager_mut().total_async_backlog() == 0
             {
                 // Reclaim already-checkpointed prefix segments before paying

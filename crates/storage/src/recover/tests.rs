@@ -87,6 +87,34 @@ fn scan_block_file_recovers_vector_meta_and_chain_pages() {
 }
 
 #[test]
+fn scan_block_file_ignores_vector_extent_pages() {
+    use std::os::unix::fs::FileExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("000001.block");
+    std::fs::File::create(&path)
+        .unwrap()
+        .set_len(BLOCK_FILE_SIZE)
+        .unwrap();
+
+    let mut extent = vec![0u8; 16 * 1024];
+    page::page_init_header(&mut extent, page::PageType::VectorExtent);
+    page::page_set_vpid(&mut extent, 77);
+    let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    f.write_all_at(&extent, 0).unwrap();
+    drop(f);
+
+    let mut fill = std::collections::HashMap::new();
+    let (max_vpid, _last, seen) = scan_block_file(0, &path, &mut fill).unwrap();
+    assert_eq!(
+        max_vpid, 0,
+        "VectorExtent pages must never feed the vpid high-water mark"
+    );
+    assert!(fill.is_empty());
+    assert!(!seen);
+}
+
+#[test]
 fn scan_block_file_empty_block() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("000001.block");

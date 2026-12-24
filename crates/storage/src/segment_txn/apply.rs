@@ -23,6 +23,7 @@ impl StorageEngine {
         &mut self,
         ops: &[TxnWriteOp],
     ) -> Result<Option<u64>, RegistryError> {
+        self.ensure_writable()?;
         if ops.is_empty() {
             return Ok(Some(0));
         }
@@ -332,18 +333,18 @@ impl StorageEngine {
         if let Err(e) = publish_result {
             if wal_enabled {
                 // The TxnCommit record is durable, so recovery applies the whole
-                // transaction. Keep WAL segments alive until that happens (see
-                // txn_replay_required guards in close/watermark drop) and tell
-                // the caller the commit exists instead of implying an abort.
-                self.txn_replay_required = true;
+                // transaction. Keep WAL segments alive and refuse further
+                // mutations until a reopen replays them.
+                self.registry.replay_required = true;
                 return Err(RegistryError::TxnCommittedButPublishFailed {
                     txn_id,
                     detail: e.to_string(),
                 });
             }
-            return Err(RegistryError::TableOp(format!(
-                "transaction {txn_id} partially applied with WAL disabled: {e}"
-            )));
+            return Err(RegistryError::TxnPartiallyApplied {
+                txn_id,
+                detail: e.to_string(),
+            });
         }
 
         // Feed index bloom filters (only-add; false positives harmless).

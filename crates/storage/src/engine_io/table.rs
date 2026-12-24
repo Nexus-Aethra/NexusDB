@@ -81,6 +81,7 @@ impl StorageEngine {
         table: &str,
         pairs: &[(Vec<u8>, Vec<u8>)],
     ) -> Result<(), RegistryError> {
+        self.ensure_writable()?;
         let entry = {
             let db_handle = self.registry.open_db(db)?;
             db_handle

@@ -68,6 +68,7 @@ impl StorageEngine {
         name: &str,
         page_size: u16,
     ) -> Result<(), RegistryError> {
+        self.ensure_writable()?;
         // DDL 在 registry 内部可能先改内存视图再写 MetaPage. 采用保守推进:
         // 即使后续写失败, 也不能让快照误判为稳定.
         self.commit_epoch.advance();
@@ -84,6 +85,7 @@ impl StorageEngine {
 
     /// 删除一个 db，并同步清理 segment 数据目录。
     pub async fn drop_db(&mut self, name: &str) -> Result<(), RegistryError> {
+        self.ensure_writable()?;
         self.checkpoint_wal_before_handle_reuse().await?;
         // registry 可能先移除内存视图再写 MetaPage; 写失败也必须视为视图可能已变.
         self.commit_epoch.advance();
@@ -143,6 +145,7 @@ impl StorageEngine {
         table: &str,
         page_size: u16,
     ) -> Result<u64, RegistryError> {
+        self.ensure_writable()?;
         if !SUPPORTED_PAGE_SIZES.contains(&page_size) {
             let supported = SUPPORTED_PAGE_SIZES
                 .iter()
@@ -172,6 +175,7 @@ impl StorageEngine {
 
     /// 删除指定 db 中的一张表.
     pub async fn drop_table(&mut self, db: &str, table: &str) -> Result<bool, RegistryError> {
+        self.ensure_writable()?;
         self.checkpoint_wal_before_handle_reuse().await?;
         let entry = self.table_entry(db, table).await?;
         let Some(entry) = entry else {

@@ -70,6 +70,7 @@ impl StorageEngine {
         key: &[u8],
         payload: &[u8],
     ) -> Result<VectorRef, RegistryError> {
+        self.ensure_writable()?;
         self.ensure_vector_table_loaded(db, table, VectorIndexType::Flat)
             .await?;
         let tkey = Self::vector_key(db, table);
@@ -128,6 +129,7 @@ impl StorageEngine {
         table: &str,
         key: &[u8],
     ) -> Result<Option<VectorRef>, RegistryError> {
+        self.ensure_writable()?;
         // Attempt to load an existing vector table; missing table is a no-op delete.
         let tkey = Self::vector_key(db, table);
         if !self.vector_tables.contains_key(&tkey) {

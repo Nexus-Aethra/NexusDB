@@ -39,6 +39,7 @@ impl StorageEngine {
         table: &str,
         index_type: VectorIndexType,
     ) -> Result<u64, RegistryError> {
+        self.ensure_writable()?;
         let page_size = self
             .registry
             .db_page_size(db)
@@ -144,6 +145,7 @@ impl StorageEngine {
                 if !allow_segment_upgrade {
                     return Ok(());
                 }
+                self.ensure_writable()?;
                 let page = initial_vector_meta_page(entry.page_size as usize, default_index_type);
                 let new_root = self
                     .pager
@@ -157,6 +159,7 @@ impl StorageEngine {
                         .replace_table_entry(&mut self.pager, table, new_entry)
                         .await?;
                     if !replaced {
+                        self.registry.replay_required = true;
                         return Err(RegistryError::TableNotFound(
                             db.to_string(),
                             table.to_string(),

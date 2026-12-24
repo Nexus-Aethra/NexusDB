@@ -69,7 +69,7 @@ fn close_keeps_wal_when_a_committed_txn_still_needs_replay() {
 
         // Simulate "TxnCommit is durable, publish failed": the only durable copy
         // of the whole transaction is the WAL.
-        engine.txn_replay_required = true;
+        engine.registry.replay_required = true;
         engine.close().await.expect("close");
 
         assert!(

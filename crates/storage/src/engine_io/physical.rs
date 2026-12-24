@@ -65,6 +65,7 @@ impl StorageEngine {
         pkey: &[u8],
         value: &[u8],
     ) -> Result<bool, RegistryError> {
+        self.ensure_writable()?;
         let trace_enabled = self.put_trace_enabled;
         let open_start = trace_enabled.then(std::time::Instant::now);
         let entry = {
@@ -199,6 +200,7 @@ impl StorageEngine {
         table: &str,
         pairs: &[(Vec<u8>, &[u8])],
     ) -> Result<(), RegistryError> {
+        self.ensure_writable()?;
         if pairs.is_empty() {
             return Ok(());
         }
@@ -259,6 +261,7 @@ impl StorageEngine {
         table: &str,
         pkey: &[u8],
     ) -> Result<bool, RegistryError> {
+        self.ensure_writable()?;
         let entry = {
             let db_handle = self.registry.open_db(db)?;
             db_handle

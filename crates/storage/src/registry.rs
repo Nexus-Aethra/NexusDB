@@ -25,62 +25,15 @@
 //! borrow checker 静态保证 aliasing 安全.
 
 use std::collections::HashMap;
-use std::io;
 
 use page::Vpid;
 
-use crate::btree::BTreeError;
-use crate::meta_page::{META_VPID, MetaError, MetaPage};
+use crate::meta_page::{META_VPID, MetaPage};
 use crate::pager::Pager;
-use crate::table_directory::{TableDirError, TableDirectory, TableEntry};
+use crate::table_directory::{TableDirectory, TableEntry};
 use crate::types::DbId;
 
-// =====================================================================
-// DbRegistryError
-// =====================================================================
-
-/// DbRegistry 操作错误类型. 统一 catalog 相关错误.
-#[derive(Debug, thiserror::Error)]
-pub enum RegistryError {
-    #[error("io error: {0}")]
-    Io(#[from] io::Error),
-    #[error("meta page error: {0}")]
-    Meta(#[from] MetaError),
-    #[error("table directory error: {0}")]
-    TableDir(#[from] TableDirError),
-    #[error("btree error: {0}")]
-    BTree(#[from] BTreeError),
-    #[error("db not found: {0}")]
-    DbNotFound(String),
-    #[error("db already exists: {0}")]
-    DbAlreadyExists(String),
-    #[error("table not found: {0}.{1}")]
-    TableNotFound(String, String),
-    #[error("bad catalog value size: got {0}")]
-    BadValueSize(usize),
-    #[error("table operation error: {0}")]
-    TableOp(String),
-    #[error("non-utf8 name")]
-    NonUtf8Name,
-    /// ⭐ Phase H: key 已以另一种数据类型存在 (Redis WRONGTYPE 语义).
-    /// 消息文本与 Redis 一致, 协议层 encode_error 直接透传.
-    #[error("WRONGTYPE Operation against a key holding the wrong kind of value")]
-    WrongType,
-    /// ⭐ Q4 (SQL 索引): schema / row 编解码错误 (类型不符/截断/无 schema).
-    #[error("schema error: {0}")]
-    Schema(String),
-    /// A staged transaction's TxnCommit record is already durable, but
-    /// publishing its segment/index changes failed. Recovery replays the whole
-    /// transaction, so callers must not treat this as an aborted commit.
-    #[error("transaction {txn_id} committed but publish failed (replay will apply it): {detail}")]
-    TxnCommittedButPublishFailed { txn_id: u64, detail: String },
-}
-
-impl From<page::PageError> for RegistryError {
-    fn from(e: page::PageError) -> Self {
-        RegistryError::TableOp(format!("{:?}", e))
-    }
-}
+pub use crate::registry_error::RegistryError;
 
 // =====================================================================
 // DbHandle
@@ -291,6 +244,14 @@ pub struct DbRegistry {
     pub(crate) dbs: HashMap<String, DbHandle>,
     /// MetaPage 内存镜像 (BTree 写穿透时同时更新)
     pub(crate) meta: MetaPage,
+    /// A committed record set is durable in the WAL but its effects were not
+    /// fully published (transaction publish failure, or a catalog root that
+    /// could not be written back). While set, WAL segments must be kept and
+    /// mutations are refused until a reopen replays them.
+    pub(crate) replay_required: bool,
+    /// Test-only hook: fail the next N table-directory root updates.
+    #[cfg(test)]
+    pub(crate) fail_table_root_updates: u8,
 }
 
 impl DbRegistry {
@@ -338,7 +299,13 @@ impl DbRegistry {
             );
         }
 
-        Ok(Self { dbs, meta })
+        Ok(Self {
+            dbs,
+            meta,
+            replay_required: false,
+            #[cfg(test)]
+            fail_table_root_updates: 0,
+        })
     }
 
     /// 创建一个新 db.
