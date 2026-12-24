@@ -11,7 +11,9 @@ mod codec;
 mod kmeans;
 mod table;
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 
 use crate::vector::VectorMetric;
 
@@ -147,13 +149,12 @@ pub(super) fn metric_distance(left: &[f32], right: &[f32], metric: VectorMetric)
 
 pub(super) fn live_digest(live: &HashMap<Vec<u8>, LiveRecord>) -> u64 {
     let mut digest = 0u64;
-    for record in live.values() {
-        let hash = record
-            .vector_ref
-            .vector_id
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ record.vector_ref.generation.rotate_left(29);
-        digest = digest.wrapping_add(hash);
+    for (pkey, record) in live {
+        let mut hasher = DefaultHasher::new();
+        pkey.as_slice().hash(&mut hasher);
+        record.vector_ref.vector_id.hash(&mut hasher);
+        record.vector_ref.generation.hash(&mut hasher);
+        digest = digest.wrapping_add(hasher.finish());
     }
     digest
 }

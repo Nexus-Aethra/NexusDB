@@ -24,6 +24,8 @@
 //! - 事务记录仅应用存在 `TxnCommit` 的记录；v3 footer 的 txn 标记让无事务段
 //!   跳过第一遍提交扫描 (单趟重放).
 
+use std::path::Path;
+
 mod format;
 mod manifest;
 mod record;
@@ -44,6 +46,11 @@ mod tests_phase_b;
 
 pub(crate) use format::inspect_has_txn_records;
 pub(crate) use manifest::persist as persist_checkpoint_lsn;
+
+/// Load the durable per-shard checkpoint watermark (0 when no manifest exists).
+pub(crate) fn load_checkpoint_lsn(dir: &Path, shard_id: u32) -> std::io::Result<u64> {
+    manifest::load(dir, shard_id)
+}
 pub use record::{WalRecordIter, crc32, decode_records, decode_records_iter};
 pub use stream::{
     WalFormat, WalReadOutcome, WalRecordStream, WalSegmentEnd, WalSegmentSummary, scan_txn_commits,

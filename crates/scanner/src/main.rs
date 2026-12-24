@@ -65,7 +65,12 @@ fn main() -> ExitCode {
             commands::export::run(globals, root, fmt, skip_bad, &mut out)
         }
         Command::WalList => commands::wal_list::run(globals, &mut out),
-        Command::WalDump { seq, to, limit } => {
+        Command::WalDump { seq, to } => {
+            let limit = if globals.limit == 0 {
+                None
+            } else {
+                Some(globals.limit as u64)
+            };
             commands::wal_dump::run(globals, seq, to, limit, &mut out)
         }
         Command::Merge {

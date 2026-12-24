@@ -169,7 +169,10 @@ mod tests {
         } else {
             (second, first)
         };
-        assert!((a.0 - 10.008_333).abs() < 1e-3, "cluster A centroid = {a:?}");
+        assert!(
+            (a.0 - 10.008_333).abs() < 1e-3,
+            "cluster A centroid = {a:?}"
+        );
         assert!((a.1 - 0.008_333).abs() < 1e-3, "cluster A centroid = {a:?}");
         assert!((b.0 - 0.05).abs() < 1e-3, "cluster B centroid = {b:?}");
         assert!((b.1 - 10.0).abs() < 1e-3, "cluster B centroid = {b:?}");

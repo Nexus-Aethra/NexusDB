@@ -18,6 +18,12 @@ pub(crate) fn handle_request_blocking(
     reply_sink: &StdMutex<Option<Arc<dyn ReplySink>>>,
     deferred_wal: &mut Vec<DeferredWalReply>,
 ) {
+    // ⭐ 顺序修复 (F1): 先 flush 已 defer 的 strict 写回复, 再处理当前请求,
+    // 避免当前请求的回复越过更早的 deferred 回复 (legacy reply channel 错位).
+    if !deferred_wal.is_empty() {
+        flush_deferred_wal_replies(engine, deferred_wal, shard_id, reply_sink);
+    }
+
     // 从 req 中取出 reply 句柄
     let reply = match &req {
         ShardRequest::Put { reply, .. }
@@ -267,13 +273,38 @@ pub(crate) fn flush_deferred_wal_replies(
     let mut wal_err: Option<String> = None;
     {
         let mut e_borrow = engine.borrow_mut();
-        if let Some(e) = e_borrow.as_mut()
-            && e.wal_mode() == storage::wal::WalMode::Strict
-            && e.wal_needs_sync()
-            && let Err(err) = block_on_io(e.wal_barrier())
-        {
-            nlog::error!("shard", "WAL blocking-batch barrier failed: {err}");
-            wal_err = Some(format!("WAL persist failed: {err}"));
+        match e_borrow.as_mut() {
+            Some(e) => {
+                if e.wal_mode() == storage::wal::WalMode::Strict && e.wal_needs_sync() {
+                    // ⭐ 爆炸半径收敛 (F2): barrier 失败立即重试一次, 两次都失败
+                    // 才把整批回复标记为错误, 并记录两次失败原因.
+                    match block_on_io(e.wal_barrier()) {
+                        Ok(()) => {}
+                        Err(first_err) => {
+                            nlog::error!(
+                                "shard",
+                                "WAL blocking-batch barrier failed (attempt 1), retrying: {first_err}"
+                            );
+                            match block_on_io(e.wal_barrier()) {
+                                Ok(()) => {}
+                                Err(second_err) => {
+                                    nlog::error!(
+                                        "shard",
+                                        "WAL blocking-batch barrier failed (attempt 2): {second_err} (first: {first_err})"
+                                    );
+                                    wal_err = Some(format!(
+                                        "WAL persist failed (after retry): {second_err} (first: {first_err})"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // ⭐ F3: engine 已被 take 时不能把延迟写当成功回复.
+            None => {
+                wal_err = Some("engine not init".into());
+            }
         }
     }
     for item in deferred.drain(..) {

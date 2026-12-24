@@ -208,7 +208,11 @@ impl StorageEngine {
         let segs = crate::wal::WalWriter::existing_segments(&wal_dir, shard_id)
             .map_err(StorageError::Io)?;
         if !segs.is_empty() {
-            let replay_result = engine.replay_wal_segments(&segs, shard_id).await;
+            let checkpoint_lsn =
+                crate::wal::load_checkpoint_lsn(&wal_dir, shard_id).map_err(StorageError::Io)?;
+            let replay_result = engine
+                .replay_wal_segments(&segs, shard_id, checkpoint_lsn)
+                .await;
             // 无论重放是否完整, 已成功的产物先落盘, 保证重试幂等。
             engine.flush_vector_tables().await?;
             engine.pager.flush().await?;

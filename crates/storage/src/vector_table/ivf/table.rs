@@ -73,6 +73,11 @@ impl VectorTable {
                 }
                 self.ivf = Some(Arc::new(state));
             }
+            Err(error @ VectorTableError::Io(_)) => {
+                // 瞬时 IO 错误不能当成索引损坏: 保留 meta.ivf, 向上透传,
+                // 避免下次 flush 将 ivf=None 永久落盘.
+                return Err(error);
+            }
             Err(_) => {
                 // The index is derived: a corrupt/stale sidecar degrades to Flat.
                 self.ivf = None;

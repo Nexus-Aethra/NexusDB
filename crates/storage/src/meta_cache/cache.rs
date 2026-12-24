@@ -26,19 +26,25 @@ impl MetaCache {
     /// ⭐ open: 整读 page.mate 进平坦数组 (全量缓存).
     ///
     /// 全零 slot 保留在数组里 (read 按 `flags()==0` 返回 None).
-    /// 已移除的实验性 meta log 段 (`page.metlog.*`) 若残留则显式报错,
-    /// 避免静默忽略未合并的元数据更新.
+    /// 已移除的实验性 meta log 段若残留则显式报错, 避免静默忽略未合并的
+    /// 元数据更新. 只检查由当前 mate 文件名主干派生的精确前缀, 避免误伤
+    /// 共享目录 (如 $TMPDIR) 中其他库的 metlog 残留.
     pub fn open(mate_path: &Path) -> io::Result<Self> {
         if let Some(dir) = mate_path.parent()
+            && let Some(stem) = mate_path
+                .file_name()
+                .and_then(|name| Path::new(name).file_stem())
+                .and_then(|stem| stem.to_str())
             && let Ok(entries) = std::fs::read_dir(dir)
         {
+            let legacy_prefix = format!("{stem}.metlog.");
             for entry in entries.flatten() {
                 let name = entry.file_name();
-                if name.to_str().is_some_and(|n| n.starts_with("page.metlog.")) {
+                if name.to_str().is_some_and(|n| n.starts_with(&legacy_prefix)) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
-                            "deprecated experimental meta log segment {} found; remove it or recover with a build that supports meta log before opening",
+                            "legacy meta log segment {} left by deprecated NEXUSDB_META_LOG experiment found; remove it manually before opening",
                             entry.path().display()
                         ),
                     ));

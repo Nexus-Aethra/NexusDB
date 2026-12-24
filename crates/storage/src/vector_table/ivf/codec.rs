@@ -110,6 +110,16 @@ pub fn write_ivf_extents(
             "ivf centroid table exceeds one extent".into(),
         ));
     }
+    // 在任何 alloc_extent 之前完成 posting 大小预检查, 保证错误路径零分配
+    // (否则已分配但未提交的 extent 会永久泄漏).
+    let capacity = EXTENT_BYTES - EXTENT_DATA_OFFSET;
+    for bucket in &state.postings {
+        if bucket.len() * 8 > capacity {
+            return Err(VectorTableError::SchemaMismatch(
+                "ivf posting list exceeds one extent; increase nlist".into(),
+            ));
+        }
+    }
     let centroid_extent = alloc_extent(allocator, next_extent_id)?;
     let centroid_bytes = build_extent_bytes(&centroid_extent, &centroid_payload, state.nlist)
         .map_err(|error| VectorTableError::Corrupt(error.to_string()))?;
@@ -121,7 +131,6 @@ pub fn write_ivf_extents(
         dead_count: 0,
     };
 
-    let capacity = EXTENT_BYTES - EXTENT_DATA_OFFSET;
     let mut posting_extents = Vec::new();
     let mut list_dir = Vec::with_capacity(state.nlist as usize);
     let mut current: Option<(ExtentRef, Vec<u8>, u32)> = None;

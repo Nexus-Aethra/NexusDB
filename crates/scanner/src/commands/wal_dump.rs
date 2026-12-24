@@ -1,8 +1,10 @@
 //! `wal dump` command: decode current v2/v3 WAL segment files.
 //!
-//! Reads each segment file, decodes every record, and prints decoded fields
-//! plus CRC validity. Corrupt or torn tails are reported at the end of the
-//! segment instead of being silently ignored.
+//! Reads each segment file and decodes every record. `wal::scan_segment`
+//! only yields records whose CRC has already been verified and whose payload
+//! decoded cleanly, so there is no per-record CRC column. Corrupt or torn
+//! tails and v3 header/filename identity mismatches are reported instead of
+//! being silently ignored.
 
 use std::io::Write;
 use std::path::Path;
@@ -47,6 +49,7 @@ pub fn run<W: Write>(
     let max_frames = limit.unwrap_or(u64::MAX);
     let mut frame_count: u64 = 0;
     let mut total_bad: u64 = 0;
+    let mut limit_hit = false;
 
     for seg in &segments {
         let path = &seg.path;
@@ -59,24 +62,33 @@ pub fn run<W: Write>(
             }
         };
         let scan = wal::scan_segment(&seg_data);
-        for record in scan.records {
+        if let (Some(header_shard), Some(header_seq)) = (scan.shard_id, scan.segment_seq) {
+            if header_shard != seg.shard_id || header_seq != seg.seq as u64 {
+                emit_header_mismatch(
+                    &mut out,
+                    globals,
+                    seg.shard_id,
+                    seg.seq,
+                    path,
+                    header_shard,
+                    header_seq,
+                )?;
+                total_bad += 1;
+            }
+        }
+        for record in &scan.records {
             if frame_count >= max_frames {
+                limit_hit = true;
                 break;
             }
-            emit_record(
-                &mut out,
-                globals,
-                seg.shard_id,
-                seg.seq,
-                &record,
-                true,
-                path,
-            )?;
+            emit_record(&mut out, globals, seg.shard_id, seg.seq, record)?;
             frame_count += 1;
         }
-        if frame_count >= max_frames {
-            break;
+        if limit.is_some() && frame_count >= max_frames {
+            limit_hit = true;
         }
+        // Always inspect the segment tail, even after `--limit` is hit, so
+        // trailing corruption is never hidden by truncation.
         match scan.end {
             wal::SegmentEnd::CleanEof => {}
             wal::SegmentEnd::Complete { .. } => {}
@@ -99,26 +111,41 @@ pub fn run<W: Write>(
         }
     }
 
-    if total_bad > 0 && matches!(globals.output_mode(), output::OutputMode::Human) {
-        writeln!(
-            &mut out,
-            "[WAL-SUMMARY] {} frames, {} bad/torn",
-            frame_count, total_bad
-        )
-        .ok();
+    if limit_hit {
+        emit_limit(&mut out, globals, frame_count, max_frames)?;
+    }
+
+    if total_bad > 0 {
+        match globals.output_mode() {
+            output::OutputMode::Human => {
+                writeln!(
+                    &mut out,
+                    "[WAL-SUMMARY] {} frames, {} bad/torn",
+                    frame_count, total_bad
+                )
+                .ok();
+            }
+            output::OutputMode::Json => {
+                let obj = JsonObject::new()
+                    .field("type", "summary")
+                    .field("frames", frame_count)
+                    .field("bad", total_bad);
+                output::json_row(&mut out, &obj).ok();
+            }
+        }
     }
 
     Ok(0)
 }
 
+/// Emit one decoded record. `wal::scan_segment` only yields records that
+/// passed CRC verification, so there is no per-record CRC flag to display.
 fn emit_record<W: Write>(
     out: &mut W,
     globals: &Globals,
     shard_id: u32,
     seq: u32,
     rec: &wal::WalRecord,
-    crc_ok: bool,
-    _path: &Path,
 ) -> std::io::Result<()> {
     let key_hex = hex::encode(&rec.pkey);
     let val_hex = rec.value.as_ref().map(hex::encode).unwrap_or_default();
@@ -139,8 +166,7 @@ fn emit_record<W: Write>(
                 .field(&rec.db)
                 .field(&rec.table)
                 .field(&key_hex)
-                .field(&val_hex)
-                .field(if crc_ok { "ok" } else { "BAD" });
+                .field(&val_hex);
             output::human_row(out, &row)
         }
         output::OutputMode::Json => {
@@ -152,8 +178,7 @@ fn emit_record<W: Write>(
                 .field("db", JsonValue::Str(rec.db.clone()))
                 .field("table", JsonValue::Str(rec.table.clone()))
                 .field("key", JsonValue::Str(key_hex))
-                .field("value", JsonValue::Str(val_hex))
-                .field("crc_ok", JsonValue::Bool(crc_ok));
+                .field("value", JsonValue::Str(val_hex));
             output::json_row(out, &obj)
         }
     }
@@ -179,6 +204,60 @@ fn emit_torn_tail<W: Write>(
                 .field("seq", JsonValue::U64(seq as u64))
                 .field("torn_tail", JsonValue::Bool(true))
                 .field("offset", JsonValue::U64(byte_offset as u64));
+            output::json_row(out, &obj)
+        }
+    }
+}
+
+fn emit_header_mismatch<W: Write>(
+    out: &mut W,
+    globals: &Globals,
+    file_shard: u32,
+    file_seq: u32,
+    path: &Path,
+    header_shard: u32,
+    header_seq: u64,
+) -> std::io::Result<()> {
+    let msg = format!(
+        "[WAL-CORRUPT] header mismatch: path={} file_shard={file_shard} file_seq={file_seq} header_shard={header_shard} header_seq={header_seq}",
+        path.display()
+    );
+    match globals.output_mode() {
+        output::OutputMode::Human => {
+            let row = HumanRow::new().field(&msg);
+            output::human_row(out, &row)
+        }
+        output::OutputMode::Json => {
+            let obj = JsonObject::new()
+                .field("type", "wal_header_mismatch")
+                .field("path", path.display().to_string())
+                .field("shard_id", JsonValue::U64(file_shard as u64))
+                .field("seq", JsonValue::U64(file_seq as u64))
+                .field("header_shard_id", JsonValue::U64(header_shard as u64))
+                .field("header_segment_seq", JsonValue::U64(header_seq));
+            output::json_row(out, &obj)
+        }
+    }
+}
+
+fn emit_limit<W: Write>(
+    out: &mut W,
+    globals: &Globals,
+    frames: u64,
+    limit: u64,
+) -> std::io::Result<()> {
+    match globals.output_mode() {
+        output::OutputMode::Human => {
+            let row = HumanRow::new().field(format!(
+                "[WAL-LIMIT] stopped after {frames} frames (limit={limit}); later frames not shown"
+            ));
+            output::human_row(out, &row)
+        }
+        output::OutputMode::Json => {
+            let obj = JsonObject::new()
+                .field("type", "wal_limit")
+                .field("limit", limit)
+                .field("frames", frames);
             output::json_row(out, &obj)
         }
     }

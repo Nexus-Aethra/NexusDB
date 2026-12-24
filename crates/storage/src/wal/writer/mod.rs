@@ -461,6 +461,11 @@ impl WalWriter {
     /// 正常关闭时调用: 全量已落盘, 删除全部段 (含 cur, 重启免重放).
     pub fn purge_all(mut self) -> io::Result<()> {
         self.buf.clear();
+        // Persist the highest issued LSN before removing every segment so a
+        // reopened writer continues above it instead of reissuing old LSNs.
+        if self.next_lsn > 1 {
+            manifest::persist(&self.dir, self.shard_id, self.next_lsn.saturating_sub(1))?;
+        }
         let mut paths: Vec<PathBuf> = self.sealed.drain(..).map(|e| e.path).collect();
         paths.extend(self.rolled.drain(..).map(|e| e.path));
         paths.push(seg_path(&self.dir, self.shard_id, self.cur_seq));

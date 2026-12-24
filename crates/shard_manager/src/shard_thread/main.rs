@@ -358,7 +358,7 @@ pub(crate) fn shard_thread_main(
         if crate::PROBE.is_enabled() && served_foreground {
             crate::PROBE.task_round_ns.record(task_round_ns);
         }
-        let backlog_after = !task_inbox.is_empty();
+        let backlog_after = !task_inbox.is_empty() || !inbox.is_empty();
         if task_window.observe(served_task_count, backlog_after, task_round_ns) {
             nlog::debug!(
                 "shard",
@@ -447,29 +447,31 @@ fn maybe_checkpoint_vectors(
     if last_vector_checkpoint.elapsed() < interval || !flush_done.borrow().is_empty() {
         return;
     }
-    let mut completed = false;
+    let mut failed = false;
     {
         let mut e_borrow = engine.borrow_mut();
         if let Some(e) = e_borrow.as_mut() {
             match vector_indices.checkpoint_with_engine(e) {
                 Ok(true) => {
                     nlog::debug!("shard", "shard-{shard_id} vector checkpoint completed");
-                    completed = true;
                 }
                 Ok(false) => {}
-                Err(err) => nlog::error!("shard", "vector WAL checkpoint failed: {err}"),
+                Err(err) => {
+                    nlog::error!("shard", "vector WAL checkpoint failed: {err}");
+                    failed = true;
+                }
             }
         }
     }
-    // A skipped or failed checkpoint must not push the next attempt out by a
-    // full interval: retry shortly so vector metadata and sealed WAL do not
-    // pile up until the retention cap triggers a full flush.
-    *last_vector_checkpoint = if completed {
-        std::time::Instant::now()
-    } else {
+    // 只有 Err(_) 走 2s 短重试 (避免 metadata / sealed WAL 堆积到保留上限
+    // 后触发全量 flush); Ok(true) 与 Ok(false) (无事可做 / 异步 backlog 未清空)
+    // 都重置为完整 30s 间隔, 避免稳态每 2s 空转.
+    *last_vector_checkpoint = if failed {
         std::time::Instant::now()
             .checked_sub(interval)
             .map(|base| base + retry)
             .unwrap_or_else(std::time::Instant::now)
+    } else {
+        std::time::Instant::now()
     };
 }

@@ -195,8 +195,26 @@ impl StorageEngine {
         &mut self,
         segs: &[PathBuf],
         shard_id: u32,
+        checkpoint_lsn: u64,
     ) -> Result<ReplaySummary, StorageError> {
         Self::validate_segment_sequence(segs)?;
+        // Prefix reclamation removes whole segments, so the first surviving
+        // segment must continue the durable checkpoint watermark: replay
+        // either starts at segment 1 with the first LSN, or the watermark is
+        // non-zero and the first record directly follows it.
+        if let Some(first) = segs.first() {
+            let first_seq = Self::expected_seq(first)?;
+            if first_seq > 1 && checkpoint_lsn == 0 {
+                return Err(StorageError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "WAL replay failed: missing WAL segment before {} (checkpoint LSN is 0); segments retained for retry",
+                        first.display()
+                    ),
+                )));
+            }
+        }
+        let expected_first_lsn = checkpoint_lsn.saturating_add(1);
         let mut scan_flags = Vec::with_capacity(segs.len());
         for seg in segs {
             let inspect = crate::wal::inspect_has_txn_records(seg).map_err(|e| {
@@ -220,11 +238,13 @@ impl StorageEngine {
         let mut skipped = 0u64;
         let mut errors = 0u64;
         let mut replay_max_lsn = 0u64;
+        let mut first_record_checked = false;
         let last_idx = segs.len().saturating_sub(1);
 
         'segments: for (idx, seg) in segs.iter().enumerate() {
             let is_last = idx == last_idx;
             let expected_seq = Self::expected_seq(seg)?;
+            let mut first_in_segment = true;
             let file = match File::open(seg) {
                 Ok(file) => file,
                 Err(e) => {
@@ -302,6 +322,36 @@ impl StorageEngine {
                         break;
                     }
                 };
+                let is_v3 = stream.format() == Some(WalFormat::V3);
+                if is_v3 && !first_record_checked {
+                    first_record_checked = true;
+                    if rec.lsn != expected_first_lsn {
+                        let err = StorageError::Io(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "WAL replay failed: first LSN mismatch in segment {}: expected {expected_first_lsn}, got {}; segments retained for retry",
+                                seg.display(),
+                                rec.lsn
+                            ),
+                        ));
+                        eprintln!("[storage] WAL replay ERROR: {err}");
+                        return Err(err);
+                    }
+                }
+                if is_v3 && first_in_segment && idx > 0 && rec.lsn <= replay_max_lsn {
+                    let err = StorageError::Io(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "WAL replay failed: segment {} non-monotonic WAL LSN across segments (first LSN {} <= previous max {}); segments retained for retry",
+                            seg.display(),
+                            rec.lsn,
+                            replay_max_lsn
+                        ),
+                    ));
+                    eprintln!("[storage] WAL replay ERROR: {err}");
+                    return Err(err);
+                }
+                first_in_segment = false;
                 replay_max_lsn = replay_max_lsn.max(rec.lsn);
                 if rec.txn_commit {
                     applied += 1;

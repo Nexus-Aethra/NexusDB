@@ -79,10 +79,6 @@ pub enum Command {
         /// Optional end sequence (inclusive).
         #[arg(short = 't', long)]
         to: Option<u64>,
-
-        /// Max frames to decode.
-        #[arg(short, long)]
-        limit: Option<u64>,
     },
 
     /// Full rescue pipeline: export tree with optional WAL replay.
