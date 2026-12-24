@@ -18,12 +18,9 @@ pub(crate) fn handle_request_blocking(
     reply_sink: &StdMutex<Option<Arc<dyn ReplySink>>>,
     deferred_wal: &mut Vec<DeferredWalReply>,
 ) {
-    // ⭐ 顺序修复 (F1): 先 flush 已 defer 的 strict 写回复, 再处理当前请求,
-    // 避免当前请求的回复越过更早的 deferred 回复 (legacy reply channel 错位).
-    if !deferred_wal.is_empty() {
-        flush_deferred_wal_replies(engine, deferred_wal, shard_id, reply_sink);
-    }
-
+    // 每个请求持有独立的 ReplySlot (reply.rs), 网络回包由 req_id +
+    // next_to_send 重排, 因此不存在"回复乱序"问题; strict 写回复统一延迟到
+    // 批末共享一次 WAL barrier (组提交), 提前 flush 会让每个写各做一次 fsync.
     // 从 req 中取出 reply 句柄
     let reply = match &req {
         ShardRequest::Put { reply, .. }

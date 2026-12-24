@@ -11,9 +11,7 @@ mod codec;
 mod kmeans;
 mod table;
 
-use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
-use std::hash::{Hash, Hasher};
 
 use crate::vector::VectorMetric;
 
@@ -147,14 +145,27 @@ pub(super) fn metric_distance(left: &[f32], right: &[f32], metric: VectorMetric)
     }
 }
 
+/// FNV-1a over one byte slice. Hand-rolled so the digest stays stable across
+/// Rust releases: the value is persisted in the table meta, and a toolchain
+/// bump must not invalidate every IVF sidecar.
+fn digest_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    for byte in bytes {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+/// Order-independent digest of the live vector directory.
 pub(super) fn live_digest(live: &HashMap<Vec<u8>, LiveRecord>) -> u64 {
     let mut digest = 0u64;
     for (pkey, record) in live {
-        let mut hasher = DefaultHasher::new();
-        pkey.as_slice().hash(&mut hasher);
-        record.vector_ref.vector_id.hash(&mut hasher);
-        record.vector_ref.generation.hash(&mut hasher);
-        digest = digest.wrapping_add(hasher.finish());
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        hash = digest_bytes(hash, pkey);
+        hash = digest_bytes(hash, &record.vector_ref.vector_id.to_le_bytes());
+        hash = digest_bytes(hash, &record.vector_ref.generation.to_le_bytes());
+        digest = digest.wrapping_add(hash);
     }
     digest
 }

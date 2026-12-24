@@ -205,13 +205,15 @@ impl StorageEngine {
         if let Some(first) = segs.first() {
             let first_seq = Self::expected_seq(first)?;
             if first_seq > 1 && checkpoint_lsn == 0 {
-                return Err(StorageError::Io(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "WAL replay failed: missing WAL segment before {} (checkpoint LSN is 0); segments retained for retry",
-                        first.display()
-                    ),
-                )));
+                // A legacy v2 directory (its checkpoint path never wrote a
+                // manifest) or a lost manifest can legitimately start above
+                // segment 1 with no watermark to verify against. Refusing to
+                // open would strand a recoverable database, so warn and let the
+                // idempotent replay rebuild the watermark from what survived.
+                eprintln!(
+                    "[storage] WAL replay WARN: first segment {} starts above 1 with no checkpoint watermark; replaying surviving segments",
+                    first.display()
+                );
             }
         }
         let expected_first_lsn = checkpoint_lsn.saturating_add(1);
@@ -323,13 +325,19 @@ impl StorageEngine {
                     }
                 };
                 let is_v3 = stream.format() == Some(WalFormat::V3);
-                if is_v3 && !first_record_checked {
+                // Only the first segment participates in the watermark check: a
+                // legacy v2 prefix cannot be compared against it. A crash between
+                // persisting the watermark and deleting the covered segments
+                // leaves records at or below it on disk; replaying those is
+                // idempotent, so only a gap above `checkpoint + 1` means records
+                // are actually missing.
+                if is_v3 && idx == 0 && !first_record_checked {
                     first_record_checked = true;
-                    if rec.lsn != expected_first_lsn {
+                    if rec.lsn > expected_first_lsn {
                         let err = StorageError::Io(io::Error::new(
                             io::ErrorKind::InvalidData,
                             format!(
-                                "WAL replay failed: first LSN mismatch in segment {}: expected {expected_first_lsn}, got {}; segments retained for retry",
+                                "WAL replay gap in segment {}: expected at most {expected_first_lsn}, got {}; segments retained for retry",
                                 seg.display(),
                                 rec.lsn
                             ),
