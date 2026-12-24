@@ -87,8 +87,8 @@ pub fn train_ivf(
         for list in 0..nlist {
             if counts[list] > 0 {
                 let inv = 1.0 / counts[list] as f32;
-                for value in &mut centroids[list] {
-                    *value *= inv;
+                for (value, sum) in centroids[list].iter_mut().zip(&sums[list]) {
+                    *value = *sum * inv;
                 }
                 if metric == VectorMetric::Cosine {
                     let norm = centroids[list].iter().map(|v| v * v).sum::<f32>().sqrt();
@@ -127,4 +127,55 @@ pub fn train_ivf(
         postings,
         dirty: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A list centroid must be the mean of its members. Regression test for an
+    /// update that scaled the previous centroid by `1/count` and never read the
+    /// accumulated sums, collapsing every centroid towards the origin.
+    #[test]
+    fn centroid_update_matches_cluster_mean() {
+        let cluster_a = [
+            [10.0f32, 0.0],
+            [10.1, 0.0],
+            [9.9, 0.0],
+            [10.0, 0.1],
+            [10.0, -0.1],
+            [10.05, 0.05],
+        ];
+        let cluster_b = [[0.0f32, 10.0], [0.1, 10.0]];
+        // Initial centroids are data[0] and data[4]: keep one point of each
+        // cluster at those positions, neither of them the cluster mean.
+        let order = [0usize, 1, 2, 3, 6, 4, 5, 7];
+        let mut vectors = Vec::new();
+        for slot in order {
+            let point = if slot < 6 {
+                cluster_a[slot]
+            } else {
+                cluster_b[slot - 6]
+            };
+            vectors.push((slot as u64, point.to_vec()));
+        }
+        let state = train_ivf(&vectors, 2, VectorMetric::L2, 2, 1).expect("train ivf");
+        let flat = &state.centroids;
+        assert_eq!(flat.len(), 4);
+        let first = (flat[0], flat[1]);
+        let second = (flat[2], flat[3]);
+        let (a, b) = if first.0 > second.0 {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        assert!((a.0 - 10.008_333).abs() < 1e-3, "cluster A centroid = {a:?}");
+        assert!((a.1 - 0.008_333).abs() < 1e-3, "cluster A centroid = {a:?}");
+        assert!((b.0 - 0.05).abs() < 1e-3, "cluster B centroid = {b:?}");
+        assert!((b.1 - 10.0).abs() < 1e-3, "cluster B centroid = {b:?}");
+        assert_eq!(
+            state.postings.iter().map(Vec::len).sum::<usize>(),
+            vectors.len()
+        );
+    }
 }
