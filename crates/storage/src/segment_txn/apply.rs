@@ -331,11 +331,12 @@ impl StorageEngine {
         }
         .await;
         if let Err(e) = publish_result {
+            // Any publish failure leaves state partially applied. Stop
+            // accepting mutations until reopen; with WAL the commit record is
+            // durable and replay completes it, without WAL the partial prefix
+            // is only reconciled by reloading the persisted image.
+            self.registry.replay_required = true;
             if wal_enabled {
-                // The TxnCommit record is durable, so recovery applies the whole
-                // transaction. Keep WAL segments alive and refuse further
-                // mutations until a reopen replays them.
-                self.registry.replay_required = true;
                 return Err(RegistryError::TxnCommittedButPublishFailed {
                     txn_id,
                     detail: e.to_string(),

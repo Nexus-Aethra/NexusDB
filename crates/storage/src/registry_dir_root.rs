@@ -65,6 +65,7 @@ impl DbRegistry {
         match updated {
             Ok(true) => {}
             Ok(false) => {
+                self.open_db(db)?.update_table_root(table, root_vpid);
                 self.replay_required = true;
                 return Err(RegistryError::TableNotFound(
                     db.to_string(),
@@ -146,7 +147,13 @@ impl DbRegistry {
         let names: Vec<String> = self.dbs.keys().cloned().collect();
         let mut changed = false;
         for name in names {
-            changed |= self.persist_table_dir_root(pager, &name).await?;
+            match self.persist_table_dir_root(pager, &name).await {
+                Ok(c) => changed |= c,
+                Err(e) => {
+                    self.replay_required = true;
+                    return Err(e);
+                }
+            }
         }
         Ok(changed)
     }
@@ -159,9 +166,17 @@ impl DbRegistry {
         db: &str,
         table: &str,
     ) -> Result<(), RegistryError> {
-        let dropped = self.open_db(db)?.drop_table(pager, table).await?;
+        let dropped = match self.open_db(db)?.drop_table(pager, table).await {
+            Ok(dropped) => dropped,
+            Err(e) => {
+                self.replay_required = true;
+                return Err(e);
+            }
+        };
         if dropped {
-            // Inserting the table may have split the directory btree.
+            // Inserting the table may have split the directory btree. A failed
+            // MetaPage write-back here stays retryable (the in-memory catalog
+            // rolled back); a later create/flush retries persist_table_dir_root.
             self.persist_table_dir_root(pager, db).await?;
         }
         Ok(())

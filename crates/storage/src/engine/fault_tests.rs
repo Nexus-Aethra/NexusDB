@@ -293,6 +293,89 @@ fn persist_table_root_retries_once_then_fails_stop() {
     });
 }
 
+/// A non-transactional table_put that splits the btree when the directory
+/// entry is missing must fail-stop, mirror the new root, and replay the WAL
+/// record after the catalog is restored.
+#[test]
+fn non_txn_split_root_failure_fails_stop_and_replays() {
+    run_async(async {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let mut engine = StorageEngine::open(opts(&root, WalMode::Strict))
+            .await
+            .expect("open");
+        engine
+            .create_db_with_page_size("app", 4096)
+            .await
+            .expect("create db");
+        engine
+            .create_table("app", "kv")
+            .await
+            .expect("create table");
+        let entry = {
+            let (pager, db) = engine.pager_and_db("app").expect("pager+db");
+            db.table_dir
+                .get_table_entry(pager, "kv")
+                .await
+                .expect("lookup")
+                .expect("entry")
+        };
+        {
+            let (pager, db) = engine.pager_and_db("app").expect("pager+db");
+            assert!(
+                db.table_dir
+                    .drop_table(pager, "kv")
+                    .await
+                    .expect("drop dir entry")
+            );
+        }
+
+        let mut keys = Vec::new();
+        let failed_key;
+        loop {
+            let key = format!("key-{:05}", keys.len());
+            match engine.table_put("app", "kv", key.as_bytes(), b"v").await {
+                Ok(()) => keys.push(key),
+                Err(RegistryError::TableNotFound(..)) => {
+                    failed_key = key;
+                    break;
+                }
+                Err(e) => panic!("unexpected split failure: {e:?}"),
+            }
+            assert!(keys.len() < 2000, "table_put never split the root");
+        }
+        assert!(engine.replay_required());
+        assert!(matches!(
+            engine.table_put("app", "kv", b"later", b"v").await,
+            Err(RegistryError::ReplayRequired)
+        ));
+        {
+            let (pager, db) = engine.pager_and_db("app").expect("pager+db");
+            let new_root =
+                crate::btree::btree_insert(pager, db.table_dir.root_vpid, b"kv", &entry.encode())
+                    .await
+                    .expect("restore directory entry");
+            assert!(new_root.is_none());
+        }
+        engine.close().await.expect("close");
+
+        let mut reopened = StorageEngine::open(opts(&root, WalMode::Strict))
+            .await
+            .expect("reopen");
+        for key in keys.iter().chain(std::iter::once(&failed_key)) {
+            assert_eq!(
+                reopened
+                    .table_get("app", "kv", key.as_bytes())
+                    .await
+                    .expect("get"),
+                Some(b"v".to_vec()),
+                "key {key} missing after replay"
+            );
+        }
+        reopened.close().await.expect("close 2");
+    });
+}
+
 /// With WAL disabled there is no TxnCommit to replay, so a publish failure is
 /// reported as partially applied (not as replayable), while the failed catalog
 /// write-back still fail-stops mutations until reopen.

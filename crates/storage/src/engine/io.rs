@@ -37,6 +37,10 @@ impl StorageEngine {
 
     /// 隐式 flush 后 drop. **不**保证 fsync (调用方应先调 flush).
     pub async fn close(mut self) -> io::Result<()> {
+        // Make the WAL tail durable before any fallible flush step: if one of
+        // them returns early (leaving segments on disk), every record whose
+        // effects the pager may have persisted must already be in the WAL.
+        self.wal_barrier().await?;
         // ⭐ 退出完整性 (2026-07-26): 顺序必须是 **先 flush 后 drive**.
         // flush 写 nowchunks 最新视图并清除同 key 的 stale pending (防回滚);
         // drive_write_queue 再写剩余 pending (nowchunks 中无新版本的 chunk).
@@ -59,7 +63,6 @@ impl StorageEngine {
         // 档可能仍有未 fsync 的记录, 丢它们会让重放复活旧值), 再保留段交给
         // 下次 open() 重放.
         if self.registry.replay_required {
-            self.wal_barrier().await?;
             self.wal.take();
         } else if let Some(w) = self.wal.take() {
             w.purge_all()?;

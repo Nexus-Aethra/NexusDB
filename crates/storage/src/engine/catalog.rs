@@ -231,7 +231,9 @@ impl StorageEngine {
         match self.create_table(db, table).await {
             Ok(_) => Ok(()),
             // shard 单线程无并发窗口, 但保持幂等语义 (重复建表视为成功)
-            Err(RegistryError::TableOp(_)) => Ok(()),
+            Err(RegistryError::TableDir(crate::table_directory::TableDirError::AlreadyExists(
+                _,
+            ))) => Ok(()),
             Err(e) => Err(e),
         }
     }

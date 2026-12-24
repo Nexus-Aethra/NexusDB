@@ -155,9 +155,16 @@ impl StorageEngine {
                 let new_entry = TableEntry::vector(new_root, entry.page_size, default_index_type);
                 {
                     let db_handle = self.registry.open_db(db)?;
-                    let replaced = db_handle
+                    let replaced = match db_handle
                         .replace_table_entry(&mut self.pager, table, new_entry)
-                        .await?;
+                        .await
+                    {
+                        Ok(replaced) => replaced,
+                        Err(e) => {
+                            self.registry.replay_required = true;
+                            return Err(e);
+                        }
+                    };
                     if !replaced {
                         self.registry.replay_required = true;
                         return Err(RegistryError::TableNotFound(
