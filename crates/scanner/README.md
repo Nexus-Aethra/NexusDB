@@ -167,7 +167,7 @@ All PRs (PR1–PR5) are implemented. The scanner supports the full CLI surface:
 - **export** — key-order tree traversal (kv/json output)
 - **wal list** — enumerate WAL segments
 - **wal dump** — decode WAL segments byte-by-byte
-- **merge** — export with optional WAL replay
+- **merge** — export with optional WAL replay (scoped to the exported table; `--db/--table` override or catalog auto-resolve)
 - **map** — dump vpid → disk coordinate mapping
 - **lookup** — find a specific key in a tree
 - **range** — per-page key range scan

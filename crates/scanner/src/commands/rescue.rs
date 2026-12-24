@@ -238,7 +238,10 @@ fn run_json<W: Write>(out: &mut W, per_shard: &[ShardReport]) {
 }
 
 /// Discover all (db, table, root_vpid) triples.
-fn discover_tables(shard: &dir::ShardDir, locate: &Locate) -> Vec<(String, String, u64)> {
+pub(crate) fn discover_tables(
+    shard: &dir::ShardDir,
+    locate: &Locate,
+) -> Vec<(String, String, u64)> {
     let mut out = Vec::new();
     let meta_vpid = match locate.resolve(0, crate::pid::Strategy::MateThenArithmetic) {
         Ok(c) => c,

@@ -77,10 +77,12 @@ fn main() -> ExitCode {
             root,
             format,
             include_wal,
+            db,
+            table,
         } => {
             let fmt = crate::commands::merge::MergeFormat::from_str(&format)
                 .unwrap_or(crate::commands::merge::MergeFormat::Kv);
-            commands::merge::run(globals, root, fmt, include_wal, &mut out)
+            commands::merge::run(globals, root, fmt, include_wal, db, table, &mut out)
         }
         Command::Map { from_mate_only } => commands::map::run(globals, from_mate_only, &mut out),
         Command::Lookup { tree, key } => commands::lookup::run(globals, tree, &key, &mut out),
