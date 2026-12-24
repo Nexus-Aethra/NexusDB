@@ -115,14 +115,9 @@ impl StorageEngine {
         let root_split = res.new_root.is_some();
         let root_update_start = trace_enabled.then(std::time::Instant::now);
         if let Some(new_root) = res.new_root {
-            let db_handle = registry.open_db(db)?;
-            db_handle
-                .table_dir_mut()
-                .update_table(pager, table, new_root)
-                .await
-                .map_err(RegistryError::from)?;
-            let db_handle = registry.open_db(db)?;
-            db_handle.update_table_root(table, new_root);
+            registry
+                .persist_table_root(pager, db, table, new_root)
+                .await?;
         }
         if trace_enabled {
             self.last_put_trace = Some(crate::engine::PutPathTrace {
@@ -226,7 +221,6 @@ impl StorageEngine {
         } = self;
         let backend = segment_backends.get_mut(db).unwrap();
         let mut cur_root = entry.root_vpid;
-        let mut root_changed = false;
         let mut wal_records: Vec<(u64, u64)> = Vec::with_capacity(pairs.len());
         for (pkey, value) in pairs {
             let res = crate::segment_table::seg_table_put(
@@ -242,23 +236,18 @@ impl StorageEngine {
             wal_records.push((res.data_id, res.seq));
             if let Some(nr) = res.new_root {
                 cur_root = nr;
-                root_changed = true;
+                // Persist on every split: a later pair may fail, and a failed
+                // batch must not leave the catalog pointing at the pre-split
+                // root (keys already moved to the right half would be lost).
+                registry
+                    .persist_table_root(pager, db, table, cur_root)
+                    .await?;
             }
         }
         if let Some(w) = wal.as_mut() {
             for ((pkey, value), (data_id, seq)) in pairs.iter().zip(wal_records) {
                 w.append_put_v2(db, table, pkey, value, data_id, 0, seq)?;
             }
-        }
-        if root_changed {
-            let db_handle = registry.open_db(db)?;
-            db_handle
-                .table_dir_mut()
-                .update_table(pager, table, cur_root)
-                .await
-                .map_err(RegistryError::from)?;
-            let db_handle = registry.open_db(db)?;
-            db_handle.update_table_root(table, cur_root);
         }
         Ok(())
     }

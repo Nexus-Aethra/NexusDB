@@ -153,9 +153,15 @@ impl StorageEngine {
                 let new_entry = TableEntry::vector(new_root, entry.page_size, default_index_type);
                 {
                     let db_handle = self.registry.open_db(db)?;
-                    db_handle
+                    let replaced = db_handle
                         .replace_table_entry(&mut self.pager, table, new_entry)
                         .await?;
+                    if !replaced {
+                        return Err(RegistryError::TableNotFound(
+                            db.to_string(),
+                            table.to_string(),
+                        ));
+                    }
                 }
                 self.vector_tables.remove(&key);
                 self.load_vector_table_entry(db, table, new_entry).await?;

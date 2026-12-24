@@ -39,6 +39,54 @@ fn test_pager(tmp: &tempfile::TempDir) -> (Pager, Vpid) {
 }
 
 #[test]
+fn btree_collect_leaves_detects_cycle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut p, _root) = test_pager(&tmp);
+    // Allocate a vpid first, then rewrite that slot as an internal page whose
+    // header vpid (= first_child) points back at itself.
+    let vpid = pollster::block_on(p.create(Box::new(leaf_new()))).unwrap();
+    let mut page = page::internal_new();
+    page::page_set_vpid(&mut page, vpid);
+    pollster::block_on(p.write_page(vpid, Box::new(page))).unwrap();
+
+    let err = pollster::block_on(btree_collect_leaves(&mut p, vpid)).unwrap_err();
+    assert!(
+        matches!(err, BTreeError::CycleDetected { vpid: hit } if hit == vpid),
+        "expected CycleDetected, got {err:?}"
+    );
+}
+
+/// A no-sentinel internal right page (produced by `internal_split`) repeats the
+/// header's first_child as its item 0. That duplicate must not be mistaken for
+/// a cycle, otherwise every split directory would fail to list its tables.
+#[test]
+fn btree_collect_leaves_handles_sentinel_less_right_page() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut p, _root) = test_pager(&tmp);
+    let mut leaves = Vec::new();
+    for _ in 0..4 {
+        leaves.push(pollster::block_on(p.create(Box::new(leaf_new()))).unwrap());
+    }
+    let mut left = page::internal_new();
+    page::page_set_vpid(&mut left, leaves[0]);
+    page::internal_insert(&mut left, b"m", leaves[1]).unwrap();
+    page::internal_insert(&mut left, b"t", leaves[2]).unwrap();
+    page::internal_insert(&mut left, b"w", leaves[3]).unwrap();
+    let mut right = page::internal_new();
+    page::internal_split(&mut left, &mut right).unwrap();
+    let left_vpid = pollster::block_on(p.create(Box::new(left))).unwrap();
+    let right_vpid = pollster::block_on(p.create(Box::new(right))).unwrap();
+
+    let mut got = pollster::block_on(btree_collect_leaves(&mut p, left_vpid)).unwrap();
+    got.extend(pollster::block_on(btree_collect_leaves(&mut p, right_vpid)).unwrap());
+    got.sort();
+    got.dedup();
+    let mut want = leaves.clone();
+    want.sort();
+    assert_eq!(got, want, "collect must reach every leaf exactly once");
+}
+
+#[test]
 fn travel_to_leaf_returns_root_when_root_is_leaf() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut p, root) = test_pager(&tmp);

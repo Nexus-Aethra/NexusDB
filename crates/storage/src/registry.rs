@@ -364,15 +364,15 @@ impl DbRegistry {
         let table_dir = TableDirectory::create_new(pager, page_size).await?;
         let table_dir_root = table_dir.root_vpid;
 
-        // 2. 写 MetaPage 内存镜像
+        // 2. 先落盘 MetaPage, 成功后才提交内存镜像: 写失败可重试, 镜像不前移.
+        let meta_page_bytes = self
+            .meta
+            .flush_with_db_added(name, table_dir_root, page_size)?;
+        pager.write_page(META_VPID, meta_page_bytes).await?;
         self.meta
             .add_db_with_page_size(name, table_dir_root, page_size)?;
 
-        // 3. flush MetaPage 落盘 (走 PageWriteBatch)
-        let meta_page_bytes = self.meta.flush();
-        pager.write_page(META_VPID, meta_page_bytes).await?;
-
-        // 4. 写 HashMap (BTree 已是事实源, 缓存永不超前)
+        // 3. 写 HashMap (BTree 已是事实源, 缓存永不超前)
         self.dbs.insert(
             name.to_string(),
             DbHandle {
@@ -389,18 +389,16 @@ impl DbRegistry {
 
     /// 删除一个 db. 不会清理 db 内 table 的 page (孤儿 vpid), 等 LRU 自然驱逐.
     pub async fn drop_db(&mut self, pager: &mut Pager, name: &str) -> Result<(), RegistryError> {
-        let _db = self
-            .dbs
-            .remove(name)
-            .ok_or_else(|| RegistryError::DbNotFound(name.to_string()))?;
-
-        // 1. 写 MetaPage 内存镜像
-        self.meta.remove_db(name);
-
-        // 2. flush MetaPage 落盘
-        let meta_page_bytes = self.meta.flush();
+        if !self.dbs.contains_key(name) {
+            return Err(RegistryError::DbNotFound(name.to_string()));
+        }
+        // 先落盘 MetaPage, 成功后才从内存镜像/DbHandle 移除 (写失败可重试).
+        let Some(meta_page_bytes) = self.meta.flush_with_db_removed(name) else {
+            return Err(RegistryError::DbNotFound(name.to_string()));
+        };
         pager.write_page(META_VPID, meta_page_bytes).await?;
-
+        self.meta.remove_db(name);
+        self.dbs.remove(name);
         Ok(())
     }
 

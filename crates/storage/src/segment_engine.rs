@@ -423,13 +423,9 @@ impl StorageEngine {
             }
         }
         if let Some(nr) = new_root {
-            let db_handle = registry.open_db(&rec.db)?;
-            db_handle
-                .table_dir_mut()
-                .update_table(pager, &rec.table, nr)
+            registry
+                .persist_table_root(pager, &rec.db, &rec.table, nr)
                 .await?;
-            let db_handle = registry.open_db(&rec.db)?;
-            db_handle.update_table_root(&rec.table, nr);
         }
         Ok(())
     }

@@ -41,6 +41,44 @@ impl DbRegistry {
         Ok(true)
     }
 
+    /// Persist one table's new root and refresh the in-memory mirrors.
+    ///
+    /// `TableDirectory::update_table` reports `Ok(false)` when the table is
+    /// absent. Ignoring that would leave the catalog pointing at the pre-split
+    /// root while the btree already split, so every key moved into the right
+    /// half would be unreachable after reopen. Treat it as an error instead.
+    ///
+    /// The directory entry is updated first (a leaf update never splits), then
+    /// the live cache is mirrored, and only then is the directory root written
+    /// back. Mirroring before that write matters: if it fails, the process must
+    /// still read through the new root instead of the stale pre-split one.
+    pub async fn persist_table_root(
+        &mut self,
+        pager: &mut Pager,
+        db: &str,
+        table: &str,
+        root_vpid: Vpid,
+    ) -> Result<(), RegistryError> {
+        let updated = self
+            .open_db(db)?
+            .table_dir_mut()
+            .update_table(pager, table, root_vpid)
+            .await?;
+        if !updated {
+            return Err(RegistryError::TableNotFound(
+                db.to_string(),
+                table.to_string(),
+            ));
+        }
+        // The directory entry now points at the new root, so mirror it in the
+        // live cache first: a failed MetaPage write below must not leave the
+        // process reading through the stale pre-split root.
+        self.open_db(db)?.update_table_root(table, root_vpid);
+        // A directory leaf update never splits, but the recorded root can still
+        // lag behind if an earlier write-back failed.
+        self.persist_table_dir_root(pager, db).await.map(|_| ())
+    }
+
     /// Persist every db whose table-directory root moved since the last
     /// write-back. Called before flushing the pager so a previously failed
     /// write-back is retried even without another catalog mutation.
@@ -58,11 +96,18 @@ impl DbRegistry {
 
     /// Compensate a failed create: remove the table from the catalog and try
     /// once more to persist the directory root, which may already have moved.
-    async fn rollback_table_create(&mut self, pager: &mut Pager, db: &str, table: &str) {
-        if let Ok(handle) = self.open_db(db) {
-            let _ = handle.drop_table(pager, table).await;
+    async fn rollback_table_create(
+        &mut self,
+        pager: &mut Pager,
+        db: &str,
+        table: &str,
+    ) -> Result<(), RegistryError> {
+        let dropped = self.open_db(db)?.drop_table(pager, table).await?;
+        if dropped {
+            // Inserting the table may have split the directory btree.
+            self.persist_table_dir_root(pager, db).await?;
         }
-        let _ = self.persist_table_dir_root(pager, db).await;
+        Ok(())
     }
 
     /// Create a segment table through the registry so a directory root split
@@ -80,7 +125,10 @@ impl DbRegistry {
             .create_table_segment(pager, table, page_size)
             .await?;
         if let Err(err) = self.persist_table_dir_root(pager, db).await {
-            self.rollback_table_create(pager, db, table).await;
+            // Compensate the half-created table. A failed compensation is
+            // surfaced instead: the catalog is then inconsistent and callers
+            // must not treat the create as merely "not durable".
+            self.rollback_table_create(pager, db, table).await?;
             return Err(err);
         }
         Ok(root)
@@ -102,7 +150,7 @@ impl DbRegistry {
             .create_table_vector(pager, table, page_size, index_type)
             .await?;
         if let Err(err) = self.persist_table_dir_root(pager, db).await {
-            self.rollback_table_create(pager, db, table).await;
+            self.rollback_table_create(pager, db, table).await?;
             return Err(err);
         }
         Ok(root)
