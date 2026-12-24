@@ -174,18 +174,19 @@ fn segment_toolchain_inspects_segment_v2_store() {
     }
 }
 
-/// Encode one legacy v2 SegmentPut frame (enough for scanner WAL tests).
-fn v2_put_frame(key: &[u8], value: &[u8], seq: u64) -> Vec<u8> {
-    let mut payload = vec![3u8];
-    payload.extend_from_slice(&(3u16).to_le_bytes()); // db len
-    payload.extend_from_slice(b"app");
-    payload.extend_from_slice(&(2u16).to_le_bytes()); // table len
-    payload.extend_from_slice(b"kv");
+/// Encode one legacy v2 frame for `db`.`table` (enough for scanner WAL tests).
+fn v2_frame(db: &str, table: &str, op: u8, key: &[u8], value: Option<&[u8]>, seq: u64) -> Vec<u8> {
+    let mut payload = vec![op];
+    payload.extend_from_slice(&(db.len() as u16).to_le_bytes());
+    payload.extend_from_slice(db.as_bytes());
+    payload.extend_from_slice(&(table.len() as u16).to_le_bytes());
+    payload.extend_from_slice(table.as_bytes());
     payload.extend_from_slice(&(key.len() as u32).to_le_bytes());
     payload.extend_from_slice(key);
     payload.extend_from_slice(&1u64.to_le_bytes());
     payload.extend_from_slice(&0u64.to_le_bytes());
     payload.extend_from_slice(&seq.to_le_bytes());
+    let value = value.unwrap_or(&[]);
     payload.extend_from_slice(&(value.len() as u32).to_le_bytes());
     payload.extend_from_slice(value);
     let mut frame = Vec::new();
@@ -193,6 +194,11 @@ fn v2_put_frame(key: &[u8], value: &[u8], seq: u64) -> Vec<u8> {
     frame.extend_from_slice(&storage::wal::crc32(&payload).to_le_bytes());
     frame.extend_from_slice(&payload);
     frame
+}
+
+/// Encode one legacy v2 SegmentPut frame for app.kv.
+fn v2_put_frame(key: &[u8], value: &[u8], seq: u64) -> Vec<u8> {
+    v2_frame("app", "kv", 3, key, Some(value), seq)
 }
 
 /// One valid record followed by a frame with a bad CRC (reported as Corrupt).
@@ -307,4 +313,206 @@ fn wal_dump_reports_header_filename_mismatch() {
         .find(|r| r["type"] == "summary")
         .unwrap_or_else(|| panic!("summary expected: {stdout}"));
     assert_eq!(summary["bad"], 1);
+}
+
+/// `merge --include-wal` must only replay the exported table's records.
+///
+/// A shard WAL is shared by every table in that shard and pkey bytes carry no
+/// table prefix. Replaying other tables' records used to insert foreign keys,
+/// overwrite same-key rows, and let other tables' deletes remove rows.
+#[test]
+fn merge_include_wal_ignores_other_tables() {
+    let fx = setup_segment_v2(2);
+    let encoded = |k: &str| hex::decode(phys_key(k)).unwrap();
+    let mut segment = Vec::new();
+    // app.kv update: must apply.
+    segment.extend_from_slice(&v2_frame(
+        "app",
+        "kv",
+        3,
+        &encoded("key000"),
+        Some(b"kv-updated"),
+        1,
+    ));
+    // app.other update on an existing kv key: must not overwrite.
+    segment.extend_from_slice(&v2_frame(
+        "app",
+        "other",
+        3,
+        &encoded("key001"),
+        Some(b"other-value"),
+        2,
+    ));
+    // app.other delete of an existing kv key: must not remove it.
+    segment.extend_from_slice(&v2_frame("app", "other", 4, &encoded("key002"), None, 3));
+    // app.other new key: must not leak into the export.
+    segment.extend_from_slice(&v2_frame(
+        "app",
+        "other",
+        3,
+        &encoded("ghost"),
+        Some(b"ghost"),
+        4,
+    ));
+    std::fs::write(fx.root.join("shard_0.wal.000001"), &segment).unwrap();
+
+    // Baseline export (page-pool walk only): leaf values are raw page bytes
+    // (the 8-byte data_id for segment_v2 tables), so compare against it rather
+    // than against the logical values written through the manager.
+    let (base_stdout, _stderr, base_code) =
+        run_scan(&fx.root, true, &["--json", "merge", "2", "-f", "json"]);
+    assert_eq!(base_code, 0, "baseline merge should succeed: {base_stdout}");
+    let mut base = BTreeMap::new();
+    for row in &json_lines(&base_stdout) {
+        if let (Some(k), Some(v)) = (row["key"].as_str(), row["value"].as_str()) {
+            base.insert(k.to_string(), v.to_string());
+        }
+    }
+
+    let (stdout, _stderr, code) = run_scan(
+        &fx.root,
+        true,
+        &["--json", "merge", "2", "-f", "json", "--include-wal"],
+    );
+    assert_eq!(code, 0, "merge should succeed: {stdout}");
+    let rows = json_lines(&stdout);
+    let mut map = BTreeMap::new();
+    for row in &rows {
+        if let (Some(k), Some(v)) = (row["key"].as_str(), row["value"].as_str()) {
+            map.insert(k.to_string(), v.to_string());
+        }
+    }
+    assert_eq!(
+        map.get(&phys_key("key000")).map(String::as_str),
+        Some(hex::encode(b"kv-updated").as_str()),
+        "own table WAL put must apply"
+    );
+    assert_eq!(
+        map.get(&phys_key("key001")),
+        base.get(&phys_key("key001")),
+        "other table put must not overwrite"
+    );
+    assert_eq!(
+        map.get(&phys_key("key002")),
+        base.get(&phys_key("key002")),
+        "other table delete must not remove the row"
+    );
+    assert!(
+        !map.contains_key(&phys_key("ghost")),
+        "other table key must not leak into the export"
+    );
+    let summary = rows
+        .iter()
+        .find(|r| r["type"] == "summary")
+        .unwrap_or_else(|| panic!("summary expected: {stdout}"));
+    assert_eq!(summary["wal_puts"], 1);
+    assert_eq!(summary["wal_dels"], 0);
+    assert_eq!(summary["wal_skipped_other_table"], 3);
+}
+
+/// An explicit scope that does not own the exported root must fail: replaying
+/// it would mix another table's records, which is the bug this scoping fixes.
+#[test]
+fn merge_include_wal_rejects_mismatched_scope() {
+    let fx = setup_segment_v2(2);
+    let (_stdout, stderr, code) = run_scan(
+        &fx.root,
+        true,
+        &[
+            "--json",
+            "merge",
+            "2",
+            "-f",
+            "json",
+            "--include-wal",
+            "--db",
+            "app",
+            "--table",
+            "other",
+        ],
+    );
+    assert_eq!(
+        code, 2,
+        "mismatched --db/--table must fail instead of replaying another table"
+    );
+    assert!(
+        stderr.contains("does not map root vpid"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+/// An explicit scope that matches the catalog must still be accepted: the
+/// mismatched-scope validation must not block a legitimate rescue run.
+#[test]
+fn merge_include_wal_accepts_matching_scope() {
+    let fx = setup_segment_v2(2);
+    let encoded = hex::decode(phys_key("key000")).unwrap();
+    let segment = v2_frame("app", "kv", 3, &encoded, Some(b"scoped-update"), 1);
+    std::fs::write(fx.root.join("shard_0.wal.000001"), &segment).unwrap();
+
+    let (stdout, stderr, code) = run_scan(
+        &fx.root,
+        true,
+        &[
+            "--json",
+            "merge",
+            "2",
+            "-f",
+            "json",
+            "--include-wal",
+            "--db",
+            "app",
+            "--table",
+            "kv",
+        ],
+    );
+    assert_eq!(code, 0, "matching scope must be accepted: {stderr}");
+    let rows = json_lines(&stdout);
+    let summary = rows
+        .iter()
+        .find(|r| r["type"] == "summary")
+        .unwrap_or_else(|| panic!("summary expected: {stdout}"));
+    assert_eq!(summary["wal_puts"], 1, "scoped WAL put must apply");
+    assert_eq!(summary["wal_skipped_other_table"], 0);
+}
+
+#[test]
+fn merge_include_wal_requires_paired_scope_flags() {
+    let fx = setup_segment_v2(2);
+    let (_stdout, stderr, code) = run_scan(
+        &fx.root,
+        true,
+        &[
+            "--json",
+            "merge",
+            "2",
+            "-f",
+            "json",
+            "--include-wal",
+            "--db",
+            "app",
+        ],
+    );
+    assert_eq!(code, 2, "a lone --db must fail");
+    assert!(
+        stderr.contains("pass both --db and --table"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn merge_scope_flags_require_include_wal() {
+    let fx = setup_segment_v2(2);
+    let (_stdout, stderr, code) = run_scan(
+        &fx.root,
+        true,
+        &[
+            "--json", "merge", "2", "-f", "json", "--db", "app", "--table", "kv",
+        ],
+    );
+    assert_eq!(code, 2, "--db/--table without --include-wal must fail");
+    assert!(
+        stderr.contains("require --include-wal"),
+        "unexpected stderr: {stderr}"
+    );
 }

@@ -94,6 +94,16 @@ pub enum Command {
         /// Include WAL replay on top of the page-pool export.
         #[arg(long)]
         include_wal: bool,
+
+        /// Database owning the exported tree; scopes WAL replay when
+        /// `--include-wal` is used. Auto-resolved from the catalog when omitted.
+        #[arg(long)]
+        db: Option<String>,
+
+        /// Table owning the exported tree; scopes WAL replay when
+        /// `--include-wal` is used. Auto-resolved from the catalog when omitted.
+        #[arg(long)]
+        table: Option<String>,
     },
 
     /// Dump the vpid → (file_id, chunk_idx, page_idx) mapping.

@@ -77,7 +77,7 @@ nexusdb-scanner --dir /var/data/nexusdb wal list
 nexusdb-scanner --dir /var/data/nexusdb wal dump -seq 1
 
 # 6. Full rescue with WAL replay
-nexusdb-scanner --dir /var/data/nexusdb merge -tree 192 -include-wal -format json > full_rescue.ndjson
+nexusdb-scanner --dir /var/data/nexusdb merge 192 --include-wal -f json > full_rescue.ndjson
 
 # 7. Inspect the vpid map
 nexusdb-scanner --dir /var/data/nexusdb map
@@ -167,7 +167,7 @@ All PRs (PR1–PR5) are implemented. The scanner supports the full CLI surface:
 - **export** — key-order tree traversal (kv/json output)
 - **wal list** — enumerate WAL segments
 - **wal dump** — decode WAL segments byte-by-byte
-- **merge** — export with optional WAL replay
+- **merge** — export with optional WAL replay (scoped to the exported table; `--db/--table` override or catalog auto-resolve)
 - **map** — dump vpid → disk coordinate mapping
 - **lookup** — find a specific key in a tree
 - **range** — per-page key range scan

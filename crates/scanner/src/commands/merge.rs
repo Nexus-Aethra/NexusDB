@@ -16,7 +16,7 @@ use std::io::Write;
 
 use crate::cli::Globals;
 use crate::dir;
-use crate::error::Result;
+use crate::error::{Result, ScannerError};
 use crate::output::{self, JsonObject, OutputMode};
 use crate::pid::Locate;
 use crate::tree;
@@ -27,9 +27,16 @@ pub fn run<W: Write>(
     tree_root: u64,
     format: MergeFormat,
     include_wal: bool,
+    db_filter: Option<String>,
+    table_filter: Option<String>,
     mut out: W,
 ) -> Result<u8> {
     let layout = dir::inspect(&globals.dir)?;
+    if !include_wal && (db_filter.is_some() || table_filter.is_some()) {
+        return Err(ScannerError::InvalidFlags(
+            "merge: --db/--table only scope WAL replay and require --include-wal".into(),
+        ));
+    }
 
     // Phase 1: collect all key-value pairs from the page pool
     // ⭐ 审计 P2-新: 遍历全部 shard — vpid 空间 per-shard, 同一 root 在各
@@ -66,8 +73,20 @@ pub fn run<W: Write>(
     let mut wal_puts: u64 = 0;
     let mut wal_dels: u64 = 0;
     let mut wal_bad: u64 = 0;
+    let mut wal_skipped_other_table: u64 = 0;
 
     if include_wal {
+        // WAL segments are per-shard and shared by every table in the shard,
+        // and pkey bytes carry no table prefix. Replaying other tables' records
+        // would insert foreign keys, overwrite same-key rows, or delete them,
+        // so scope replay to the table that owns `tree_root`.
+        let (target_db, target_table) = resolve_wal_target(
+            &layout,
+            globals,
+            tree_root,
+            db_filter.as_deref(),
+            table_filter.as_deref(),
+        )?;
         // Collect all WAL segments (top-level + per-shard, 全部 shard)
         let mut segments = Vec::new();
         for seg in &layout.top_level_wal {
@@ -167,6 +186,14 @@ pub fn run<W: Write>(
                 {
                     continue;
                 }
+                let is_kv = matches!(
+                    rec.kind,
+                    wal::WalRecordKind::SegmentPut | wal::WalRecordKind::SegmentDelete
+                );
+                if is_kv && (rec.db != target_db || rec.table != target_table) {
+                    wal_skipped_other_table += 1;
+                    continue;
+                }
                 match rec.kind {
                     wal::WalRecordKind::SegmentPut => {
                         if let Some(val) = &rec.value {
@@ -210,8 +237,14 @@ pub fn run<W: Write>(
         OutputMode::Human => {
             writeln!(
                 &mut out,
-                "[MERGE-SUMMARY] page_pool: {} ok, {} bad; wal: {} puts, {} dels, {} bad; total rows: {}",
-                page_pool_ok, page_pool_bad, wal_puts, wal_dels, wal_bad, row_count
+                "[MERGE-SUMMARY] page_pool: {} ok, {} bad; wal: {} puts, {} dels, {} bad, {} other-table skipped; total rows: {}",
+                page_pool_ok,
+                page_pool_bad,
+                wal_puts,
+                wal_dels,
+                wal_bad,
+                wal_skipped_other_table,
+                row_count
             )
             .ok();
             if wal_bad > 0 {
@@ -231,6 +264,7 @@ pub fn run<W: Write>(
                 .field("wal_puts", wal_puts)
                 .field("wal_dels", wal_dels)
                 .field("wal_bad", wal_bad)
+                .field("wal_skipped_other_table", wal_skipped_other_table)
                 .field("rows", row_count);
             output::json_row(&mut out, &obj).ok();
         }
@@ -266,6 +300,120 @@ impl MergeFormat {
             "kv" | "KV" => Some(MergeFormat::Kv),
             "json" | "JSON" => Some(MergeFormat::Json),
             _ => None,
+        }
+    }
+}
+
+/// Resolve the (db, table) that owns `tree_root` so WAL replay can be scoped.
+///
+/// Explicit `--db`/`--table` wins (needed when the catalog is unreadable in a
+/// rescue), but a readable catalog must confirm it: replaying a table that does
+/// not own `tree_root` would mix another table's records, which is exactly what
+/// this scoping exists to prevent. Ambiguity or a miss is an error rather than
+/// a fallback.
+fn resolve_wal_target(
+    layout: &dir::DataDir,
+    globals: &Globals,
+    tree_root: u64,
+    db_filter: Option<&str>,
+    table_filter: Option<&str>,
+) -> Result<(String, String)> {
+    // Every (db, table, root) the catalog still describes, deduped across
+    // shards. A damaged catalog may yield nothing, which is why readability is
+    // tracked separately from an empty result.
+    let mut catalog: Vec<(String, String, u64)> = Vec::new();
+    let mut catalog_readable = true;
+    for shard in &layout.shards {
+        let Ok(locate) = Locate::open_with_override(shard, globals.block_file_id_override) else {
+            // A shard we cannot even open makes the catalog incomplete; one
+            // clean shard must not hide another shard's damage.
+            catalog_readable = false;
+            continue;
+        };
+        let (found, readable) = crate::commands::rescue::discover_tables_checked(shard, &locate);
+        catalog_readable &= readable;
+        for (db, table, root) in found {
+            if !catalog
+                .iter()
+                .any(|(d, t, r)| *d == db && *t == table && *r == root)
+            {
+                catalog.push((db, table, root));
+            }
+        }
+    }
+
+    if let (Some(db), Some(table)) = (db_filter, table_filter) {
+        let owners: Vec<&(String, String, u64)> = catalog
+            .iter()
+            .filter(|(_, _, root)| *root == tree_root)
+            .collect();
+        if owners.is_empty() {
+            // No owner to validate against. Replaying the caller's scope is
+            // the only option in a rescue, but staying silent could mix
+            // another table's WAL records if the root or table name was
+            // mistyped.
+            eprintln!(
+                "warning: merge: catalog lists no table with root vpid {tree_root}; \
+                 replaying WAL scoped to {db}.{table} as requested"
+            );
+        } else if !owners.iter().any(|(d, t, _)| d == db && t == table) {
+            // Reject only when a fully readable catalog names a different
+            // owner for this root. A damaged or partial catalog proves
+            // nothing, and rescue is exactly when the operator must be able
+            // to name the table by hand — but warn so a typo is not silent.
+            let names = owners
+                .iter()
+                .map(|(d, t, _)| format!("{d}.{t}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if catalog_readable {
+                return Err(ScannerError::InvalidFlags(format!(
+                    "merge: catalog does not map root vpid {tree_root} to {db}.{table} (found {names}); \
+                     pass the owning table or omit --db/--table"
+                )));
+            }
+            eprintln!(
+                "warning: merge: damaged catalog maps root vpid {tree_root} to {names}; \
+                 replaying WAL scoped to {db}.{table} as requested"
+            );
+        }
+        return Ok((db.to_string(), table.to_string()));
+    }
+    if db_filter.is_some() || table_filter.is_some() {
+        return Err(ScannerError::InvalidFlags(
+            "merge: pass both --db and --table (or neither) to scope WAL replay".into(),
+        ));
+    }
+
+    let matches: Vec<&(String, String, u64)> = catalog
+        .iter()
+        .filter(|(_, _, root)| *root == tree_root)
+        .collect();
+    match matches.len() {
+        1 => {
+            let (db, table, _) = matches[0];
+            if !catalog_readable {
+                eprintln!(
+                    "warning: merge: damaged catalog only partially maps root vpid {tree_root} \
+                     to {db}.{table}; replaying WAL scoped to it as requested"
+                );
+            }
+            Ok((db.clone(), table.clone()))
+        }
+        0 => Err(ScannerError::InvalidFlags(format!(
+            "merge: cannot resolve which table owns root vpid {tree_root} \
+             (catalog empty or unreadable); pass --db and --table to scope WAL replay"
+        ))),
+        _ => {
+            let names = matches
+                .iter()
+                .map(|(db, table, _)| format!("{db}.{table}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(ScannerError::InvalidFlags(format!(
+                "merge: root vpid {tree_root} matches multiple tables ({names}); \
+                 pass --db and --table to scope WAL replay"
+            )))
         }
     }
 }
