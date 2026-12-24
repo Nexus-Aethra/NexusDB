@@ -356,20 +356,26 @@ fn resolve_wal_target(
                 "warning: merge: catalog lists no table with root vpid {tree_root}; \
                  replaying WAL scoped to {db}.{table} as requested"
             );
-        } else if catalog_readable && !owners.iter().any(|(d, t, _)| d == db && t == table) {
+        } else if !owners.iter().any(|(d, t, _)| d == db && t == table) {
             // Reject only when a fully readable catalog names a different
             // owner for this root. A damaged or partial catalog proves
             // nothing, and rescue is exactly when the operator must be able
-            // to name the table by hand.
+            // to name the table by hand — but warn so a typo is not silent.
             let names = owners
                 .iter()
                 .map(|(d, t, _)| format!("{d}.{t}"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            return Err(ScannerError::InvalidFlags(format!(
-                "merge: catalog does not map root vpid {tree_root} to {db}.{table} (found {names}); \
-                 pass the owning table or omit --db/--table"
-            )));
+            if catalog_readable {
+                return Err(ScannerError::InvalidFlags(format!(
+                    "merge: catalog does not map root vpid {tree_root} to {db}.{table} (found {names}); \
+                     pass the owning table or omit --db/--table"
+                )));
+            }
+            eprintln!(
+                "warning: merge: damaged catalog maps root vpid {tree_root} to {names}; \
+                 replaying WAL scoped to {db}.{table} as requested"
+            );
         }
         return Ok((db.to_string(), table.to_string()));
     }

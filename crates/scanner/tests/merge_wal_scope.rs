@@ -202,6 +202,10 @@ fn merge_does_not_trust_catalog_when_one_shard_is_damaged() {
         code, 0,
         "one damaged shard must disable catalog trust: {stderr}"
     );
+    assert!(
+        stderr.contains("damaged catalog maps root vpid 2 to app.kv"),
+        "conflicting damaged-catalog mapping warning expected: {stderr}"
+    );
     assert!(summary_row(&stdout).is_object());
 }
 

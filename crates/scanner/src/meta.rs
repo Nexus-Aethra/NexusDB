@@ -33,16 +33,41 @@ pub struct DbEntry {
     pub page_size: u16,
 }
 
-/// Decode the `MetaPage` at vpid 0, preserving per-db page sizes.
-pub fn decode_meta_entries(page: &[u8]) -> Result<Vec<DbEntry>, MetaError> {
-    Ok(decode_meta_entries_checked(page)?.0)
+/// Result of decoding a catalog leaf while preserving entries recovered
+/// before a corrupt item.
+#[derive(Debug)]
+pub struct Decoded<T> {
+    pub entries: T,
+    /// Byte offset just past the last successfully decoded item.
+    pub end: usize,
+    /// `None` when every item decoded cleanly.
+    pub error: Option<String>,
 }
 
-/// Like [`decode_meta_entries`], and also returns the byte offset just past
-/// the last decoded item. Callers compare it with the page's `free_off` to
-/// detect a `key_count` that disagrees with the item area.
-pub fn decode_meta_entries_checked(page: &[u8]) -> Result<(Vec<DbEntry>, usize), MetaError> {
-    walk_db_entries(page, META_ITEM_AREA_START).map_err(|e| MetaError { reason: e })
+impl<T> Decoded<T> {
+    fn failed(entries: T, end: usize, reason: String) -> Self {
+        Self {
+            entries,
+            end,
+            error: Some(reason),
+        }
+    }
+}
+
+/// Decode the `MetaPage` at vpid 0, preserving per-db page sizes.
+pub fn decode_meta_entries(page: &[u8]) -> Result<Vec<DbEntry>, MetaError> {
+    let decoded = scan_meta_entries(page);
+    match decoded.error {
+        None => Ok(decoded.entries),
+        Some(reason) => Err(MetaError { reason }),
+    }
+}
+
+/// Decode the `MetaPage` at vpid 0 without discarding entries recovered before
+/// a corrupt item. Callers compare `end` with the page's `free_off` to detect
+/// a `key_count` that disagrees with the item area.
+pub fn scan_meta_entries(page: &[u8]) -> Decoded<Vec<DbEntry>> {
+    walk_db_entries(page, META_ITEM_AREA_START)
 }
 
 /// Compatibility root-only view of the MetaPage.
@@ -90,43 +115,67 @@ pub fn list_table_dir_leaf(page: &[u8]) -> Result<Vec<(String, u64)>, TableDirEr
 }
 
 pub fn list_table_dir_entries(page: &[u8]) -> Result<Vec<TableDirEntry>, TableDirError> {
-    list_table_dir_entries_checked(page).map(|(entries, _)| entries)
+    let decoded = scan_table_dir_entries(page);
+    match decoded.error {
+        None => Ok(decoded.entries),
+        Some(reason) => Err(TableDirError { reason }),
+    }
 }
 
-/// Like [`list_table_dir_entries`], and also returns the byte offset just past
-/// the last decoded item so callers can check it against the page's `free_off`.
-pub fn list_table_dir_entries_checked(
-    page: &[u8],
-) -> Result<(Vec<TableDirEntry>, usize), TableDirError> {
+/// Decode a table-directory leaf without discarding entries recovered before a
+/// corrupt item. Callers compare `end` with the page's `free_off`.
+pub fn scan_table_dir_entries(page: &[u8]) -> Decoded<Vec<TableDirEntry>> {
     // table_dir 页无 resolver 段, item 区从 PAGE_HEADER_SIZE 开始.
-    walk_meta_entries(page, PAGE_HEADER_SIZE).map_err(|e| TableDirError { reason: e })
+    walk_meta_entries(page, PAGE_HEADER_SIZE)
 }
 
 /// Walk a meta-like leaf (sentinel at item 0, then `(utf8 name, value)` pairs).
 /// TableDirectory values must be supported 16-byte entries.
-fn walk_meta_entries(
-    page: &[u8],
-    item_start: usize,
-) -> Result<(Vec<TableDirEntry>, usize), String> {
+fn walk_meta_entries(page: &[u8], item_start: usize) -> Decoded<Vec<TableDirEntry>> {
     let key_count = page::page_key_count(page) as usize;
+    let free_off = page::page_free_off(page) as usize;
     let mut out = Vec::new();
     let mut prev_key: Vec<u8> = Vec::new();
     let mut off = item_start;
-    for i in 0..key_count + 1 {
-        let (item, n) = page::decode_item(page, off, ItemKind::Leaf)
-            .map_err(|e| format!("decode_item[{i}]: {e:?}"))?;
-        let full_key = item
-            .full_key(&prev_key)
-            .map_err(|e| format!("corrupt item: {e}"))?;
+    // An empty TableDirectory is created as `leaf_new_sized`: key_count = 0,
+    // free_off = PAGE_HEADER_SIZE, no sentinel. A sentinel-only leaf (after
+    // deleting the last table) has free_off past the sentinel.
+    let total_items = if key_count == 0 && free_off == item_start {
+        0
+    } else {
+        key_count + 1
+    };
+    for i in 0..total_items {
+        let (item, n) = match page::decode_item(page, off, ItemKind::Leaf) {
+            Ok(v) => v,
+            Err(e) => {
+                return Decoded::failed(out, off, format!("decode_item[{i}]: {e:?}"));
+            }
+        };
+        let full_key = match item.full_key(&prev_key) {
+            Ok(k) => k,
+            Err(e) => return Decoded::failed(out, off, format!("corrupt item: {e}")),
+        };
         off += n;
         if i == 0 {
             if !full_key.is_empty() {
-                return Err("expected empty sentinel at item 0".into());
+                return Decoded::failed(out, off, "expected empty sentinel at item 0".into());
             }
         } else {
-            let (root_vpid, page_size, format) = decode_table_value(item.value, i)?;
-            let name = String::from_utf8(full_key.clone())
-                .map_err(|_| format!("non-utf8 name at item {i}: {full_key:?}"))?;
+            let (root_vpid, page_size, format) = match decode_table_value(item.value, i) {
+                Ok(v) => v,
+                Err(e) => return Decoded::failed(out, off, e),
+            };
+            let name = match String::from_utf8(full_key.clone()) {
+                Ok(name) => name,
+                Err(_) => {
+                    return Decoded::failed(
+                        out,
+                        off,
+                        format!("non-utf8 name at item {i}: {full_key:?}"),
+                    );
+                }
+            };
             out.push(TableDirEntry {
                 name,
                 root_vpid,
@@ -136,7 +185,11 @@ fn walk_meta_entries(
         }
         prev_key = full_key;
     }
-    Ok((out, off))
+    Decoded {
+        entries: out,
+        end: off,
+        error: None,
+    }
 }
 
 fn decode_table_value(value: &[u8], item_idx: usize) -> Result<(u64, u16, TableFormat), String> {
@@ -168,36 +221,51 @@ fn decode_table_value(value: &[u8], item_idx: usize) -> Result<(u64, u16, TableF
 }
 
 /// Walk a MetaPage leaf (sentinel at item 0, then db entries).
-fn walk_db_entries(page: &[u8], item_start: usize) -> Result<(Vec<DbEntry>, usize), String> {
+fn walk_db_entries(page: &[u8], item_start: usize) -> Decoded<Vec<DbEntry>> {
     let key_count = page::page_key_count(page) as usize;
     let mut out = Vec::new();
     let mut prev_key = Vec::new();
     let mut off = item_start;
     for i in 0..key_count + 1 {
-        let (item, n) = page::decode_item(page, off, ItemKind::Leaf)
-            .map_err(|e| format!("decode_item[{i}]: {e:?}"))?;
-        let full_key = item
-            .full_key(&prev_key)
-            .map_err(|e| format!("corrupt item: {e}"))?;
+        let (item, n) = match page::decode_item(page, off, ItemKind::Leaf) {
+            Ok(v) => v,
+            Err(e) => {
+                return Decoded::failed(out, off, format!("decode_item[{i}]: {e:?}"));
+            }
+        };
+        let full_key = match item.full_key(&prev_key) {
+            Ok(k) => k,
+            Err(e) => return Decoded::failed(out, off, format!("corrupt item: {e}")),
+        };
         off += n;
         if i == 0 {
             if !full_key.is_empty() {
-                return Err("expected empty sentinel at item 0".into());
+                return Decoded::failed(out, off, "expected empty sentinel at item 0".into());
             }
         } else {
             if item.value.len() != 16 {
-                return Err(format!(
-                    "db value at item {i} should be 16 bytes, got {}",
-                    item.value.len()
-                ));
+                return Decoded::failed(
+                    out,
+                    off,
+                    format!(
+                        "db value at item {i} should be 16 bytes, got {}",
+                        item.value.len()
+                    ),
+                );
             }
             let root_vpid = u64::from_le_bytes(item.value[0..8].try_into().expect("8B"));
             let page_size = u16::from_le_bytes(item.value[8..10].try_into().expect("2B"));
             if !page::SUPPORTED_PAGE_SIZES.contains(&(page_size as usize)) {
-                return Err(format!("unsupported db page size {page_size} at item {i}"));
+                return Decoded::failed(
+                    out,
+                    off,
+                    format!("unsupported db page size {page_size} at item {i}"),
+                );
             }
-            let name = String::from_utf8(full_key.clone())
-                .map_err(|_| format!("non-utf8 name at item {i}"))?;
+            let name = match String::from_utf8(full_key.clone()) {
+                Ok(name) => name,
+                Err(_) => return Decoded::failed(out, off, format!("non-utf8 name at item {i}")),
+            };
             out.push(DbEntry {
                 name,
                 root_vpid,
@@ -206,7 +274,11 @@ fn walk_db_entries(page: &[u8], item_start: usize) -> Result<(Vec<DbEntry>, usiz
         }
         prev_key = full_key;
     }
-    Ok((out, off))
+    Decoded {
+        entries: out,
+        end: off,
+        error: None,
+    }
 }
 
 #[derive(Debug, Clone)]

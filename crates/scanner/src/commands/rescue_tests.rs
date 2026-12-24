@@ -191,3 +191,132 @@ fn leaf_key_count_mismatch_marks_catalog_unreadable() {
     );
     assert!(tables.is_empty());
 }
+
+#[test]
+fn empty_table_dir_is_readable() {
+    let mut leaf = page::leaf_new().to_vec();
+    page::page_set_vpid(&mut leaf, 1);
+    page::page_set_checksum(&mut leaf);
+    let pages = vec![(0, meta_page(&[(b"app", 1)])), (1, leaf)];
+
+    let (_tmp, shard, locate) = shard_with_pages(&pages);
+    let (tables, readable) = discover_tables_checked(&shard, &locate);
+    assert!(
+        readable,
+        "engine empty TableDirectory (no sentinel) must be readable"
+    );
+    assert!(tables.is_empty());
+}
+
+#[test]
+fn no_sentinel_internal_right_page_is_readable() {
+    let mut left = page::internal_new();
+    page::page_set_vpid(&mut left, 2);
+    page::internal_insert(&mut left, b"m", 3).expect("insert m");
+    page::internal_insert(&mut left, b"t", 4).expect("insert t");
+    let mut right = page::internal_new();
+    page::internal_split(&mut left, &mut right).expect("split");
+    page::page_set_checksum(&mut right);
+
+    let pages = vec![
+        (0, meta_page(&[(b"app", 1)])),
+        (1, right.to_vec()),
+        (2, leaf_page(2, &[(b"alpha", 10)])),
+        (3, leaf_page(3, &[(b"bravo", 20)])),
+        (4, leaf_page(4, &[(b"charlie", 30)])),
+    ];
+    let (_tmp, shard, locate) = shard_with_pages(&pages);
+    let (tables, readable) = discover_tables_checked(&shard, &locate);
+    assert!(
+        readable,
+        "internal right page without a sentinel must be accepted"
+    );
+    assert!(tables.contains(&("app".into(), "charlie".into(), 30)));
+}
+
+#[test]
+fn damaged_meta_checksum_keeps_entries_but_marks_unreadable() {
+    let mut pages = healthy_pages();
+    let mut meta = pages[0].1.clone();
+    meta[12] ^= 0xFF;
+    pages[0].1 = meta;
+
+    let (_tmp, shard, locate) = shard_with_pages(&pages);
+    let (tables, readable) = discover_tables_checked(&shard, &locate);
+    assert!(
+        !readable,
+        "MetaPage checksum damage must mark the catalog unreadable"
+    );
+    assert!(tables.contains(&("app".into(), "alpha".into(), 10)));
+    assert!(tables.contains(&("app".into(), "bravo".into(), 20)));
+}
+
+#[test]
+fn damaged_table_dir_leaf_checksum_keeps_entries_but_marks_unreadable() {
+    let mut pages = vec![
+        (0, meta_page(&[(b"app", 1)])),
+        (1, leaf_page(1, &[(b"alpha", 10)])),
+    ];
+    pages[1].1[12] ^= 0xFF;
+
+    let (_tmp, shard, locate) = shard_with_pages(&pages);
+    let (tables, readable) = discover_tables_checked(&shard, &locate);
+    assert!(
+        !readable,
+        "leaf checksum damage must mark the catalog unreadable"
+    );
+    assert!(tables.contains(&("app".into(), "alpha".into(), 10)));
+}
+
+#[test]
+fn unreadable_table_dir_child_marks_catalog_unreadable() {
+    let pages = vec![
+        (0, meta_page(&[(b"app", 1)])),
+        (1, internal_page(2, &[(b"m", 100)])),
+        (2, leaf_page(2, &[(b"alpha", 10)])),
+    ];
+
+    let (_tmp, shard, locate) = shard_with_pages(&pages);
+    let (tables, readable) = discover_tables_checked(&shard, &locate);
+    assert!(
+        !readable,
+        "an unreadable directory child must mark the catalog unreadable"
+    );
+    assert!(tables.contains(&("app".into(), "alpha".into(), 10)));
+}
+
+#[test]
+fn corrupt_later_leaf_item_keeps_recovered_entries() {
+    let mut leaf = leaf_page(1, &[(b"alpha", 10), (b"bravo", 20)]);
+    // Locate item 2 (second real entry) and make its shared prefix longer
+    // than the previous key.
+    let mut off = page::PAGE_HEADER_SIZE;
+    let mut prev: Vec<u8> = Vec::new();
+    let mut target = 0usize;
+    let mut prev_len = 0usize;
+    for i in 0..3 {
+        let (item, n) = page::decode_item(&leaf, off, page::ItemKind::Leaf).expect("item");
+        let full = item.full_key(&prev).expect("key");
+        if i == 2 {
+            target = off;
+            prev_len = prev.len();
+        }
+        prev = full;
+        off += n;
+    }
+    leaf[target..target + 2].copy_from_slice(&((prev_len + 1) as u16).to_le_bytes());
+    page::page_set_checksum(&mut leaf);
+
+    let pages = vec![(0, meta_page(&[(b"app", 1)])), (1, leaf)];
+    let (_tmp, shard, locate) = shard_with_pages(&pages);
+    let (tables, readable) = discover_tables_checked(&shard, &locate);
+    assert!(
+        !readable,
+        "corrupt leaf item must mark the catalog unreadable"
+    );
+    assert!(
+        tables.contains(&("app".into(), "alpha".into(), 10)),
+        "entries before the corrupt item must be recovered: {tables:?}"
+    );
+    assert!(!tables.iter().any(|(_, t, _)| t == "bravo"));
+}

@@ -281,14 +281,11 @@ pub(crate) fn discover_tables_checked(
         && meta_report.vpid_matches
         && meta_report.free_off_in_range
         && page::page_validate_checksum(&meta_buf).is_ok();
-    let (dbs, meta_end) = match crate::meta::decode_meta_entries_checked(&meta_buf) {
-        Ok(v) => v,
-        Err(_) => return (out, false),
-    };
-    if meta_end != meta_report.free_off as usize {
+    let dbs = crate::meta::scan_meta_entries(&meta_buf);
+    if dbs.error.is_some() || dbs.end != meta_report.free_off as usize {
         readable = false;
     }
-    for db_entry in &dbs {
+    for db_entry in &dbs.entries {
         let (entries, complete) = scan_table_dir(shard, locate, db_entry.root_vpid);
         if !complete {
             readable = false;
@@ -343,15 +340,13 @@ fn scan_table_dir(
             continue;
         }
         match report.page_type {
-            PageType::Leaf => match crate::meta::list_table_dir_entries_checked(&buf) {
-                Ok((found, end)) => {
-                    if end != report.free_off as usize {
-                        complete = false;
-                    }
-                    entries.extend(found.into_iter().map(|e| (e.name, e.root_vpid)));
+            PageType::Leaf => {
+                let decoded = crate::meta::scan_table_dir_entries(&buf);
+                if decoded.error.is_some() || decoded.end != report.free_off as usize {
+                    complete = false;
                 }
-                Err(_) => complete = false,
-            },
+                entries.extend(decoded.entries.into_iter().map(|e| (e.name, e.root_vpid)));
+            }
             PageType::Internal => {
                 let (children, ok) =
                     decode_internal_children(&buf, report.key_count, report.free_off as usize);
