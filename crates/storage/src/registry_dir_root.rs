@@ -63,12 +63,22 @@ impl DbRegistry {
             .open_db(db)?
             .table_dir_mut()
             .update_table(pager, table, root_vpid)
-            .await?;
-        if !updated {
-            return Err(RegistryError::TableNotFound(
-                db.to_string(),
-                table.to_string(),
-            ));
+            .await;
+        match updated {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(RegistryError::TableNotFound(
+                    db.to_string(),
+                    table.to_string(),
+                ));
+            }
+            Err(e) => {
+                // The directory page may already be written before the batch
+                // failed, so keep in-process reads on the new root instead of
+                // the stale pre-split one.
+                self.open_db(db)?.update_table_root(table, root_vpid);
+                return Err(e.into());
+            }
         }
         // The directory entry now points at the new root, so mirror it in the
         // live cache first: a failed MetaPage write below must not leave the
@@ -125,11 +135,16 @@ impl DbRegistry {
             .create_table_segment(pager, table, page_size)
             .await?;
         if let Err(err) = self.persist_table_dir_root(pager, db).await {
-            // Compensate the half-created table. A failed compensation is
-            // surfaced instead: the catalog is then inconsistent and callers
-            // must not treat the create as merely "not durable".
-            self.rollback_table_create(pager, db, table).await?;
-            return Err(err);
+            return match self.rollback_table_create(pager, db, table).await {
+                // A failed compensation is surfaced alongside the original
+                // error: the catalog is then inconsistent and callers must not
+                // treat the create as merely "not durable".
+                Ok(()) => Err(err),
+                Err(rollback) => Err(RegistryError::TableOp(format!(
+                    "create {db}.{table} could not persist the directory root ({err}); \
+                     compensating drop also failed ({rollback}); the catalog is inconsistent"
+                ))),
+            };
         }
         Ok(root)
     }
@@ -150,8 +165,13 @@ impl DbRegistry {
             .create_table_vector(pager, table, page_size, index_type)
             .await?;
         if let Err(err) = self.persist_table_dir_root(pager, db).await {
-            self.rollback_table_create(pager, db, table).await?;
-            return Err(err);
+            return match self.rollback_table_create(pager, db, table).await {
+                Ok(()) => Err(err),
+                Err(rollback) => Err(RegistryError::TableOp(format!(
+                    "create {db}.{table} could not persist the directory root ({err}); \
+                     compensating drop also failed ({rollback}); the catalog is inconsistent"
+                ))),
+            };
         }
         Ok(root)
     }

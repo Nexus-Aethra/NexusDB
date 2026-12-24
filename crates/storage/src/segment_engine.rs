@@ -425,7 +425,16 @@ impl StorageEngine {
         if let Some(nr) = new_root {
             registry
                 .persist_table_root(pager, &rec.db, &rec.table, nr)
-                .await?;
+                .await
+                .map_err(|e| {
+                    // Replay classifies `TableNotFound` as a stale record and
+                    // advances the checkpoint, which would silently drop an
+                    // applied write. A root write-back failure is not stale.
+                    RegistryError::TableOp(format!(
+                        "WAL replay: persist table root for {}.{} failed: {e}",
+                        rec.db, rec.table
+                    ))
+                })?;
         }
         Ok(())
     }

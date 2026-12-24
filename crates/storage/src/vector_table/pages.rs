@@ -162,6 +162,11 @@ pub(crate) async fn load_meta_blob(
 }
 
 /// Persist a metadata blob inline when it fits, otherwise in a COW chain.
+///
+/// Chain pages are fresh `pager.create` vpids referenced only from the root
+/// page. Recovery rebuilds their mappings from the page headers (vector page
+/// types are scanned), so a crash between "chain page reached disk" and
+/// "page.mate flushed" stays recoverable.
 pub(crate) async fn write_meta_blob(
     pager: &mut Pager,
     root_vpid: u64,

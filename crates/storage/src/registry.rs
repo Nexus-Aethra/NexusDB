@@ -69,6 +69,11 @@ pub enum RegistryError {
     /// ⭐ Q4 (SQL 索引): schema / row 编解码错误 (类型不符/截断/无 schema).
     #[error("schema error: {0}")]
     Schema(String),
+    /// A staged transaction's TxnCommit record is already durable, but
+    /// publishing its segment/index changes failed. Recovery replays the whole
+    /// transaction, so callers must not treat this as an aborted commit.
+    #[error("transaction {txn_id} committed but publish failed (replay will apply it): {detail}")]
+    TxnCommittedButPublishFailed { txn_id: u64, detail: String },
 }
 
 impl From<page::PageError> for RegistryError {
@@ -484,6 +489,26 @@ impl DbRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Replay treats only a missing db/table as a stale record and advances the
+    /// checkpoint past it. A transaction whose TxnCommit record is already
+    /// durable must never be classified that way, or replay would silently drop
+    /// a committed transaction.
+    #[test]
+    fn txn_committed_but_publish_failed_is_not_a_stale_record() {
+        let e = RegistryError::TxnCommittedButPublishFailed {
+            txn_id: 7,
+            detail: "pager write failed".into(),
+        };
+        assert!(
+            !matches!(
+                e,
+                RegistryError::DbNotFound(_) | RegistryError::TableNotFound(..)
+            ),
+            "a committed-but-unpublished txn must not be treated as stale"
+        );
+        assert!(e.to_string().contains("committed but publish failed"));
+    }
 
     #[test]
     fn registry_error_display_format() {

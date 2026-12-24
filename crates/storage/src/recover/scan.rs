@@ -142,7 +142,13 @@ fn scan_block_file_summary(
                 continue;
             }
             let page_type_byte = buf[4];
-            if !(1..=5).contains(&page_type_byte) {
+            // 1..=5 are the btree/meta/overflow pages; 6..=8 are the vector
+            // root / metadata-chain / extent pages. Chain pages are allocated
+            // by `pager.create` and referenced only from a root page, so a
+            // crash between "chain page reached disk" and "page.mate flushed"
+            // would leave that reference dangling unless recovery can rebuild
+            // the vpid mapping from the page header itself.
+            if !(1..=8).contains(&page_type_byte) {
                 unit_idx += 1;
                 continue;
             }

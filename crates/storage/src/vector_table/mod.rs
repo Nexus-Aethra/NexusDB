@@ -15,7 +15,7 @@ mod extent_page;
 mod ivf;
 mod load;
 mod meta;
-mod pages;
+pub(crate) mod pages;
 mod persist;
 mod record;
 mod snapshot;
