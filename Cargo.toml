@@ -24,6 +24,12 @@ edition = "2024"
 name = "nexusdb"
 path = "src/lib.rs"
 
+[features]
+default = ["ple-import"]
+# Enables the PLE GGUF/safetensors importers (serde_json). Disable for a
+# runtime-only build that only mmaps/reads existing .ple images.
+ple-import = ["ple/import"]
+
 [dependencies]
 config = { path = "crates/config" }
 nlog = { path = "crates/logging" }
@@ -31,6 +37,7 @@ storage = { path = "crates/storage" }
 shard_manager = { path = "crates/shard_manager" }
 network = { path = "crates/network" }
 nexusdb-orm-derive = { path = "crates/orm_derive" }
+ple = { path = "crates/ple", default-features = false }
 pollster = "0.4"
 libc = "0.2"
 thiserror = "2"

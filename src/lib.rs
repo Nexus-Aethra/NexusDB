@@ -9,9 +9,21 @@ use std::sync::Arc;
 use shard_manager::{ShardError, ShardManager, ShardManagerOptions};
 
 pub mod orm;
+pub mod page_space;
 pub mod sql;
 mod table;
 pub mod vector;
+
+mod ple_support;
+pub use ple;
+pub use ple::{PleBuilder, PleError, PleHeader, PleImage, QuantId, RowLayout, Scalar};
+pub use ple::OpenOptions as PleOpenOptions;
+pub use ple_support::{PleStats, PleTable};
+pub use page_space::{
+    BatchOp, CheckpointInfo, ClassStats, CommitToken, DropReport, Durability, EpochGuard,
+    NamespaceUsage, PageClass, PageError, PageId, PageLease, PageLeaseMode, PageSpace,
+    PageSpaceStats, PageStore, PageStoreOptions, PageStoreStats, Quota, SavepointId, StoreMetrics,
+};
 
 pub type EmbeddedResult<T> = Result<T, EmbeddedError>;
 
