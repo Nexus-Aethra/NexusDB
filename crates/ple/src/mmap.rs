@@ -3,6 +3,7 @@
 use crate::error::PleError;
 use crate::image::OpenOptions;
 
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) struct MemMap {
     ptr: *mut u8,
     len: usize,

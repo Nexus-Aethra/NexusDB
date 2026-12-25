@@ -10,6 +10,8 @@ pub mod crc;
 mod error;
 pub mod header;
 pub mod image;
+#[cfg(feature = "import")]
+pub mod import;
 pub mod layout;
 mod mmap;
 
