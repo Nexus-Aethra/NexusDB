@@ -19,6 +19,17 @@ pub struct PackSpec {
     pub vocab: Option<u32>,
 }
 
+/// Specification for packing one explicitly named tensor into a `.ple` image.
+/// `layers` is optional and, when provided, must be `1` (the single tensor
+/// becomes layer 0; e.g. Qwen4 `per_layer_token_embd.weight`).
+#[derive(Clone, Debug, Default)]
+pub struct TensorPackSpec {
+    pub layers: Option<u16>,
+    pub dim: Option<u32>,
+    pub rows: Option<u32>,
+    pub vocab: Option<u32>,
+}
+
 #[derive(Clone, Debug)]
 pub struct PackSummary {
     pub header: PleHeader,
@@ -45,6 +56,70 @@ pub fn pack(input: &Path, output: &Path, spec: &PackSpec) -> Result<PackSummary,
     }
     let source = parse_source(input)?;
     let names = resolve_layer_names(&source, spec)?;
+    pack_from_source(
+        input,
+        output,
+        &source,
+        names,
+        spec.layers,
+        spec.dim,
+        spec.rows,
+        spec.vocab,
+    )
+}
+
+/// Pack one explicitly named tensor into a single-layer `.ple` v1 image.
+///
+/// This supports e.g. the Qwen4 PLE single tensor `per_layer_token_embd.weight`
+/// without requiring a `blk.{layer}...` pattern. The v1 header always gets
+/// `layers = 1`, so the tensor occupies layer 0 of each token row; existing
+/// multi-layer `pack` behavior and the on-disk format are unchanged.
+pub fn pack_tensor(
+    input: &Path,
+    output: &Path,
+    tensor_name: &str,
+    spec: &TensorPackSpec,
+) -> Result<PackSummary, PleError> {
+    if tensor_name.is_empty() {
+        return Err(PleError::Import("tensor name must not be empty".into()));
+    }
+    if let Some(layers) = spec.layers
+        && layers != 1
+    {
+        return Err(PleError::Import(format!(
+            "single-tensor packing requires layers=1 (got {layers})"
+        )));
+    }
+    let source = parse_source(input)?;
+    if source.find(tensor_name).is_none() {
+        return Err(PleError::Import(format!(
+            "tensor {tensor_name} not found in {}",
+            input.display()
+        )));
+    }
+    pack_from_source(
+        input,
+        output,
+        &source,
+        vec![tensor_name.to_string()],
+        Some(1),
+        spec.dim,
+        spec.rows,
+        spec.vocab,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_from_source(
+    input: &Path,
+    output: &Path,
+    source: &SourceFile,
+    names: Vec<String>,
+    layers_override: Option<u16>,
+    dim_override: Option<u32>,
+    rows_override: Option<u32>,
+    vocab_override: Option<u32>,
+) -> Result<PackSummary, PleError> {
     let mut selected = Vec::with_capacity(names.len());
     for (layer, name) in names.iter().enumerate() {
         let info = source
@@ -112,21 +187,21 @@ pub fn pack(input: &Path, output: &Path, spec: &PackSpec) -> Result<PackSummary,
     let dim = first.dim;
     let layer_bytes = first.layer_bytes;
     let layout = first.layout;
-    if let Some(expected_dim) = spec.dim
+    if let Some(expected_dim) = dim_override
         && expected_dim != dim
     {
         return Err(PleError::Import(format!(
             "configured dim {expected_dim} does not match tensor dim {dim}"
         )));
     }
-    if let Some(expected_rows) = spec.rows
+    if let Some(expected_rows) = rows_override
         && expected_rows != rows
     {
         return Err(PleError::Import(format!(
             "configured rows {expected_rows} does not match tensor rows {rows}"
         )));
     }
-    if let Some(expected_layers) = spec.layers
+    if let Some(expected_layers) = layers_override
         && usize::from(expected_layers) != selected.len()
     {
         return Err(PleError::Import(format!(
@@ -137,7 +212,7 @@ pub fn pack(input: &Path, output: &Path, spec: &PackSpec) -> Result<PackSummary,
 
     let layers =
         u16::try_from(selected.len()).map_err(|_| PleError::Import("too many layers".into()))?;
-    let vocab = spec.vocab.unwrap_or(rows);
+    let vocab = vocab_override.unwrap_or(rows);
     let header = PleHeader::new(layout, layers, rows)?.with_vocab(vocab);
     let mut builder = PleBuilder::create(output, header)?;
     let mut file = File::open(input)?;
