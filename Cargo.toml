@@ -6,6 +6,7 @@ members = [
     "crates/page",
     "crates/compute",
     "crates/storage",
+    "crates/ple",
     "crates/shard_manager",
     "crates/network",
     "crates/config",
