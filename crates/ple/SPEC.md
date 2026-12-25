@@ -116,6 +116,29 @@ raise `SIGBUS` on access. Writers must create a temporary file and atomically
 `rename` it over the target path (new inode), or `unlink` old files. Existing
 mappings keep reading the old inode safely until they are dropped.
 
+## Importing (`import` feature, enabled by default)
+
+The `import` module and the `ple_tool` binary read safetensors and GGUF
+model files without decoding tensor values. Safetensors dtypes map to `Dense`
+(`F16`, `BF16`, `F32`, `F8_E4M3`, `I8`); GGUF types map to `Dense`
+(`F32`/`F16`/`BF16`/`I8`) or `Blocked` (the ggml `Q*`/`IQ*`/`TQ*` block
+types listed above). Other tensor types are reported by `ple_tool inspect` but
+cannot be selected for packing.
+
+Format version 1 requires every PLE layer of one `.ple` file to share one
+`RowLayout` (same dtype/quant, `dim`, `rows`, `layer_bytes`). Mixed per-layer
+layouts are rejected by the packer; they would need a future format version.
+
+```sh
+ple_tool inspect model.gguf --filter blk.
+ple_tool pack --in model.gguf --out model.ple \
+  --pattern 'blk.{layer}.ple.weight' [--layers N] [--dim N] [--rows N] [--vocab N]
+```
+
+`--layers` requires the tensor for layer `N` to be absent, so a partial layer
+subset is rejected. `--dim`/`--rows`/`--vocab` are validation overrides: any
+mismatch with file metadata is an error, never a silent coercion.
+
 ## Streaming writer
 
 `PleBuilder` writes the 4096-byte placeholder first, streams token rows (and

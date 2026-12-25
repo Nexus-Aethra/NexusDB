@@ -27,13 +27,32 @@ impl PleBuilder {
     pub fn create(path: impl AsRef<Path>, header: PleHeader) -> Result<Self, PleError> {
         header.validate()?;
         let final_path = path.as_ref().to_path_buf();
-        let tmp_path = tmp_path_for(&final_path)?;
-        let mut file = FsOpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp_path)?;
-        file.write_all(&[0u8; DATA_OFFSET])?;
+        let mut created: Option<(PathBuf, File)> = None;
+        for _ in 0..64 {
+            let candidate = tmp_path_for(&final_path)?;
+            match FsOpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let Some((tmp_path, mut file)) = created else {
+            return Err(PleError::InvalidLayout(
+                "could not create a unique temporary file".into(),
+            ));
+        };
+        if let Err(e) = file.write_all(&[0u8; DATA_OFFSET]) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
         let writer = BufWriter::with_capacity(1 << 20, file);
         Ok(Self {
             final_path,
@@ -104,8 +123,8 @@ impl PleBuilder {
         file.sync_all()?;
         drop(file);
         std::fs::rename(&self.tmp_path, &self.final_path)?;
-        sync_parent_dir(&self.final_path);
         self.finished = true;
+        sync_parent_dir(&self.final_path)?;
         Ok(header)
     }
 }
@@ -131,15 +150,20 @@ fn tmp_path_for(final_path: &Path) -> Result<PathBuf, PleError> {
 }
 
 #[cfg(unix)]
-fn sync_parent_dir(path: &Path) {
+fn sync_parent_dir(path: &Path) -> Result<(), PleError> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    if let Ok(dir) = File::open(parent) {
-        let _ = dir.sync_all();
+    let dir = File::open(parent)?;
+    match dir.sync_all() {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
+        Err(e) => Err(e.into()),
     }
 }
 
 #[cfg(not(unix))]
-fn sync_parent_dir(_path: &Path) {}
+fn sync_parent_dir(_path: &Path) -> Result<(), PleError> {
+    Ok(())
+}

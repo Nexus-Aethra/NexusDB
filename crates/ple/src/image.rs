@@ -59,6 +59,10 @@ pub struct PleImage {
 
 impl PleImage {
     /// Open and validate a `.ple` file, then map it read-only.
+    ///
+    /// Files must be replaced with an atomic rename (new inode) or unlinked,
+    /// never truncated in place: truncating a mapped file can raise SIGBUS on
+    /// access. Existing mappings keep reading the old inode after a rename.
     pub fn open(path: impl AsRef<Path>, opts: OpenOptions) -> Result<Self, PleError> {
         let path = path.as_ref();
         let mut file = File::open(path)?;
@@ -141,6 +145,16 @@ impl PleImage {
     #[inline(always)]
     pub fn layout(&self) -> RowLayout {
         self.header.layout
+    }
+
+    #[inline(always)]
+    pub fn vocab(&self) -> u32 {
+        self.header.vocab
+    }
+
+    #[inline(always)]
+    pub fn generation(&self) -> u64 {
+        self.header.generation
     }
 
     #[inline(always)]

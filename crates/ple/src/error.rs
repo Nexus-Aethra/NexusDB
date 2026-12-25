@@ -17,6 +17,8 @@ pub enum PleError {
     UnsupportedQuant(u16),
     #[error("unsupported platform")]
     UnsupportedPlatform,
+    #[error("import error: {0}")]
+    Import(String),
     #[error("token id {0} out of range (rows={1})")]
     TokenOutOfRange(u32, u32),
     #[error("layer {0} out of range (layers={1})")]

@@ -92,11 +92,11 @@ impl PleHeader {
     }
 
     pub fn payload_len(&self) -> u32 {
-        u32::from(self.layers) * self.layer_bytes
+        u32::from(self.layers).saturating_mul(self.layer_bytes)
     }
 
     pub fn padding_len(&self) -> u32 {
-        self.stride - self.payload_len()
+        self.stride.saturating_sub(self.payload_len())
     }
 
     pub fn expected_file_len(&self) -> Result<u64, PleError> {
@@ -137,6 +137,11 @@ impl PleHeader {
     }
 
     pub fn encode(&self) -> [u8; HEADER_SIZE] {
+        debug_assert!(
+            self.validate().is_ok(),
+            "encoding an invalid PleHeader: {:?}",
+            self.validate()
+        );
         let mut buf = [0u8; HEADER_SIZE];
         buf[0..4].copy_from_slice(&MAGIC);
         buf[4..6].copy_from_slice(&VERSION.to_le_bytes());

@@ -84,6 +84,17 @@ fn bounds_and_unchecked_access() {
         Err(PleError::TokenOutOfRange(5, 5))
     ));
 
+    let base = img.token(0).unwrap().as_ptr() as usize;
+    assert_eq!(
+        img.token(1).unwrap().as_ptr() as usize - base,
+        256,
+        "token slices must be zero-copy views at stride offsets"
+    );
+    assert_eq!(
+        img.layer(0, 1).unwrap().as_ptr() as usize - base,
+        72,
+        "layer slices must point inside the mapped token row"
+    );
     let safe = img.layer(2, 1).unwrap();
     let unchecked = unsafe { img.layer_unchecked(2, 1) };
     assert_eq!(safe, unchecked);
@@ -286,4 +297,61 @@ fn warmup_and_lock_status() {
     .unwrap();
     assert!(img.warmup() > 0);
     assert!(!img.is_locked());
+}
+
+#[test]
+fn data_crc_covers_token_tail_padding() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("model.ple");
+    build_blocked(&path, 4, 3, 128);
+    let img = PleImage::open(&path, OpenOptions::default()).unwrap();
+    img.verify_data_crc().unwrap();
+    let pad_offset = DATA_OFFSET as u64 + 216;
+    let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    f.write_all_at(&[0x7F], pad_offset).unwrap();
+    f.sync_all().unwrap();
+    assert!(matches!(
+        img.verify_data_crc(),
+        Err(PleError::DataCrcMismatch { .. })
+    ));
+}
+
+#[test]
+fn open_with_lock_option_is_best_effort() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("model.ple");
+    build_blocked(&path, 2, 3, 128);
+    let img = PleImage::open(
+        &path,
+        OpenOptions {
+            populate: true,
+            hugepages: false,
+            lock: true,
+        },
+    )
+    .unwrap();
+    let _ = img.is_locked();
+    assert_eq!(img.token(0).unwrap().len(), 216);
+}
+
+#[test]
+fn builder_rejects_invalid_header_and_extra_rows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("invalid.ple");
+    let mut bad = PleHeader::new(RowLayout::blocked(QuantId::Iq4Nl, 128), 3, 2).unwrap();
+    bad.stride += 64;
+    assert!(matches!(
+        PleBuilder::create(&path, bad),
+        Err(PleError::InvalidLayout(_))
+    ));
+    assert!(!path.exists());
+
+    let header = PleHeader::new(RowLayout::blocked(QuantId::Iq4Nl, 128), 3, 1).unwrap();
+    let mut builder = PleBuilder::create(&path, header).unwrap();
+    builder.write_row(&[1u8; 216]).unwrap();
+    assert!(matches!(
+        builder.write_row(&[2u8; 216]),
+        Err(PleError::RowCountExceeded { expected: 1 })
+    ));
+    builder.finish().unwrap();
 }
