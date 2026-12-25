@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 
-use ple::import::{PackSpec, SourceFormat, TensorDtype, pack, parse_source};
+use ple::import::{PackSpec, SourceFormat, TensorDtype, TensorPackSpec, pack, pack_tensor, parse_source};
 use ple::{OpenOptions, PleImage, QuantId, RowLayout};
 
 fn write_safetensors(path: &Path, tensors: &[(&str, &str, Vec<u64>, Vec<u8>)]) {
@@ -564,4 +564,268 @@ fn cli_inspect_and_pack() {
 
     let bad = Command::new(bin).args(["nope"]).output().unwrap();
     assert!(!bad.status.success());
+}
+
+#[test]
+fn single_tensor_qwen4_style_pack_safetensors_and_gguf() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Safetensors: single tensor named per_layer_token_embd.weight, BF16 [rows, 128].
+    let st_model = tmp.path().join("single.safetensors");
+    let st_out = tmp.path().join("single-st.ple");
+    let rows = 6usize;
+    let dim = 128usize;
+    let layer_bytes = dim * 2;
+    let mut data = Vec::new();
+    for row in 0..rows {
+        data.extend_from_slice(&layer_pattern(0, row, layer_bytes));
+    }
+    write_safetensors(
+        &st_model,
+        &[(
+            "per_layer_token_embd.weight",
+            "BF16",
+            vec![rows as u64, dim as u64],
+            data,
+        )],
+    );
+    let spec = TensorPackSpec {
+        layers: Some(1),
+        dim: Some(128),
+        rows: Some(6),
+        vocab: Some(1234),
+    };
+    let summary = pack_tensor(
+        &st_model,
+        &st_out,
+        "per_layer_token_embd.weight",
+        &spec,
+    )
+    .unwrap();
+    assert_eq!(summary.tensor_names, vec!["per_layer_token_embd.weight"]);
+    assert_eq!(summary.source_format, SourceFormat::Safetensors);
+    assert_eq!(summary.header.layers, 1);
+    assert_eq!(summary.header.rows, rows as u32);
+    assert_eq!(summary.header.dim(), 128);
+    assert_eq!(summary.header.layer_bytes, 256);
+    assert_eq!(summary.header.stride, 256);
+    assert_eq!(summary.header.vocab, 1234);
+    assert_eq!(
+        summary.file_len,
+        4096 + rows as u64 * 256,
+        "single-layer dense stride"
+    );
+    let img = PleImage::open(&st_out, OpenOptions::default()).unwrap();
+    assert_eq!(img.layers(), 1);
+    assert_eq!(img.rows(), rows as u32);
+    assert_eq!(img.stride(), 256);
+    for row in 0..rows {
+        let expected = layer_pattern(0, row, layer_bytes);
+        assert_eq!(img.token(row as u32).unwrap(), expected.as_slice());
+        assert_eq!(img.layer(row as u32, 0).unwrap(), expected.as_slice());
+        assert!(img.layer(row as u32, 1).is_err());
+    }
+    img.verify_data_crc().unwrap();
+
+    // GGUF: Qwen4-shaped single tensor name with IQ4_NL (32 elems / 18 bytes).
+    let gguf_model = tmp.path().join("qwen4-like.gguf");
+    let gguf_out = tmp.path().join("qwen4-like.ple");
+    let rows = 8usize;
+    let dim = 128usize;
+    let layer_bytes = 72usize; // (128/32)*18
+    let mut data = Vec::new();
+    for row in 0..rows {
+        data.extend_from_slice(&layer_pattern(0, row, layer_bytes));
+    }
+    write_gguf(
+        &gguf_model,
+        &[GgufTensor {
+            name: "per_layer_token_embd.weight".to_string(),
+            dims: vec![dim as u64, rows as u64],
+            type_code: 20, // IQ4_NL
+            data,
+        }],
+        32,
+    );
+    let source = parse_source(&gguf_model).unwrap();
+    let info = source.find("per_layer_token_embd.weight").unwrap();
+    assert_eq!(info.layout, Some(RowLayout::blocked(QuantId::Iq4Nl, 128)));
+    let gguf_spec = TensorPackSpec::default();
+    let summary = pack_tensor(
+        &gguf_model,
+        &gguf_out,
+        "per_layer_token_embd.weight",
+        &gguf_spec,
+    )
+    .unwrap();
+    assert_eq!(summary.header.layers, 1);
+    assert_eq!(summary.header.rows, rows as u32);
+    assert_eq!(summary.header.dim(), 128);
+    assert_eq!(summary.header.layer_bytes, 72);
+    assert_eq!(summary.header.stride, 128); // align64(1*72)
+    assert_eq!(summary.header.padding_len(), 56);
+    assert_eq!(summary.file_len, 4096 + rows as u64 * 128);
+    let img = PleImage::open(&gguf_out, OpenOptions::default()).unwrap();
+    for row in 0..rows {
+        let expected = layer_pattern(0, row, layer_bytes);
+        assert_eq!(img.token(row as u32).unwrap(), expected.as_slice());
+        assert_eq!(img.layer(row as u32, 0).unwrap(), expected.as_slice());
+        assert!(img.layer(row as u32, 1).is_err());
+    }
+    img.verify_data_crc().unwrap();
+
+    // Failures never clobber an existing output and leave no temp files.
+    let before = std::fs::read(&gguf_out).unwrap();
+    let bad_spec = TensorPackSpec {
+        layers: Some(2),
+        ..TensorPackSpec::default()
+    };
+    let err = pack_tensor(
+        &gguf_model,
+        &gguf_out,
+        "per_layer_token_embd.weight",
+        &bad_spec,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("layers=1"), "unexpected: {err}");
+    let missing = pack_tensor(
+        &gguf_model,
+        &gguf_out,
+        "missing.weight",
+        &TensorPackSpec::default(),
+    )
+    .unwrap_err();
+    assert!(missing.to_string().contains("not found"));
+    let wrong_dim = TensorPackSpec {
+        dim: Some(256),
+        ..TensorPackSpec::default()
+    };
+    assert!(
+        pack_tensor(
+            &gguf_model,
+            &gguf_out,
+            "per_layer_token_embd.weight",
+            &wrong_dim
+        )
+        .is_err()
+    );
+    assert_eq!(std::fs::read(&gguf_out).unwrap(), before);
+    for entry in std::fs::read_dir(tmp.path()).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.ends_with(".tmp"),
+            "leftover temp file after failed/atomic pack: {name}"
+        );
+    }
+}
+
+#[test]
+fn cli_pack_single_tensor_flag() {
+    let tmp = tempfile::tempdir().unwrap();
+    let model = tmp.path().join("cli-single.gguf");
+    let out = tmp.path().join("cli-single.ple");
+    let rows = 3usize;
+    let dim = 128usize;
+    let layer_bytes = 72usize;
+    let mut data = Vec::new();
+    for row in 0..rows {
+        data.extend_from_slice(&layer_pattern(0, row, layer_bytes));
+    }
+    write_gguf(
+        &model,
+        &[GgufTensor {
+            name: "per_layer_token_embd.weight".to_string(),
+            dims: vec![dim as u64, rows as u64],
+            type_code: 20,
+            data,
+        }],
+        32,
+    );
+    let bin = env!("CARGO_BIN_EXE_ple_tool");
+    let output = Command::new(bin)
+        .args([
+            "pack",
+            "--in",
+            model.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--tensor",
+            "per_layer_token_embd.weight",
+            "--vocab",
+            "4321",
+            "--layers",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("layers: 1"), "stdout: {stdout}");
+    assert!(stdout.contains("per_layer_token_embd.weight"));
+    let img = PleImage::open(&out, OpenOptions::default()).unwrap();
+    assert_eq!(img.layers(), 1);
+    assert_eq!(img.rows(), rows as u32);
+    assert_eq!(img.vocab(), 4321);
+    assert_eq!(img.layer(rows as u32 - 1, 0).unwrap(), layer_pattern(0, rows - 1, layer_bytes).as_slice());
+    img.verify_data_crc().unwrap();
+
+    // --pattern and --tensor are mutually exclusive.
+    let bad_both_path = tmp.path().join("both.ple");
+    let both = Command::new(bin)
+        .args([
+            "pack",
+            "--in",
+            model.to_str().unwrap(),
+            "--out",
+            bad_both_path.to_str().unwrap(),
+            "--pattern",
+            "blk.{layer}.ple.weight",
+            "--tensor",
+            "per_layer_token_embd.weight",
+        ])
+        .output()
+        .unwrap();
+    assert!(!both.status.success());
+    assert!(String::from_utf8_lossy(&both.stderr).contains("either --pattern or --tensor"));
+    assert!(!bad_both_path.exists());
+
+    // layers != 1 is rejected for --tensor.
+    let bad_layers_path = tmp.path().join("bad-layers.ple");
+    let bad_layers = Command::new(bin)
+        .args([
+            "pack",
+            "--in",
+            model.to_str().unwrap(),
+            "--out",
+            bad_layers_path.to_str().unwrap(),
+            "--tensor",
+            "per_layer_token_embd.weight",
+            "--layers",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_layers.status.success());
+    assert!(String::from_utf8_lossy(&bad_layers.stderr).contains("layers=1"));
+    assert!(!bad_layers_path.exists());
+
+    let missing = Command::new(bin)
+        .args([
+            "pack",
+            "--in",
+            model.to_str().unwrap(),
+            "--out",
+            bad_layers_path.to_str().unwrap(),
+            "--tensor",
+            "missing.weight",
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("not found"));
+    assert!(!bad_layers_path.exists());
 }

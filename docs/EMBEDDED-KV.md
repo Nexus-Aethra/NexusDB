@@ -218,3 +218,26 @@ cargo check --target x86_64-pc-windows-msvc --lib
 This is a compile/link compatibility check. The embedded API has not yet had a
 native Windows read/write smoke test, so production Windows adoption should
 include an application-level persistence test.
+
+## P1 additions: fixed page spaces, transactions, durability and PLE
+
+Branch `feat/auto-20261225-462e21a1` adds an additive P1 API alongside the
+unchanged `NexusDb`/`Database`/`Table` path:
+
+- `nexusdb::{PageStore, PageStoreOptions, Durability, PageSpace, PageClass,
+  PageId, PageLease, PageLeaseMode, EpochGuard, BatchOp, SavepointId, PageError,
+  ...}` for fixed 4/8/16/32 KiB page spaces independent of the BTree/value-tag
+  keyspace, generation-protected ids, leases, zero-copy borrow views,
+  gather/scatter batches, epoch reclamation, atomic batches, savepoints,
+  namespaces/quotas and metrics.
+- `Durability::Ephemeral` (no files/lock/WAL/fsync), `Durability::Relaxed`
+  (visible in-memory commits, buffered WAL, explicit `flush()`/`checkpoint()`)
+  and `Durability::Strict` (per-commit CRC WAL frame fsync + replay). Existing
+  `EmbeddedOptions.wal_mode` (`storage::wal::WalMode`) behavior is unchanged.
+- Root crate re-exports `nexusdb::ple` and adds `PleTable`/`PleStats`; the
+  existing `.ple` v1 format and `PleImage` are unchanged. `ple_tool pack
+  --tensor <name>` and `ple::import::pack_tensor` support single-tensor models
+  such as Qwen4 `per_layer_token_embd.weight` (`layers=1`).
+
+See [docs/PAGE-SPACE-P1.md](PAGE-SPACE-P1.md) for the full API, semantics,
+error codes, durability/WAL format, limitations and verification commands.

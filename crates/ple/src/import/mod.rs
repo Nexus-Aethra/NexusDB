@@ -4,7 +4,7 @@ pub mod gguf;
 mod pack;
 pub mod safetensors;
 
-pub use pack::{PackSpec, PackSummary, pack};
+pub use pack::{PackSpec, PackSummary, TensorPackSpec, pack, pack_tensor};
 
 use std::fs::File;
 use std::io::Read;
