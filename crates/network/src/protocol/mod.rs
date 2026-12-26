@@ -12,7 +12,6 @@ pub mod mysql;
 pub mod pg;
 pub mod resp;
 pub mod resp_cmd;
-#[cfg(target_os = "linux")]
 pub mod sql;
 
 use thiserror::Error;

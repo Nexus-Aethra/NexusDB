@@ -118,7 +118,7 @@ pub(crate) use sql_eval::{
     HIDDEN_ROWID, col_from_ordered_bytes, collect_dml_pks, eval_pred, eval_pred_sysq,
     project_output_row, render_sql_count, render_sql_rows, scalar_fn_const_row, sql_build_row,
     sql_cmp, sql_dml_op, sql_err_bytes, sql_err_bytes_e, sql_ok_bytes, sql_order_cmp, sql_pk_bytes,
-    sql_rows_bytes, sql_to_col, visible_cols,
+    sql_rows_bytes, visible_cols,
 };
 pub(crate) use sql_join::{sql_join_drive, sql_join_kickoff};
 pub(crate) use sql_sysquery::{
@@ -131,7 +131,7 @@ use sql_encode::*;
 /// 跨模块 (protocol/mysql.rs, protocol/pg.rs) 继续通过 `crate::worker::xxx` 引用.
 pub(crate) use sql_encode::{
     datetime_parts, render_date, render_decimal, render_time, render_timestamp, render_uuid,
-    time_parts,
+    sql_to_col, time_parts,
 };
 
 /// ⭐ 解耦 2026-08: SQL derived table (子查询) 物化与渲染 (拆自 mod.rs).

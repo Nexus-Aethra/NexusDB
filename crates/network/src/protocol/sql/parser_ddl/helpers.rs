@@ -111,7 +111,7 @@ pub(crate) fn parse_col_default(
             "null" => crate::protocol::sql::SqlValue::Null,
             _ => crate::protocol::sql::SqlValue::Str(name.into_bytes()),
         };
-        let cv = crate::worker::sql_to_col(ty, &val)?;
+        let cv = crate::protocol::sql::sql_to_col(ty, &val)?;
         if p.peek() == Some(&Tok::Colon) {
             p.next()?;
             let _ = p.ident()?;
@@ -124,6 +124,6 @@ pub(crate) fn parse_col_default(
         p.next()?;
         let _ = p.ident()?;
     }
-    let cv = crate::worker::sql_to_col(ty, &val)?;
+    let cv = crate::protocol::sql::sql_to_col(ty, &val)?;
     Ok(Some(ColDefault::Lit(cv)))
 }

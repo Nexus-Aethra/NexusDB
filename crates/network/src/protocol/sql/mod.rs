@@ -12,6 +12,7 @@
 //! 新增 `sql_planner.rs` 层, 在 parse 与执行之间做 AST → 物理计划转换。
 
 mod ast;
+pub(crate) mod convert;
 mod optimizer;
 pub(crate) mod parser;
 mod parser_ddl;
@@ -19,6 +20,7 @@ mod parser_select;
 mod parser_where;
 
 pub use ast::*;
+pub(crate) use convert::sql_to_col;
 pub use optimizer::{
     OrEqInLeaf, as_disjuncts, is_always_false, is_always_true, negate_cond, normalize_pred,
     normalize_pred_cond, or_eq_to_in,
