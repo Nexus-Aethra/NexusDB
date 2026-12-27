@@ -227,7 +227,7 @@ fn read_exact_at(file: &mut File, offset: u64, buf: &mut [u8]) -> Result<(), Ple
 
 #[cfg(not(unix))]
 fn read_exact_at(file: &mut File, offset: u64, buf: &mut [u8]) -> Result<(), PleError> {
-    use std::io::{Seek, SeekFrom};
+    use std::io::{Read, Seek, SeekFrom};
     file.seek(SeekFrom::Start(offset))?;
     file.read_exact(buf)?;
     Ok(())

@@ -6,9 +6,9 @@
 //! files use a high file-id range so the page stream allocator never bumps into
 //! them, while recovery/scanner still see ordinary block names.
 
+use crate::file_at::FileAt;
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use crate::types::{BLOCK_SIZE, CHUNK_SIZE, CHUNKS_PER_BLOCK};

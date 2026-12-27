@@ -17,15 +17,23 @@ impl IoUringBackend {
         Self(StdFsBackend)
     }
 
-    async fn write_chunks_file_batch(&self, path: &Path, items: &[(u64, &[u8])]) -> io::Result<()> {
+    pub(super) async fn write_chunks_file_batch(
+        &self,
+        path: &Path,
+        items: &[(u64, &[u8])],
+    ) -> io::Result<()> {
         self.0.write_chunks_file_batch(path, items).await
     }
 
-    async fn write_plain_file_batch(&self, path: &Path, items: &[(u64, &[u8])]) -> io::Result<()> {
+    pub(super) async fn write_plain_file_batch(
+        &self,
+        path: &Path,
+        items: &[(u64, &[u8])],
+    ) -> io::Result<()> {
         self.0.write_chunks_file_batch(path, items).await
     }
 
-    fn evict_path(&self, _path: &Path) {}
+    pub(super) fn evict_path(&self, _path: &Path) {}
 }
 
 #[cfg(not(target_os = "linux"))]

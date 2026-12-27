@@ -1,6 +1,5 @@
 // SQL 值评估子模块：predicate。
 use super::super::*;
-use super::*;
 
 /// 行值 vs 全部 WHERE 条件 (AND; NULL 列比较恒 false — SQL 语义).
 /// ⭐ F69: 单条 Cond 判定 (NULL 列恒 false).
