@@ -370,9 +370,7 @@ fn decode_event(r: &mut Reader<'_>) -> Result<WalEvent, PageError> {
                 data,
             })
         }
-        other => Err(PageError::Corrupt(format!(
-            "unknown WAL event tag {other}"
-        ))),
+        other => Err(PageError::Corrupt(format!("unknown WAL event tag {other}"))),
     }
 }
 

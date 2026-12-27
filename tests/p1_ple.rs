@@ -9,14 +9,7 @@ fn gguf_str(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(s.as_bytes());
 }
 
-fn write_gguf_single(
-    path: &Path,
-    name: &str,
-    dim: u64,
-    rows: u64,
-    type_code: u32,
-    data: &[u8],
-) {
+fn write_gguf_single(path: &Path, name: &str, dim: u64, rows: u64, type_code: u32, data: &[u8]) {
     let mut out = Vec::new();
     out.extend_from_slice(b"GGUF");
     out.extend_from_slice(&3u32.to_le_bytes());
@@ -39,9 +32,7 @@ fn write_gguf_single(
 }
 
 fn row_pattern(row: usize, bytes: usize) -> Vec<u8> {
-    (0..bytes)
-        .map(|i| (row * 31 + i * 7 + 3) as u8)
-        .collect()
+    (0..bytes).map(|i| (row * 31 + i * 7 + 3) as u8).collect()
 }
 
 #[test]
@@ -76,15 +67,14 @@ fn root_reexports_and_ple_table_hot_api_on_single_tensor_image() {
         rows: Some(rows as u32),
         vocab: None,
     };
-    let summary = nexusdb::ple::import::pack_tensor(
-        &model,
-        &out,
-        "per_layer_token_embd.weight",
-        &spec,
-    )
-    .unwrap();
+    let summary =
+        nexusdb::ple::import::pack_tensor(&model, &out, "per_layer_token_embd.weight", &spec)
+            .unwrap();
     assert_eq!(summary.header.layers, 1);
-    assert_eq!(summary.header.layout, RowLayout::blocked(QuantId::Iq4Nl, 128));
+    assert_eq!(
+        summary.header.layout,
+        RowLayout::blocked(QuantId::Iq4Nl, 128)
+    );
     assert_eq!(summary.header.layer_bytes, 72);
     assert_eq!(summary.header.stride, 128);
     assert_eq!(summary.file_len, 4096 + rows as u64 * 128);

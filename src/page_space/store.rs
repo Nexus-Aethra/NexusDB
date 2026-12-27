@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::format::{
-    WAL_MAGIC, Snapshot, SnapshotNamespace, SnapshotSpace, WalEvent, WalFrame, decode_snapshot,
+    Snapshot, SnapshotNamespace, SnapshotSpace, WAL_MAGIC, WalEvent, WalFrame, decode_snapshot,
     encode_frame, encode_snapshot, scan_wal,
 };
 use super::metrics::Metrics;
@@ -34,6 +34,9 @@ impl LockFile {
             .read(true)
             .write(true)
             .create(true)
+            // Lock file and WAL are opened for append/recovery: never truncate
+            // an existing file (the WAL may hold committed frames to replay).
+            .truncate(false)
             .open(path)?;
         #[cfg(unix)]
         {
@@ -99,6 +102,9 @@ fn ensure_wal_file(wal: &mut WalRuntime) -> Result<&mut File, PageError> {
             .read(true)
             .write(true)
             .create(true)
+            // Lock file and WAL are opened for append/recovery: never truncate
+            // an existing file (the WAL may hold committed frames to replay).
+            .truncate(false)
             .open(path)?;
         if wal.needs_header {
             file.seek(SeekFrom::Start(0))?;
@@ -218,7 +224,9 @@ pub(crate) struct StoreShared {
 
 impl StoreShared {
     fn lock_state(&self) -> MutexGuard<'_, StoreState> {
-        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -340,9 +348,22 @@ fn check_quota(
     Ok(())
 }
 
-fn check_alloc_quota(shared: &StoreShared, state: &StoreState, ns_name: &str, ns: &NamespaceState, page_size: usize) -> Result<(), PageError> {
+fn check_alloc_quota(
+    shared: &StoreShared,
+    state: &StoreState,
+    ns_name: &str,
+    ns: &NamespaceState,
+    page_size: usize,
+) -> Result<(), PageError> {
     let bytes = page_size as u64;
-    check_quota("global", shared.global_quota, state.global_used_pages, state.global_used_bytes, 1, bytes)?;
+    check_quota(
+        "global",
+        shared.global_quota,
+        state.global_used_pages,
+        state.global_used_bytes,
+        1,
+        bytes,
+    )?;
     check_quota(
         &format!("namespace:{ns_name}"),
         ns.quota,
@@ -510,10 +531,7 @@ impl PageStore {
         quota: Option<Quota>,
     ) -> Result<(), PageError> {
         let metrics = self.shared.metrics.clone();
-        track(
-            &metrics,
-            self.create_namespace_inner(name.into(), quota),
-        )
+        track(&metrics, self.create_namespace_inner(name.into(), quota))
     }
 
     fn create_namespace_inner(&self, name: String, quota: Option<Quota>) -> Result<(), PageError> {
@@ -588,7 +606,11 @@ impl PageStore {
                     .namespaces
                     .get(name)
                     .ok_or_else(|| PageError::NamespaceNotFound(name.to_string()))?;
-                let meta_bytes = ns.meta.iter().map(|(k, v)| (k.len() + v.len()) as u64).sum();
+                let meta_bytes = ns
+                    .meta
+                    .iter()
+                    .map(|(k, v)| (k.len() + v.len()) as u64)
+                    .sum();
                 Ok(NamespaceUsage {
                     spaces: ns.spaces.len() as u32,
                     used_pages: ns.used_pages,
@@ -752,14 +774,14 @@ impl PageStore {
                     .namespaces
                     .get(namespace)
                     .ok_or_else(|| PageError::NamespaceNotFound(namespace.to_string()))?;
-                let inner = ns
-                    .spaces
-                    .get(name)
-                    .cloned()
-                    .ok_or_else(|| PageError::SpaceNotFound {
-                        namespace: namespace.to_string(),
-                        space: name.to_string(),
-                    })?;
+                let inner =
+                    ns.spaces
+                        .get(name)
+                        .cloned()
+                        .ok_or_else(|| PageError::SpaceNotFound {
+                            namespace: namespace.to_string(),
+                            space: name.to_string(),
+                        })?;
                 if inner.dropped.load(Ordering::Acquire) {
                     return Err(PageError::SpaceDropped {
                         namespace: namespace.to_string(),
@@ -793,10 +815,7 @@ impl PageStore {
 
     pub fn drop_page_space(&self, namespace: &str, name: &str) -> Result<DropReport, PageError> {
         let metrics = self.shared.metrics.clone();
-        track(
-            &metrics,
-            self.drop_page_space_inner(namespace, name),
-        )
+        track(&metrics, self.drop_page_space_inner(namespace, name))
     }
 
     fn drop_page_space_inner(&self, namespace: &str, name: &str) -> Result<DropReport, PageError> {
@@ -840,7 +859,9 @@ impl PageStore {
         let ns = state.namespaces.get_mut(namespace).expect("checked");
         ns.spaces.remove(name);
         ns.generation = new_gen;
-        ns.used_pages = ns.used_pages.saturating_sub(u64::from(stats.allocated_pages));
+        ns.used_pages = ns
+            .used_pages
+            .saturating_sub(u64::from(stats.allocated_pages));
         ns.used_bytes = ns
             .used_bytes
             .saturating_sub(u64::from(stats.allocated_pages) * stats.page_bytes as u64);
@@ -1008,7 +1029,14 @@ impl PageStore {
         let metrics = self.shared.metrics.clone();
         if let Err(err) = (|| {
             if durability != Durability::Ephemeral {
-                wal_write_frame(&mut state.wal, durability, &metrics, namespace, new_gen, events)?;
+                wal_write_frame(
+                    &mut state.wal,
+                    durability,
+                    &metrics,
+                    namespace,
+                    new_gen,
+                    events,
+                )?;
             }
             Ok(())
         })() {
@@ -1026,9 +1054,7 @@ impl PageStore {
             }
             return Err(err);
         }
-        if savepoint_active
-            && let Some(ns) = state.namespaces.get_mut(namespace)
-        {
+        if savepoint_active && let Some(ns) = state.namespaces.get_mut(namespace) {
             ns.undo.push(UndoEntry::MetaPut {
                 key: key.to_vec(),
                 old,
@@ -1080,7 +1106,14 @@ impl PageStore {
         let metrics = self.shared.metrics.clone();
         if let Err(err) = (|| {
             if durability != Durability::Ephemeral {
-                wal_write_frame(&mut state.wal, durability, &metrics, namespace, new_gen, events)?;
+                wal_write_frame(
+                    &mut state.wal,
+                    durability,
+                    &metrics,
+                    namespace,
+                    new_gen,
+                    events,
+                )?;
             }
             Ok(())
         })() {
@@ -1090,9 +1123,7 @@ impl PageStore {
             }
             return Err(err);
         }
-        if savepoint_active
-            && let Some(ns) = state.namespaces.get_mut(namespace)
-        {
+        if savepoint_active && let Some(ns) = state.namespaces.get_mut(namespace) {
             ns.undo.push(UndoEntry::MetaDelete {
                 key: key.to_vec(),
                 old: old_value,
@@ -1195,7 +1226,11 @@ impl PageStore {
         track(&metrics, result)
     }
 
-    fn rollback_to_inner(&self, savepoint: SavepointId, metrics: &Metrics) -> Result<(), PageError> {
+    fn rollback_to_inner(
+        &self,
+        savepoint: SavepointId,
+        metrics: &Metrics,
+    ) -> Result<(), PageError> {
         let mut state = self.shared.lock_state();
         if state.closed || self.shared.closed.load(Ordering::Acquire) {
             return Err(PageError::StoreClosed);
@@ -1226,9 +1261,23 @@ impl PageStore {
         // Pre-check leases/active access so rollback cannot fail halfway.
         for entry in &entries {
             let (space, index, generation_id) = match entry {
-                UndoEntry::PageAlloc { space, index, generation } => (space, *index, *generation),
-                UndoEntry::PageFree { space, index, generation, .. } => (space, *index, *generation),
-                UndoEntry::PageWrite { space, index, generation, .. } => (space, *index, *generation),
+                UndoEntry::PageAlloc {
+                    space,
+                    index,
+                    generation,
+                } => (space, *index, *generation),
+                UndoEntry::PageFree {
+                    space,
+                    index,
+                    generation,
+                    ..
+                } => (space, *index, *generation),
+                UndoEntry::PageWrite {
+                    space,
+                    index,
+                    generation,
+                    ..
+                } => (space, *index, *generation),
                 _ => continue,
             };
             let arc = state
@@ -1254,19 +1303,55 @@ impl PageStore {
             for entry in entries.iter().rev() {
                 match entry {
                     UndoEntry::MetaPut { key, old } => match old {
-                        Some(v) => events.push(WalEvent::MetaPut { key: key.clone(), value: v.clone() }),
+                        Some(v) => events.push(WalEvent::MetaPut {
+                            key: key.clone(),
+                            value: v.clone(),
+                        }),
                         None => events.push(WalEvent::MetaDelete { key: key.clone() }),
                     },
-                    UndoEntry::MetaDelete { key, old } => events.push(WalEvent::MetaPut { key: key.clone(), value: old.clone() }),
-                    UndoEntry::PageAlloc { space, index, .. } => events.push(WalEvent::PageFree { space: space.clone(), index: *index }),
-                    UndoEntry::PageFree { space, index, generation, old_data } => events.push(WalEvent::PageAlloc { space: space.clone(), index: *index, generation: *generation, init: Some(old_data.clone()) }),
-                    UndoEntry::PageWrite { space, index, generation, old_data } => events.push(WalEvent::PageWrite { space: space.clone(), index: *index, generation: *generation, data: old_data.clone() }),
+                    UndoEntry::MetaDelete { key, old } => events.push(WalEvent::MetaPut {
+                        key: key.clone(),
+                        value: old.clone(),
+                    }),
+                    UndoEntry::PageAlloc { space, index, .. } => events.push(WalEvent::PageFree {
+                        space: space.clone(),
+                        index: *index,
+                    }),
+                    UndoEntry::PageFree {
+                        space,
+                        index,
+                        generation,
+                        old_data,
+                    } => events.push(WalEvent::PageAlloc {
+                        space: space.clone(),
+                        index: *index,
+                        generation: *generation,
+                        init: Some(old_data.clone()),
+                    }),
+                    UndoEntry::PageWrite {
+                        space,
+                        index,
+                        generation,
+                        old_data,
+                    } => events.push(WalEvent::PageWrite {
+                        space: space.clone(),
+                        index: *index,
+                        generation: *generation,
+                        data: old_data.clone(),
+                    }),
                 }
             }
         }
         // Persist compensation before mutating memory (Strict failure leaves state unchanged).
         if self.durability != Durability::Ephemeral {
-            wal_write_frame(&mut state.wal, self.durability, metrics, &ns_name, new_gen, events)?;
+            wal_write_frame(
+                &mut state.wal,
+                self.durability,
+                metrics,
+                &ns_name,
+                new_gen,
+                events,
+            )?;
         }
         apply_undo_entries(&mut state, &ns_name, &mut entries)?;
         let remove_ids: Vec<u64> = {
@@ -1378,9 +1463,15 @@ impl PageStore {
                             ns.meta.insert(key.clone(), value.clone())
                         };
                         if durability != Durability::Ephemeral {
-                            events.push(WalEvent::MetaPut { key: key.clone(), value: value.clone() });
+                            events.push(WalEvent::MetaPut {
+                                key: key.clone(),
+                                value: value.clone(),
+                            });
                         }
-                        undos.push(UndoEntry::MetaPut { key: key.clone(), old });
+                        undos.push(UndoEntry::MetaPut {
+                            key: key.clone(),
+                            old,
+                        });
                         meta_count += 1;
                     }
                     BatchOp::MetaDelete { key } => {
@@ -1392,7 +1483,10 @@ impl PageStore {
                             if durability != Durability::Ephemeral {
                                 events.push(WalEvent::MetaDelete { key: key.clone() });
                             }
-                            undos.push(UndoEntry::MetaDelete { key: key.clone(), old });
+                            undos.push(UndoEntry::MetaDelete {
+                                key: key.clone(),
+                                old,
+                            });
                             meta_count += 1;
                         }
                     }
@@ -1427,7 +1521,9 @@ impl PageStore {
                         if let Some(data) = init {
                             let data_owned = data.clone();
                             arc.with_page_write(page, |bytes| bytes.copy_from_slice(&data_owned))
-                                .map_err(|err| PageError::Internal(format!("init new page: {err}")))?;
+                                .map_err(|err| {
+                                    PageError::Internal(format!("init new page: {err}"))
+                                })?;
                         }
                         undos.push(UndoEntry::PageAlloc {
                             space: space.clone(),
@@ -1488,9 +1584,8 @@ impl PageStore {
                             ns.used_bytes = ns.used_bytes.saturating_sub(arc.page_size as u64);
                         }
                         state.global_used_pages = state.global_used_pages.saturating_sub(1);
-                        state.global_used_bytes = state
-                            .global_used_bytes
-                            .saturating_sub(arc.page_size as u64);
+                        state.global_used_bytes =
+                            state.global_used_bytes.saturating_sub(arc.page_size as u64);
                         free_count += 1;
                     }
                     BatchOp::PageWrite { space, page, data } => {
@@ -1551,21 +1646,21 @@ impl PageStore {
             let ns = state.namespaces.get_mut(namespace).expect("ns exists");
             ns.generation = new_gen;
         }
-        if durability != Durability::Ephemeral {
-            if let Err(err) = wal_write_frame(
+        if durability != Durability::Ephemeral
+            && let Err(err) = wal_write_frame(
                 &mut state.wal,
                 durability,
                 metrics,
                 namespace,
                 new_gen,
                 events,
-            ) {
-                let _ = rollback_undos(&mut state, namespace, &mut undos);
-                if let Some(ns) = state.namespaces.get_mut(namespace) {
-                    ns.generation = old_gen;
-                }
-                return Err(err);
+            )
+        {
+            let _ = rollback_undos(&mut state, namespace, &mut undos);
+            if let Some(ns) = state.namespaces.get_mut(namespace) {
+                ns.generation = old_gen;
             }
+            return Err(err);
         }
         if savepoint_active {
             let ns = state.namespaces.get_mut(namespace).expect("ns exists");
@@ -1627,10 +1722,9 @@ impl PageStore {
             .data_dir
             .clone()
             .ok_or_else(|| PageError::Internal("persistent store missing data_dir".into()))?;
-        let checkpoint_path = state
-            .checkpoint_path
-            .clone()
-            .ok_or_else(|| PageError::Internal("persistent store missing checkpoint_path".into()))?;
+        let checkpoint_path = state.checkpoint_path.clone().ok_or_else(|| {
+            PageError::Internal("persistent store missing checkpoint_path".into())
+        })?;
         let snapshot = build_snapshot(&state);
         let bytes = encode_snapshot(&snapshot);
         let snapshot_bytes = bytes.len() as u64;
@@ -1896,9 +1990,7 @@ impl PageSpace {
                 ns.used_pages = ns.used_pages.saturating_sub(1);
                 ns.used_bytes = ns.used_bytes.saturating_sub(page_size as u64);
                 state.global_used_pages = state.global_used_pages.saturating_sub(1);
-                state.global_used_bytes = state
-                    .global_used_bytes
-                    .saturating_sub(page_size as u64);
+                state.global_used_bytes = state.global_used_bytes.saturating_sub(page_size as u64);
                 return Err(err);
             }
         }
@@ -1935,13 +2027,12 @@ impl PageSpace {
         let space_name = self.inner.name.to_string();
         let page_size = self.inner.page_size;
         let durability = self.durability();
-        let savepoint_active = state
+        let savepoint_active = !state
             .namespaces
             .get(&ns_name)
             .ok_or_else(|| PageError::NamespaceDropped(ns_name.clone()))?
             .savepoint_order
-            .len()
-            > 0;
+            .is_empty();
         let need_old = durability == Durability::Strict || savepoint_active;
         let old_data = if need_old {
             self.inner.with_page_read(page, |bytes| bytes.to_vec())?
@@ -1959,9 +2050,7 @@ impl PageSpace {
             (old_gen, new_gen)
         };
         state.global_used_pages = state.global_used_pages.saturating_sub(1);
-        state.global_used_bytes = state
-            .global_used_bytes
-            .saturating_sub(page_size as u64);
+        state.global_used_bytes = state.global_used_bytes.saturating_sub(page_size as u64);
         if durability != Durability::Ephemeral {
             let events = vec![WalEvent::PageFree {
                 space: space_name.clone(),
@@ -1976,7 +2065,9 @@ impl PageSpace {
                 events,
             ) {
                 // Strict WAL failure: restore page/quota/generation.
-                let restore = self.inner.install_allocated(page.index(), page.generation(), &old_data);
+                let restore =
+                    self.inner
+                        .install_allocated(page.index(), page.generation(), &old_data);
                 let ns = state.namespaces.get_mut(&ns_name).expect("checked");
                 ns.generation = old_gen;
                 ns.used_pages += 1;
@@ -2003,11 +2094,7 @@ impl PageSpace {
         Ok(())
     }
 
-    pub fn lease_page(
-        &self,
-        page: PageId,
-        mode: PageLeaseMode,
-    ) -> Result<PageLease, PageError> {
+    pub fn lease_page(&self, page: PageId, mode: PageLeaseMode) -> Result<PageLease, PageError> {
         let metrics = self.shared.metrics.clone();
         let result = (|| {
             let state = self.shared.lock_state();
@@ -2080,7 +2167,12 @@ impl PageSpace {
         track(&metrics, result)
     }
 
-    fn write_from_inner(&self, page: PageId, src: &[u8], metrics: &Metrics) -> Result<(), PageError> {
+    fn write_from_inner(
+        &self,
+        page: PageId,
+        src: &[u8],
+        metrics: &Metrics,
+    ) -> Result<(), PageError> {
         let mut state = self.shared.lock_state();
         self.check_open()?;
         let page_size = self.inner.page_size;
@@ -2094,13 +2186,12 @@ impl PageSpace {
         let ns_name = self.inner.namespace.to_string();
         let space_name = self.inner.name.to_string();
         let durability = self.durability();
-        let savepoint_active = state
+        let savepoint_active = !state
             .namespaces
             .get(&ns_name)
             .ok_or_else(|| PageError::NamespaceDropped(ns_name.clone()))?
             .savepoint_order
-            .len()
-            > 0;
+            .is_empty();
         let need_old = durability == Durability::Strict || savepoint_active;
         let mut old_data: Option<Vec<u8>> = None;
         self.inner.with_page_write(page, |bytes| {
@@ -2150,9 +2241,7 @@ impl PageSpace {
                 return Err(err);
             }
         }
-        if savepoint_active
-            && let Some(ns) = state.namespaces.get_mut(&ns_name)
-        {
+        if savepoint_active && let Some(ns) = state.namespaces.get_mut(&ns_name) {
             ns.undo.push(UndoEntry::PageWrite {
                 space: space_name,
                 index: page.index(),
@@ -2188,13 +2277,12 @@ impl PageSpace {
         let ns_name = self.inner.namespace.to_string();
         let space_name = self.inner.name.to_string();
         let durability = self.durability();
-        let savepoint_active = state
+        let savepoint_active = !state
             .namespaces
             .get(&ns_name)
             .ok_or_else(|| PageError::NamespaceDropped(ns_name.clone()))?
             .savepoint_order
-            .len()
-            > 0;
+            .is_empty();
         let need_old = durability == Durability::Strict || savepoint_active;
         let mut old_data: Option<Vec<u8>> = None;
         let mut new_data: Option<Vec<u8>> = None;
@@ -2224,7 +2312,9 @@ impl PageSpace {
             (old_gen, new_gen)
         };
         if durability != Durability::Ephemeral {
-            let data = new_data.clone().expect("new data captured for persistent store");
+            let data = new_data
+                .clone()
+                .expect("new data captured for persistent store");
             let events = vec![WalEvent::PageWrite {
                 space: space_name.clone(),
                 index: page.index(),
@@ -2251,9 +2341,7 @@ impl PageSpace {
                 return Err(err);
             }
         }
-        if savepoint_active
-            && let Some(ns) = state.namespaces.get_mut(&ns_name)
-        {
+        if savepoint_active && let Some(ns) = state.namespaces.get_mut(&ns_name) {
             ns.undo.push(UndoEntry::PageWrite {
                 space: space_name,
                 index: page.index(),
@@ -2325,7 +2413,9 @@ impl PageSpace {
         let metrics = self.shared.metrics.clone();
         let mut results: Vec<Result<(), PageError>> = Vec::with_capacity(items.len());
         let mut state = self.shared.lock_state();
-        if self.check_open().is_err() || !state.namespaces.contains_key(self.inner.namespace.as_ref()) {
+        if self.check_open().is_err()
+            || !state.namespaces.contains_key(self.inner.namespace.as_ref())
+        {
             let err = if self.shared.closed.load(Ordering::Acquire) {
                 PageError::StoreClosed
             } else if self.inner.dropped.load(Ordering::Acquire) {
@@ -2418,32 +2508,30 @@ impl PageSpace {
                 ns.generation = new_gen;
                 (old_gen, new_gen)
             };
-            if durability != Durability::Ephemeral {
-                if let Err(err) = wal_write_frame(
+            if durability != Durability::Ephemeral
+                && let Err(err) = wal_write_frame(
                     &mut state.wal,
                     durability,
                     &metrics,
                     &ns_name,
                     new_gen,
                     events,
-                ) {
-                    rollback_undos_locked(&self.shared, &mut state, &ns_name, &mut undos);
-                    if let Some(ns) = state.namespaces.get_mut(&ns_name) {
-                        ns.generation = old_gen;
-                    }
-                    let message = err.to_string();
-                    for entry in results.iter_mut() {
-                        if entry.is_ok() {
-                            Metrics::inc(&metrics.errors, 1);
-                            *entry = Err(PageError::Io(std::io::Error::other(message.clone())));
-                        }
-                    }
-                    return results;
-                }
-            }
-            if savepoint_active
-                && let Some(ns) = state.namespaces.get_mut(&ns_name)
+                )
             {
+                rollback_undos_locked(&self.shared, &mut state, &ns_name, &mut undos);
+                if let Some(ns) = state.namespaces.get_mut(&ns_name) {
+                    ns.generation = old_gen;
+                }
+                let message = err.to_string();
+                for entry in results.iter_mut() {
+                    if entry.is_ok() {
+                        Metrics::inc(&metrics.errors, 1);
+                        *entry = Err(PageError::Io(std::io::Error::other(message.clone())));
+                    }
+                }
+                return results;
+            }
+            if savepoint_active && let Some(ns) = state.namespaces.get_mut(&ns_name) {
                 ns.undo.extend(undos);
             }
             Metrics::inc(&metrics.ops, 1);
@@ -2457,10 +2545,7 @@ impl PageLease {
     /// Borrow the leased page mutably under the Write lease. Savepoint undo
     /// and Relaxed/Strict WAL logging are applied using the same rules as
     /// [`PageSpace::with_page_mut`].
-    pub fn with_bytes_mut<R>(
-        &mut self,
-        f: impl FnOnce(&mut [u8]) -> R,
-    ) -> Result<R, PageError> {
+    pub fn with_bytes_mut<R>(&mut self, f: impl FnOnce(&mut [u8]) -> R) -> Result<R, PageError> {
         if self.mode != PageLeaseMode::Write {
             return Err(PageError::LeaseConflict {
                 page: self.page,
@@ -2545,9 +2630,7 @@ impl PageLease {
                     return Err(err);
                 }
             }
-            if savepoint_active
-                && let Some(ns) = state.namespaces.get_mut(&ns_name)
-            {
+            if savepoint_active && let Some(ns) = state.namespaces.get_mut(&ns_name) {
                 ns.undo.push(UndoEntry::PageWrite {
                     space: space_name,
                     index: self.page.index(),
@@ -2620,30 +2703,27 @@ fn apply_undo_entries(
                 index,
                 generation,
             } => {
-                let (arc, page_size) = {
-                    let ns = state
-                        .namespaces
-                        .get(ns_name)
-                        .ok_or_else(|| PageError::NamespaceNotFound(ns_name.to_string()))?;
-                    let arc = ns
-                        .spaces
-                        .get(&space)
-                        .cloned()
-                        .ok_or_else(|| PageError::SpaceNotFound {
-                            namespace: ns_name.to_string(),
-                            space: space.clone(),
+                let (arc, page_size) =
+                    {
+                        let ns = state
+                            .namespaces
+                            .get(ns_name)
+                            .ok_or_else(|| PageError::NamespaceNotFound(ns_name.to_string()))?;
+                        let arc = ns.spaces.get(&space).cloned().ok_or_else(|| {
+                            PageError::SpaceNotFound {
+                                namespace: ns_name.to_string(),
+                                space: space.clone(),
+                            }
                         })?;
-                    let size = arc.page_size;
-                    (arc, size)
-                };
+                        let size = arc.page_size;
+                        (arc, size)
+                    };
                 arc.undo_alloc_slot(index, generation)?;
                 let ns = state.namespaces.get_mut(ns_name).expect("checked");
                 ns.used_pages = ns.used_pages.saturating_sub(1);
                 ns.used_bytes = ns.used_bytes.saturating_sub(page_size as u64);
                 state.global_used_pages = state.global_used_pages.saturating_sub(1);
-                state.global_used_bytes = state
-                    .global_used_bytes
-                    .saturating_sub(page_size as u64);
+                state.global_used_bytes = state.global_used_bytes.saturating_sub(page_size as u64);
             }
             UndoEntry::PageFree {
                 space,
@@ -2651,22 +2731,21 @@ fn apply_undo_entries(
                 generation,
                 old_data,
             } => {
-                let (arc, page_size) = {
-                    let ns = state
-                        .namespaces
-                        .get(ns_name)
-                        .ok_or_else(|| PageError::NamespaceNotFound(ns_name.to_string()))?;
-                    let arc = ns
-                        .spaces
-                        .get(&space)
-                        .cloned()
-                        .ok_or_else(|| PageError::SpaceNotFound {
-                            namespace: ns_name.to_string(),
-                            space: space.clone(),
+                let (arc, page_size) =
+                    {
+                        let ns = state
+                            .namespaces
+                            .get(ns_name)
+                            .ok_or_else(|| PageError::NamespaceNotFound(ns_name.to_string()))?;
+                        let arc = ns.spaces.get(&space).cloned().ok_or_else(|| {
+                            PageError::SpaceNotFound {
+                                namespace: ns_name.to_string(),
+                                space: space.clone(),
+                            }
                         })?;
-                    let size = arc.page_size;
-                    (arc, size)
-                };
+                        let size = arc.page_size;
+                        (arc, size)
+                    };
                 arc.install_allocated(index, generation, &old_data)?;
                 let ns = state.namespaces.get_mut(ns_name).expect("checked");
                 ns.used_pages += 1;
@@ -2723,7 +2802,11 @@ fn build_snapshot(state: &StoreState) -> Snapshot {
             generation: ns.generation,
             max_pages: ns.quota.max_pages,
             max_bytes: ns.quota.max_bytes,
-            meta: ns.meta.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            meta: ns
+                .meta
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
             spaces,
         });
     }
@@ -2733,7 +2816,11 @@ fn build_snapshot(state: &StoreState) -> Snapshot {
     }
 }
 
-fn apply_snapshot(state: &mut StoreState, metrics: &Arc<Metrics>, snapshot: Snapshot) -> Result<(), PageError> {
+fn apply_snapshot(
+    state: &mut StoreState,
+    metrics: &Arc<Metrics>,
+    snapshot: Snapshot,
+) -> Result<(), PageError> {
     state.wal.last_lsn = snapshot.last_lsn;
     for ns_snap in snapshot.namespaces {
         let quota = Quota {
@@ -2768,7 +2855,11 @@ fn apply_snapshot(state: &mut StoreState, metrics: &Arc<Metrics>, snapshot: Snap
     Ok(())
 }
 
-fn replay_frame(state: &mut StoreState, metrics: &Arc<Metrics>, frame: &WalFrame) -> Result<(), PageError> {
+fn replay_frame(
+    state: &mut StoreState,
+    metrics: &Arc<Metrics>,
+    frame: &WalFrame,
+) -> Result<(), PageError> {
     for event in &frame.events {
         match event {
             WalEvent::CreateNamespace {
@@ -2777,7 +2868,9 @@ fn replay_frame(state: &mut StoreState, metrics: &Arc<Metrics>, frame: &WalFrame
                 max_bytes,
             } => {
                 if name != &frame.namespace {
-                    return Err(PageError::Corrupt("CreateNamespace frame namespace mismatch".into()));
+                    return Err(PageError::Corrupt(
+                        "CreateNamespace frame namespace mismatch".into(),
+                    ));
                 }
                 if state.namespaces.contains_key(name) {
                     return Err(PageError::Corrupt(format!(
@@ -2829,10 +2922,9 @@ fn replay_frame(state: &mut StoreState, metrics: &Arc<Metrics>, frame: &WalFrame
                     .insert(name.clone(), inner);
             }
             WalEvent::DropSpace { name } => {
-                let ns = state
-                    .namespaces
-                    .get_mut(&frame.namespace)
-                    .ok_or_else(|| PageError::Corrupt(format!("WAL namespace missing: {}", frame.namespace)))?;
+                let ns = state.namespaces.get_mut(&frame.namespace).ok_or_else(|| {
+                    PageError::Corrupt(format!("WAL namespace missing: {}", frame.namespace))
+                })?;
                 if let Some(sp) = ns.spaces.remove(name) {
                     let st = sp.stats();
                     ns.used_pages = ns.used_pages.saturating_sub(u64::from(st.allocated_pages));
@@ -2840,36 +2932,32 @@ fn replay_frame(state: &mut StoreState, metrics: &Arc<Metrics>, frame: &WalFrame
                     state.global_used_pages = state
                         .global_used_pages
                         .saturating_sub(u64::from(st.allocated_pages));
-                    state.global_used_bytes = state
-                        .global_used_bytes
-                        .saturating_sub(st.allocated_bytes);
+                    state.global_used_bytes =
+                        state.global_used_bytes.saturating_sub(st.allocated_bytes);
                 }
             }
             WalEvent::SetNamespaceQuota {
                 max_pages,
                 max_bytes,
             } => {
-                let ns = state
-                    .namespaces
-                    .get_mut(&frame.namespace)
-                    .ok_or_else(|| PageError::Corrupt(format!("WAL namespace missing: {}", frame.namespace)))?;
+                let ns = state.namespaces.get_mut(&frame.namespace).ok_or_else(|| {
+                    PageError::Corrupt(format!("WAL namespace missing: {}", frame.namespace))
+                })?;
                 ns.quota = Quota {
                     max_pages: *max_pages,
                     max_bytes: *max_bytes,
                 };
             }
             WalEvent::MetaPut { key, value } => {
-                let ns = state
-                    .namespaces
-                    .get_mut(&frame.namespace)
-                    .ok_or_else(|| PageError::Corrupt(format!("WAL namespace missing: {}", frame.namespace)))?;
+                let ns = state.namespaces.get_mut(&frame.namespace).ok_or_else(|| {
+                    PageError::Corrupt(format!("WAL namespace missing: {}", frame.namespace))
+                })?;
                 ns.meta.insert(key.clone(), value.clone());
             }
             WalEvent::MetaDelete { key } => {
-                let ns = state
-                    .namespaces
-                    .get_mut(&frame.namespace)
-                    .ok_or_else(|| PageError::Corrupt(format!("WAL namespace missing: {}", frame.namespace)))?;
+                let ns = state.namespaces.get_mut(&frame.namespace).ok_or_else(|| {
+                    PageError::Corrupt(format!("WAL namespace missing: {}", frame.namespace))
+                })?;
                 ns.meta.remove(key);
             }
             WalEvent::PageAlloc {
@@ -2879,15 +2967,15 @@ fn replay_frame(state: &mut StoreState, metrics: &Arc<Metrics>, frame: &WalFrame
                 init,
             } => {
                 let (arc, page_size) = {
-                    let ns = state
-                        .namespaces
-                        .get(&frame.namespace)
-                        .ok_or_else(|| PageError::Corrupt(format!("WAL namespace missing: {}", frame.namespace)))?;
-                    let arc = ns
-                        .spaces
-                        .get(space)
-                        .cloned()
-                        .ok_or_else(|| PageError::Corrupt(format!("WAL space missing: {}/{space}", frame.namespace)))?;
+                    let ns = state.namespaces.get(&frame.namespace).ok_or_else(|| {
+                        PageError::Corrupt(format!("WAL namespace missing: {}", frame.namespace))
+                    })?;
+                    let arc = ns.spaces.get(space).cloned().ok_or_else(|| {
+                        PageError::Corrupt(format!(
+                            "WAL space missing: {}/{space}",
+                            frame.namespace
+                        ))
+                    })?;
                     let size = arc.page_size;
                     (arc, size)
                 };
@@ -2901,15 +2989,15 @@ fn replay_frame(state: &mut StoreState, metrics: &Arc<Metrics>, frame: &WalFrame
             }
             WalEvent::PageFree { space, index } => {
                 let (arc, page_size) = {
-                    let ns = state
-                        .namespaces
-                        .get(&frame.namespace)
-                        .ok_or_else(|| PageError::Corrupt(format!("WAL namespace missing: {}", frame.namespace)))?;
-                    let arc = ns
-                        .spaces
-                        .get(space)
-                        .cloned()
-                        .ok_or_else(|| PageError::Corrupt(format!("WAL space missing: {}/{space}", frame.namespace)))?;
+                    let ns = state.namespaces.get(&frame.namespace).ok_or_else(|| {
+                        PageError::Corrupt(format!("WAL namespace missing: {}", frame.namespace))
+                    })?;
+                    let arc = ns.spaces.get(space).cloned().ok_or_else(|| {
+                        PageError::Corrupt(format!(
+                            "WAL space missing: {}/{space}",
+                            frame.namespace
+                        ))
+                    })?;
                     let size = arc.page_size;
                     (arc, size)
                 };
@@ -2919,9 +3007,7 @@ fn replay_frame(state: &mut StoreState, metrics: &Arc<Metrics>, frame: &WalFrame
                 ns.used_pages = ns.used_pages.saturating_sub(1);
                 ns.used_bytes = ns.used_bytes.saturating_sub(page_size as u64);
                 state.global_used_pages = state.global_used_pages.saturating_sub(1);
-                state.global_used_bytes = state
-                    .global_used_bytes
-                    .saturating_sub(page_size as u64);
+                state.global_used_bytes = state.global_used_bytes.saturating_sub(page_size as u64);
             }
             WalEvent::PageWrite {
                 space,
@@ -2930,15 +3016,15 @@ fn replay_frame(state: &mut StoreState, metrics: &Arc<Metrics>, frame: &WalFrame
                 data,
             } => {
                 let (arc, page_size) = {
-                    let ns = state
-                        .namespaces
-                        .get(&frame.namespace)
-                        .ok_or_else(|| PageError::Corrupt(format!("WAL namespace missing: {}", frame.namespace)))?;
-                    let arc = ns
-                        .spaces
-                        .get(space)
-                        .cloned()
-                        .ok_or_else(|| PageError::Corrupt(format!("WAL space missing: {}/{space}", frame.namespace)))?;
+                    let ns = state.namespaces.get(&frame.namespace).ok_or_else(|| {
+                        PageError::Corrupt(format!("WAL namespace missing: {}", frame.namespace))
+                    })?;
+                    let arc = ns.spaces.get(space).cloned().ok_or_else(|| {
+                        PageError::Corrupt(format!(
+                            "WAL space missing: {}/{space}",
+                            frame.namespace
+                        ))
+                    })?;
                     let size = arc.page_size;
                     (arc, size)
                 };
@@ -2959,5 +3045,3 @@ fn replay_frame(state: &mut StoreState, metrics: &Arc<Metrics>, frame: &WalFrame
     }
     Ok(())
 }
-
-

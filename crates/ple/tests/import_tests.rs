@@ -5,7 +5,9 @@ use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 
-use ple::import::{PackSpec, SourceFormat, TensorDtype, TensorPackSpec, pack, pack_tensor, parse_source};
+use ple::import::{
+    PackSpec, SourceFormat, TensorDtype, TensorPackSpec, pack, pack_tensor, parse_source,
+};
 use ple::{OpenOptions, PleImage, QuantId, RowLayout};
 
 fn write_safetensors(path: &Path, tensors: &[(&str, &str, Vec<u64>, Vec<u8>)]) {
@@ -595,13 +597,7 @@ fn single_tensor_qwen4_style_pack_safetensors_and_gguf() {
         rows: Some(6),
         vocab: Some(1234),
     };
-    let summary = pack_tensor(
-        &st_model,
-        &st_out,
-        "per_layer_token_embd.weight",
-        &spec,
-    )
-    .unwrap();
+    let summary = pack_tensor(&st_model, &st_out, "per_layer_token_embd.weight", &spec).unwrap();
     assert_eq!(summary.tensor_names, vec!["per_layer_token_embd.weight"]);
     assert_eq!(summary.source_format, SourceFormat::Safetensors);
     assert_eq!(summary.header.layers, 1);
@@ -770,7 +766,10 @@ fn cli_pack_single_tensor_flag() {
     assert_eq!(img.layers(), 1);
     assert_eq!(img.rows(), rows as u32);
     assert_eq!(img.vocab(), 4321);
-    assert_eq!(img.layer(rows as u32 - 1, 0).unwrap(), layer_pattern(0, rows - 1, layer_bytes).as_slice());
+    assert_eq!(
+        img.layer(rows as u32 - 1, 0).unwrap(),
+        layer_pattern(0, rows - 1, layer_bytes).as_slice()
+    );
     img.verify_data_crc().unwrap();
 
     // --pattern and --tensor are mutually exclusive.

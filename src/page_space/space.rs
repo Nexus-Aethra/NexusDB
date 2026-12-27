@@ -296,6 +296,10 @@ struct SpaceState {
 // SpaceInner
 // ---------------------------------------------------------------------------
 
+/// Generation sequences per page plus `(index, generation, bytes)` for every
+/// currently allocated page, used by snapshot/export and restore.
+pub(crate) type SpaceSnapshot = (Vec<u64>, Vec<(u32, u64, Vec<u8>)>);
+
 pub(crate) struct SpaceInner {
     pub(crate) namespace: Arc<str>,
     pub(crate) name: Arc<str>,
@@ -437,19 +441,21 @@ impl SpaceInner {
     unsafe fn slice_raw(&self, index: u32) -> &[u8] {
         let off = self.page_offset(index);
         debug_assert!(off + self.page_size <= self.backing.len());
-        unsafe {
-            std::slice::from_raw_parts(self.backing.ptr().add(off), self.page_size)
-        }
+        unsafe { std::slice::from_raw_parts(self.backing.ptr().add(off), self.page_size) }
     }
 
     /// SAFETY: caller must hold the exclusive writer bit for this page.
+    ///
+    /// The `&mut [u8]` is synthesized from the raw mmap/boxed backing pointer
+    /// while `&self` is shared; aliasing is excluded by the per-page access
+    /// bitfield (exclusive writer lease), not by Rust borrow checking, so
+    /// `clippy::mut_from_ref` is intentionally allowed for this raw accessor.
     #[inline]
+    #[allow(clippy::mut_from_ref)]
     unsafe fn slice_raw_mut(&self, index: u32) -> &mut [u8] {
         let off = self.page_offset(index);
         debug_assert!(off + self.page_size <= self.backing.len());
-        unsafe {
-            std::slice::from_raw_parts_mut(self.backing.ptr().add(off), self.page_size)
-        }
+        unsafe { std::slice::from_raw_parts_mut(self.backing.ptr().add(off), self.page_size) }
     }
 
     pub(crate) fn with_page_read<R>(
@@ -513,11 +519,7 @@ impl SpaceInner {
     }
 
     /// Run a mutation while a Write lease's exclusive bit is already held.
-    pub(crate) fn with_lease_write_raw<R>(
-        &self,
-        index: u32,
-        f: impl FnOnce(&mut [u8]) -> R,
-    ) -> R {
+    pub(crate) fn with_lease_write_raw<R>(&self, index: u32, f: impl FnOnce(&mut [u8]) -> R) -> R {
         let slice = unsafe { self.slice_raw_mut(index) };
         f(slice)
     }
@@ -585,7 +587,11 @@ impl SpaceInner {
             meta.state.store(STATE_ALLOCATED, Ordering::Release);
             // Zero the fixed page so reused slots never leak old contents.
             unsafe {
-                std::ptr::write_bytes(self.backing.ptr().add(self.page_offset(index)), 0, self.page_size);
+                std::ptr::write_bytes(
+                    self.backing.ptr().add(self.page_offset(index)),
+                    0,
+                    self.page_size,
+                );
             }
             self.stat_allocated.fetch_add(1, Ordering::AcqRel);
             return Ok((index, seq));
@@ -761,7 +767,7 @@ impl SpaceInner {
         }
     }
 
-    pub(crate) fn snapshot_state(&self) -> (Vec<u64>, Vec<(u32, u64, Vec<u8>)>) {
+    pub(crate) fn snapshot_state(&self) -> SpaceSnapshot {
         let seqs = self
             .metas
             .iter()
@@ -938,14 +944,10 @@ impl Drop for PageLease {
             .expect("lease index in bounds");
         let prev = meta.lease_count.fetch_sub(1, Ordering::AcqRel);
         if prev == 1 {
-            self.inner
-                .stat_leased_pages
-                .fetch_sub(1, Ordering::AcqRel);
+            self.inner.stat_leased_pages.fetch_sub(1, Ordering::AcqRel);
             Metrics::dec(&self.inner.metrics.leased_pages, 1);
         }
-        self.inner
-            .stat_lease_count
-            .fetch_sub(1, Ordering::AcqRel);
+        self.inner.stat_lease_count.fetch_sub(1, Ordering::AcqRel);
         match self.mode {
             PageLeaseMode::Read => meta.release_reader(),
             PageLeaseMode::Write => meta.release_writer(),

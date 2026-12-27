@@ -103,8 +103,14 @@ fn relaxed_commits_visible_no_disk_until_flush_then_reopen_and_lock() {
     assert_eq!(buf, d0);
     space.read_into(p1, &mut buf).unwrap();
     assert_eq!(buf, d1);
-    assert_eq!(store.meta_get("model", b"k1").unwrap(), Some(b"v1".to_vec()));
-    assert_eq!(store.meta_get("model", b"k2").unwrap(), Some(b"v2".to_vec()));
+    assert_eq!(
+        store.meta_get("model", b"k1").unwrap(),
+        Some(b"v1".to_vec())
+    );
+    assert_eq!(
+        store.meta_get("model", b"k2").unwrap(),
+        Some(b"v2".to_vec())
+    );
 
     // Relaxed: zero fsync / disk writes before explicit flush.
     let m = store.metrics();
@@ -140,7 +146,10 @@ fn relaxed_commits_visible_no_disk_until_flush_then_reopen_and_lock() {
     // Reopen replays WAL.
     let reopened = open_persistent(&dir, Durability::Relaxed);
     assert_eq!(reopened.list_namespaces(), vec!["model".to_string()]);
-    assert_eq!(reopened.list_page_spaces("model").unwrap(), vec!["kv".to_string()]);
+    assert_eq!(
+        reopened.list_page_spaces("model").unwrap(),
+        vec!["kv".to_string()]
+    );
     let space2 = reopened.page_space("model", "kv").unwrap();
     assert_eq!(space2.stats().allocated_pages, 2);
     let mut buf = vec![0u8; space2.page_size()];
@@ -148,8 +157,14 @@ fn relaxed_commits_visible_no_disk_until_flush_then_reopen_and_lock() {
     assert_eq!(buf, d0);
     space2.read_into(p1, &mut buf).unwrap();
     assert_eq!(buf, d1);
-    assert_eq!(reopened.meta_get("model", b"k1").unwrap(), Some(b"v1".to_vec()));
-    assert_eq!(reopened.meta_get("model", b"k2").unwrap(), Some(b"v2".to_vec()));
+    assert_eq!(
+        reopened.meta_get("model", b"k1").unwrap(),
+        Some(b"v1".to_vec())
+    );
+    assert_eq!(
+        reopened.meta_get("model", b"k2").unwrap(),
+        Some(b"v2".to_vec())
+    );
     drop(space2);
     reopened.close().unwrap();
 
@@ -217,8 +232,14 @@ fn relaxed_checkpoint_persists_snapshot_and_then_wal_tail() {
     let mut buf = vec![0u8; sp2.page_size()];
     sp2.read_into(p0, &mut buf).unwrap();
     assert_eq!(buf, d0);
-    assert_eq!(reopened.meta_get("model", b"cp-key").unwrap(), Some(b"cp-val".to_vec()));
-    assert_eq!(reopened.meta_get("model", b"after-cp").unwrap(), Some(b"tail".to_vec()));
+    assert_eq!(
+        reopened.meta_get("model", b"cp-key").unwrap(),
+        Some(b"cp-val".to_vec())
+    );
+    assert_eq!(
+        reopened.meta_get("model", b"after-cp").unwrap(),
+        Some(b"tail".to_vec())
+    );
     drop(sp2);
     reopened.close().unwrap();
 }
@@ -284,8 +305,14 @@ fn strict_commits_fsync_and_recover_with_partial_wal_tail_and_checkpoint() {
     assert_eq!(buf, d0);
     sp2.read_into(p1, &mut buf).unwrap();
     assert_eq!(buf, pat(sp2.page_size(), 37));
-    assert_eq!(reopened.meta_get("model", b"s1").unwrap(), Some(b"v1".to_vec()));
-    assert_eq!(reopened.meta_get("model", b"s2").unwrap(), Some(b"v2".to_vec()));
+    assert_eq!(
+        reopened.meta_get("model", b"s1").unwrap(),
+        Some(b"v1".to_vec())
+    );
+    assert_eq!(
+        reopened.meta_get("model", b"s2").unwrap(),
+        Some(b"v2".to_vec())
+    );
     assert_eq!(sp2.stats().allocated_pages, 2);
 
     // Checkpoint compacts WAL; subsequent Strict commit is fsynced and replayed.
@@ -302,8 +329,14 @@ fn strict_commits_fsync_and_recover_with_partial_wal_tail_and_checkpoint() {
     let sp3 = reopened2.page_space("model", "kv").unwrap();
     assert_eq!(sp3.stats().allocated_pages, 2);
     sp3.read_into(p0, &mut vec![0u8; sp3.page_size()]).unwrap();
-    assert_eq!(reopened2.meta_get("model", b"s2").unwrap(), Some(b"v2".to_vec()));
-    assert_eq!(reopened2.meta_get("model", b"after-cp").unwrap(), Some(b"v3".to_vec()));
+    assert_eq!(
+        reopened2.meta_get("model", b"s2").unwrap(),
+        Some(b"v2".to_vec())
+    );
+    assert_eq!(
+        reopened2.meta_get("model", b"after-cp").unwrap(),
+        Some(b"v3".to_vec())
+    );
     drop(sp3);
     reopened2.close().unwrap();
 }
@@ -347,8 +380,14 @@ fn atomic_batch_all_or_nothing_fault_injection_cas_and_errors() {
                           d1: &[u8],
                           generation: u64| {
         assert_eq!(store.meta_get("model", b"new-key").unwrap(), None);
-        assert_eq!(store.meta_get("model", b"existing").unwrap(), Some(b"old".to_vec()));
-        assert_eq!(store.meta_get("model", b"keep").unwrap(), Some(b"k".to_vec()));
+        assert_eq!(
+            store.meta_get("model", b"existing").unwrap(),
+            Some(b"old".to_vec())
+        );
+        assert_eq!(
+            store.meta_get("model", b"keep").unwrap(),
+            Some(b"k".to_vec())
+        );
         let mut buf = vec![0u8; 4096];
         space.read_into(p0, &mut buf).unwrap();
         assert_eq!(buf, d0);
@@ -358,7 +397,10 @@ fn atomic_batch_all_or_nothing_fault_injection_cas_and_errors() {
         assert_eq!(space.stats().free_pages, 6);
         assert_eq!(store.stats().allocated_pages, 2);
         assert_eq!(store.stats().global_used_pages, 2);
-        assert_eq!(store.namespace_usage("model").unwrap().generation, generation);
+        assert_eq!(
+            store.namespace_usage("model").unwrap().generation,
+            generation
+        );
     };
     let base_ops = ops();
     for fail_after in 0..=base_ops.len() {
@@ -382,9 +424,15 @@ fn atomic_batch_all_or_nothing_fault_injection_cas_and_errors() {
     assert_eq!(token.ops_applied, 5);
     assert_eq!(token.allocated.len(), 1);
     let new_page = token.allocated[0];
-    assert_eq!(store.meta_get("model", b"new-key").unwrap(), Some(b"new-value".to_vec()));
+    assert_eq!(
+        store.meta_get("model", b"new-key").unwrap(),
+        Some(b"new-value".to_vec())
+    );
     assert_eq!(store.meta_get("model", b"existing").unwrap(), None);
-    assert_eq!(store.meta_get("model", b"keep").unwrap(), Some(b"k".to_vec()));
+    assert_eq!(
+        store.meta_get("model", b"keep").unwrap(),
+        Some(b"k".to_vec())
+    );
     let mut buf = vec![0u8; 4096];
     space.read_into(p0, &mut buf).unwrap();
     assert_eq!(buf, pat(4096, 99));
@@ -400,7 +448,9 @@ fn atomic_batch_all_or_nothing_fault_injection_cas_and_errors() {
 
     // Failing op in the middle rolls back previous meta/page/quota changes.
     let (store2, space2, _p0, _p1, _d0, _d1, gen2) = setup();
-    let lease = space2.lease_page(PageId::new(0, 1), PageLeaseMode::Read).unwrap();
+    let lease = space2
+        .lease_page(PageId::new(0, 1), PageLeaseMode::Read)
+        .unwrap();
     let err = store2
         .atomic_batch(
             "model",
@@ -428,7 +478,9 @@ fn atomic_batch_all_or_nothing_fault_injection_cas_and_errors() {
 
     // Quota failure inside a batch also rolls back earlier metadata/allocations.
     let (store3, space3, _p0, _p1, _d0, _d1, gen3) = setup();
-    store3.set_namespace_quota("model", Quota::pages(2)).unwrap();
+    store3
+        .set_namespace_quota("model", Quota::pages(2))
+        .unwrap();
     let gen_after_quota = store3.namespace_usage("model").unwrap().generation;
     let err = store3
         .atomic_batch(
@@ -450,7 +502,10 @@ fn atomic_batch_all_or_nothing_fault_injection_cas_and_errors() {
     assert_eq!(store3.meta_get("model", b"before-quota").unwrap(), None);
     assert_eq!(store3.meta_get("model", b"after-quota").unwrap(), None);
     assert_eq!(space3.stats().allocated_pages, 2);
-    assert_eq!(store3.namespace_usage("model").unwrap().generation, gen_after_quota);
+    assert_eq!(
+        store3.namespace_usage("model").unwrap().generation,
+        gen_after_quota
+    );
     let _ = (gen3,);
 
     // CAS via expected generation.
@@ -474,7 +529,9 @@ fn atomic_batch_all_or_nothing_fault_injection_cas_and_errors() {
     let dir = tmp.path().join("strict-batch");
     let s = open_persistent(&dir, Durability::Strict);
     s.create_namespace("model", None).unwrap();
-    let sp = s.create_page_space("model", "kv", PageClass::Page4K, 4).unwrap();
+    let sp = s
+        .create_page_space("model", "kv", PageClass::Page4K, 4)
+        .unwrap();
     let before = s.metrics();
     let err = s
         .atomic_batch_with_fault(
@@ -558,7 +615,10 @@ fn savepoints_nested_rollback_release_and_mtp_tentative_flow() {
     ));
     space.read_into(p0, &mut buf).unwrap();
     assert_eq!(buf, d0_mod);
-    assert_eq!(store.meta_get("model", b"prefix/rejected").unwrap(), Some(b"1".to_vec()));
+    assert_eq!(
+        store.meta_get("model", b"prefix/rejected").unwrap(),
+        Some(b"1".to_vec())
+    );
 
     // Rollback to outer savepoint restores everything, including freed page.
     store.rollback_to(sp1).unwrap();
@@ -569,7 +629,10 @@ fn savepoints_nested_rollback_release_and_mtp_tentative_flow() {
     assert_eq!(space.stats().allocated_pages, 2);
     assert_eq!(space.stats().retired_pages, 0);
     assert_eq!(space.stats().free_pages, 14);
-    assert_eq!(store.meta_get("model", b"prefix/0").unwrap(), Some(b"committed".to_vec()));
+    assert_eq!(
+        store.meta_get("model", b"prefix/0").unwrap(),
+        Some(b"committed".to_vec())
+    );
     assert_eq!(store.meta_get("model", b"prefix/rejected").unwrap(), None);
     assert!(matches!(
         space.read_into(pt, &mut buf),
@@ -591,7 +654,10 @@ fn savepoints_nested_rollback_release_and_mtp_tentative_flow() {
     space.write_from(pacc, &pat(4096, 88)).unwrap();
     store.meta_put("model", b"prefix/accepted", b"2").unwrap();
     store.release(sp3).unwrap();
-    assert_eq!(store.meta_get("model", b"prefix/accepted").unwrap(), Some(b"2".to_vec()));
+    assert_eq!(
+        store.meta_get("model", b"prefix/accepted").unwrap(),
+        Some(b"2".to_vec())
+    );
     space.read_into(pacc, &mut buf).unwrap();
     assert_eq!(buf, pat(4096, 88));
     assert_eq!(store.stats().global_used_pages, 3);
@@ -607,7 +673,10 @@ fn savepoints_nested_rollback_release_and_mtp_tentative_flow() {
     let lease = space.lease_page(ple, PageLeaseMode::Read).unwrap();
     let err = store.rollback_to(sp4).unwrap_err();
     assert!(matches!(err, PageError::PageLeased { .. }));
-    assert_eq!(store.meta_get("model", b"leased-rollback").unwrap(), Some(b"x".to_vec()));
+    assert_eq!(
+        store.meta_get("model", b"leased-rollback").unwrap(),
+        Some(b"x".to_vec())
+    );
     assert_eq!(space.stats().allocated_pages, 4);
     drop(lease);
     store.rollback_to(sp4).unwrap();
@@ -628,7 +697,9 @@ fn savepoints_nested_rollback_release_and_mtp_tentative_flow() {
                 .unwrap();
             tentative.push(p);
         }
-        store.meta_put("model", b"tentative", &round.to_le_bytes()).unwrap();
+        store
+            .meta_put("model", b"tentative", &round.to_le_bytes())
+            .unwrap();
         let mode = round % 3;
         if mode == 0 {
             // Entire tentative step rejected.
@@ -652,9 +723,14 @@ fn savepoints_nested_rollback_release_and_mtp_tentative_flow() {
             for p in tentative.iter().skip(accepted) {
                 space.free(*p).unwrap();
             }
-            store.meta_put("model", b"tentative-partial", &round.to_le_bytes()).unwrap();
+            store
+                .meta_put("model", b"tentative-partial", &round.to_le_bytes())
+                .unwrap();
             store.release(sp).unwrap();
-            assert_eq!(space.stats().allocated_pages, base_allocated + accepted as u32);
+            assert_eq!(
+                space.stats().allocated_pages,
+                base_allocated + accepted as u32
+            );
             store.meta_delete("model", b"tentative").unwrap();
             store.meta_delete("model", b"tentative-partial").unwrap();
             for p in tentative.into_iter().take(accepted) {
@@ -662,7 +738,10 @@ fn savepoints_nested_rollback_release_and_mtp_tentative_flow() {
             }
             assert_eq!(space.stats().allocated_pages, base_allocated);
         }
-        assert_eq!(store.stats().global_used_pages as u32, space.stats().allocated_pages);
+        assert_eq!(
+            store.stats().global_used_pages as u32,
+            space.stats().allocated_pages
+        );
     }
     assert_eq!(space.stats().retired_pages, 0);
     assert_eq!(space.stats().free_pages, 16 - base_allocated);
@@ -675,10 +754,15 @@ fn namespace_quota_drop_recycle_deferred_lease_and_two_instance_isolation() {
     let dir_b = tmp.path().join("store-b");
     let a = open_persistent(&dir_a, Durability::Relaxed);
     let b = open_persistent(&dir_b, Durability::Relaxed);
-    a.create_namespace("same", Some(Quota::both(2, 8192))).unwrap();
+    a.create_namespace("same", Some(Quota::both(2, 8192)))
+        .unwrap();
     b.create_namespace("same", None).unwrap();
-    let sa = a.create_page_space("same", "kv", PageClass::Page4K, 8).unwrap();
-    let sb = b.create_page_space("same", "kv", PageClass::Page4K, 8).unwrap();
+    let sa = a
+        .create_page_space("same", "kv", PageClass::Page4K, 8)
+        .unwrap();
+    let sb = b
+        .create_page_space("same", "kv", PageClass::Page4K, 8)
+        .unwrap();
     let pa = sa.alloc().unwrap();
     let pb = sb.alloc().unwrap();
     let da = pat(4096, 3);
@@ -722,7 +806,10 @@ fn namespace_quota_drop_recycle_deferred_lease_and_two_instance_isolation() {
     assert_eq!(report.meta_entries_removed, 1);
     // Existing lease remains readable; old handle cannot allocate/read.
     assert_eq!(lease.as_slice(), da.as_slice());
-    assert!(matches!(sa.alloc(), Err(PageError::SpaceDropped { .. }) | Err(PageError::NamespaceDropped(_))));
+    assert!(matches!(
+        sa.alloc(),
+        Err(PageError::SpaceDropped { .. }) | Err(PageError::NamespaceDropped(_))
+    ));
     assert!(matches!(
         a.page_space("same", "kv"),
         Err(PageError::NamespaceNotFound(_))
@@ -732,7 +819,9 @@ fn namespace_quota_drop_recycle_deferred_lease_and_two_instance_isolation() {
 
     // Global quota / namespace usage recycled: recreate and allocate again.
     a.create_namespace("same", Some(Quota::pages(2))).unwrap();
-    let sa2 = a.create_page_space("same", "kv2", PageClass::Page4K, 4).unwrap();
+    let sa2 = a
+        .create_page_space("same", "kv2", PageClass::Page4K, 4)
+        .unwrap();
     let p1 = sa2.alloc().unwrap();
     let p2 = sa2.alloc().unwrap();
     assert_eq!(sa2.stats().allocated_pages, 2);
@@ -782,7 +871,9 @@ fn metrics_counters_reflect_operations_and_errors() {
     let _ = p2;
     let _ = space.write_from(p, &[0u8; 10]).unwrap_err();
     let _ = space.read_into(p, &mut [0u8; 10]).unwrap_err();
-    let _ = store.atomic_batch("model", &[BatchOp::page_alloc("m")]).unwrap_err();
+    let _ = store
+        .atomic_batch("model", &[BatchOp::page_alloc("m")])
+        .unwrap_err();
     let _ = store.meta_get("missing", b"k").unwrap_err();
 
     let m = store.metrics();

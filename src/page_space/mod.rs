@@ -325,8 +325,13 @@ pub struct PageStoreStats {
 /// One operation in a multi-key atomic batch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BatchOp {
-    MetaPut { key: Vec<u8>, value: Vec<u8> },
-    MetaDelete { key: Vec<u8> },
+    MetaPut {
+        key: Vec<u8>,
+        value: Vec<u8>,
+    },
+    MetaDelete {
+        key: Vec<u8>,
+    },
     /// Allocate a new page; optional `init` bytes are copied into the fresh
     /// page.  The returned page ids are reported in [`CommitToken::allocated`]
     /// in the same order as `PageAlloc` operations in the batch.
@@ -334,7 +339,10 @@ pub enum BatchOp {
         space: String,
         init: Option<Vec<u8>>,
     },
-    PageFree { space: String, page: PageId },
+    PageFree {
+        space: String,
+        page: PageId,
+    },
     PageWrite {
         space: String,
         page: PageId,
@@ -375,11 +383,7 @@ impl BatchOp {
         }
     }
 
-    pub fn page_write(
-        space: impl Into<String>,
-        page: PageId,
-        data: impl Into<Vec<u8>>,
-    ) -> Self {
+    pub fn page_write(space: impl Into<String>, page: PageId, data: impl Into<Vec<u8>>) -> Self {
         Self::PageWrite {
             space: space.into(),
             page,

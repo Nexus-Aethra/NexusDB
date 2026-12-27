@@ -13,9 +13,7 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use nexusdb::{
-    EmbeddedOptions, NexusDb, PageClass, PageLeaseMode, PageStore, PageStoreOptions,
-};
+use nexusdb::{EmbeddedOptions, NexusDb, PageClass, PageLeaseMode, PageStore, PageStoreOptions};
 
 struct TempDir(PathBuf);
 
@@ -98,7 +96,11 @@ fn bench_pagespace() {
     for _ in 0..copy_iters {
         space.write_from(page, &src).unwrap();
     }
-    let ns = report_ns("pagespace_write_from_16k", copy_iters, t.elapsed().as_nanos());
+    let ns = report_ns(
+        "pagespace_write_from_16k",
+        copy_iters,
+        t.elapsed().as_nanos(),
+    );
     report_gbps("pagespace_write_from_16k", copy_iters, page_bytes, ns);
 
     let mut dst = vec![0u8; page_bytes];
@@ -106,7 +108,11 @@ fn bench_pagespace() {
     for _ in 0..copy_iters {
         space.read_into(page, &mut dst).unwrap();
     }
-    let ns = report_ns("pagespace_read_into_16k", copy_iters, t.elapsed().as_nanos());
+    let ns = report_ns(
+        "pagespace_read_into_16k",
+        copy_iters,
+        t.elapsed().as_nanos(),
+    );
     report_gbps("pagespace_read_into_16k", copy_iters, page_bytes, ns);
 
     // Batch gather/scatter curves.
@@ -224,8 +230,8 @@ fn bench_table() {
         .map(|i| format!("bench-key-{i:08}").into_bytes())
         .collect();
     // Warmup.
-    for i in 0..10 {
-        table.set(&keys[i], &value).unwrap();
+    for key in keys.iter().take(10) {
+        table.set(key, &value).unwrap();
     }
     let t = Instant::now();
     for key in &keys {
@@ -254,7 +260,9 @@ fn bench_table() {
 }
 
 fn main() {
-    println!("p1_bench: note=host-CPU release mode; PageSpace=Ephemeral; Table=NexusDb embedded default options (persistent temp dir, Vec<u8> get/set)");
+    println!(
+        "p1_bench: note=host-CPU release mode; PageSpace=Ephemeral; Table=NexusDb embedded default options (persistent temp dir, Vec<u8> get/set)"
+    );
     bench_pagespace();
     bench_table();
 }

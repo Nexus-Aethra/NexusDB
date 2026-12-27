@@ -15,15 +15,15 @@ mod table;
 pub mod vector;
 
 mod ple_support;
-pub use ple;
-pub use ple::{PleBuilder, PleError, PleHeader, PleImage, QuantId, RowLayout, Scalar};
-pub use ple::OpenOptions as PleOpenOptions;
-pub use ple_support::{PleStats, PleTable};
 pub use page_space::{
     BatchOp, CheckpointInfo, ClassStats, CommitToken, DropReport, Durability, EpochGuard,
     NamespaceUsage, PageClass, PageError, PageId, PageLease, PageLeaseMode, PageSpace,
     PageSpaceStats, PageStore, PageStoreOptions, PageStoreStats, Quota, SavepointId, StoreMetrics,
 };
+pub use ple;
+pub use ple::OpenOptions as PleOpenOptions;
+pub use ple::{PleBuilder, PleError, PleHeader, PleImage, QuantId, RowLayout, Scalar};
+pub use ple_support::{PleStats, PleTable};
 
 pub type EmbeddedResult<T> = Result<T, EmbeddedError>;
 

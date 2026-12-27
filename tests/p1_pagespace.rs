@@ -2,9 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
-use nexusdb::{
-    PageClass, PageError, PageId, PageLeaseMode, PageStore, PageStoreOptions, Quota,
-};
+use nexusdb::{PageClass, PageError, PageId, PageLeaseMode, PageStore, PageStoreOptions, Quota};
 
 fn ephemeral_store() -> PageStore {
     PageStore::open(PageStoreOptions::ephemeral()).unwrap()
@@ -54,7 +52,9 @@ fn alloc_free_reuse_generation_views_and_stats() {
         let mut buf = vec![0u8; space.page_size()];
         assert_eq!(space.read_into(*page, &mut buf).unwrap(), space.page_size());
         assert_eq!(&buf, data);
-        space.with_page(*page, |bytes| assert_eq!(bytes, data.as_slice())).unwrap();
+        space
+            .with_page(*page, |bytes| assert_eq!(bytes, data.as_slice()))
+            .unwrap();
         let lease = space.lease_page(*page, PageLeaseMode::Read).unwrap();
         assert_eq!(lease.as_slice(), data.as_slice());
         lease.with_bytes(|bytes| assert_eq!(bytes, data.as_slice()));
@@ -71,7 +71,7 @@ fn alloc_free_reuse_generation_views_and_stats() {
     let mut check = vec![0u8; space.page_size()];
     space.read_into(first, &mut check).unwrap();
     assert_eq!(check, mutated);
-    let bad_read = space.read_into(first, &mut vec![0u8; 16]).unwrap_err();
+    let bad_read = space.read_into(first, &mut [0u8; 16]).unwrap_err();
     assert!(matches!(bad_read, PageError::InvalidBufferLen { .. }));
     let bad_write = space.write_from(first, &[1, 2, 3]).unwrap_err();
     assert!(matches!(bad_write, PageError::InvalidBufferLen { .. }));
@@ -91,7 +91,9 @@ fn alloc_free_reuse_generation_views_and_stats() {
 
     // Fresh allocation is zeroed, then free everything and verify accounting.
     let zero_buf = vec![0u8; space.page_size()];
-    space.with_page(reused, |b| assert_eq!(b, zero_buf.as_slice())).unwrap();
+    space
+        .with_page(reused, |b| assert_eq!(b, zero_buf.as_slice()))
+        .unwrap();
     for (page, _) in &pages[1..] {
         space.free(*page).unwrap();
     }
@@ -106,9 +108,7 @@ fn alloc_free_reuse_generation_views_and_stats() {
     // Stale id validation: out of bounds and future generation.
     let invalid = space.read_into(PageId::new(99, 1), &mut check).unwrap_err();
     assert!(matches!(invalid, PageError::InvalidPageId(_)));
-    let future = space
-        .read_into(PageId::new(0, 99), &mut check)
-        .unwrap_err();
+    let future = space.read_into(PageId::new(0, 99), &mut check).unwrap_err();
     assert!(matches!(future, PageError::StaleGeneration { .. }));
 
     // Active handle prevents close; after drop it succeeds.
@@ -147,7 +147,10 @@ fn lease_protection_conflicts_and_write_lease_views() {
         .write_from(page, &data)
         .expect_err("write_from must fail while read lease exists");
     assert!(matches!(write_err, PageError::PageLeased { .. }));
-    assert_eq!(space.with_page_mut(page, |b| b[0] = 1).unwrap_err().code(), "PAGE_LEASED");
+    assert_eq!(
+        space.with_page_mut(page, |b| b[0] = 1).unwrap_err().code(),
+        "PAGE_LEASED"
+    );
     drop(lease2);
     assert_eq!(space.stats().lease_count, 1);
     assert!(matches!(
@@ -170,10 +173,11 @@ fn lease_protection_conflicts_and_write_lease_views() {
     assert_eq!(wlease.as_slice()[..2], [0xAA, 0xBB]);
     let read_conflict = space.lease_page(page, PageLeaseMode::Read).unwrap_err();
     assert!(matches!(read_conflict, PageError::LeaseConflict { .. }));
-    let with_page_conflict = space
-        .with_page(page, |bytes| bytes[0])
-        .unwrap_err();
-    assert!(matches!(with_page_conflict, PageError::LeaseConflict { .. }));
+    let with_page_conflict = space.with_page(page, |bytes| bytes[0]).unwrap_err();
+    assert!(matches!(
+        with_page_conflict,
+        PageError::LeaseConflict { .. }
+    ));
     assert!(matches!(
         space.free(page).unwrap_err(),
         PageError::PageLeased { .. }
@@ -217,15 +221,17 @@ fn quota_namespace_and_global() {
     space.free(c).unwrap();
 
     // Global quota across namespaces.
-    let store = PageStore::open(
-        PageStoreOptions::ephemeral().with_global_quota(Quota::pages(3)),
-    )
-    .unwrap();
+    let store =
+        PageStore::open(PageStoreOptions::ephemeral().with_global_quota(Quota::pages(3))).unwrap();
     for ns in ["a", "b"] {
         store.create_namespace(ns, None).unwrap();
     }
-    let sa = store.create_page_space("a", "p", PageClass::Page4K, 4).unwrap();
-    let sb = store.create_page_space("b", "p", PageClass::Page4K, 4).unwrap();
+    let sa = store
+        .create_page_space("a", "p", PageClass::Page4K, 4)
+        .unwrap();
+    let sb = store
+        .create_page_space("b", "p", PageClass::Page4K, 4)
+        .unwrap();
     let p1 = sa.alloc().unwrap();
     let p2 = sa.alloc().unwrap();
     let p3 = sb.alloc().unwrap();
@@ -266,7 +272,10 @@ fn batch_gather_scatter_and_error_isolation() {
     let results = space.write_pages(&items);
     assert_eq!(results.len(), 4);
     assert!(results[0].is_ok());
-    assert!(matches!(results[1], Err(PageError::InvalidBufferLen { .. })));
+    assert!(matches!(
+        results[1],
+        Err(PageError::InvalidBufferLen { .. })
+    ));
     let stale = results[2].as_ref().unwrap_err();
     assert!(matches!(stale, PageError::PageNotAllocated(_)));
     assert!(results[3].is_ok());
@@ -287,14 +296,17 @@ fn batch_gather_scatter_and_error_isolation() {
     assert!(matches!(reads[1], Err(PageError::InvalidBufferLen { .. })));
     assert!(matches!(reads[2], Err(PageError::PageNotAllocated(_))));
     assert_eq!(reads[3].as_ref().unwrap(), &4096);
-    drop(buffers);
+    // `buffers` (array of `&mut [u8]`) is not used again; NLL ends the
+    // borrows after `read_pages_into`, so b0/b3 can be inspected directly.
     assert_eq!(b0, d0);
     assert_eq!(b3, d1);
 
     // Correct-size buffer for page 3 and batch of 16 scatter/gather roundtrip.
     let mut b3_full = vec![0u8; 4096];
     let mut bufs: [&mut [u8]; 1] = [&mut b3_full];
-    space.read_pages_into(&[pages[3]], &mut bufs).unwrap()[0].as_ref().unwrap();
+    space.read_pages_into(&[pages[3]], &mut bufs).unwrap()[0]
+        .as_ref()
+        .unwrap();
     let payload = pattern(space.page_size(), 9);
     space.write_from(pages[3], &payload).unwrap();
     let mut batch_items: Vec<(PageId, &[u8])> = Vec::new();
@@ -319,7 +331,10 @@ fn batch_gather_scatter_and_error_isolation() {
         let p = pages[i % pages.len()];
         let mut buf = vec![0u8; 4096];
         space.read_into(p, &mut buf).unwrap();
-        let last_write = (0..16).rev().find(|j| j % pages.len() == i % pages.len()).unwrap();
+        let last_write = (0..16)
+            .rev()
+            .find(|j| j % pages.len() == i % pages.len())
+            .unwrap();
         assert_eq!(buf, owned_payloads[last_write]);
     }
     let _ = d2;
@@ -382,9 +397,7 @@ fn concurrent_readers_and_writers_no_tearing_or_uaf() {
     );
     let pages: Arc<Vec<PageId>> = Arc::new((0..8).map(|_| space.alloc().unwrap()).collect());
     for p in pages.iter() {
-        space
-            .write_from(*p, &vec![7u8; space.page_size()])
-            .unwrap();
+        space.write_from(*p, &vec![7u8; space.page_size()]).unwrap();
     }
     let stop = Arc::new(AtomicBool::new(false));
     let mut handles = Vec::new();
@@ -509,7 +522,11 @@ fn long_alloc_free_pressure_has_no_leak() {
         .unwrap();
     let mut buf = vec![0u8; space.page_size()];
     for i in 0..1500u32 {
-        let guard = if i % 17 == 0 { Some(space.pin_epoch()) } else { None };
+        let guard = if i % 17 == 0 {
+            Some(space.pin_epoch())
+        } else {
+            None
+        };
         let page = space.alloc().unwrap();
         let fill = (i % 251) as u8;
         buf.fill(fill);
