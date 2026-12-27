@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::process::ExitCode;
 
-use ple::import::{PackSpec, pack, parse_source};
+use ple::import::{PackSpec, TensorPackSpec, pack, pack_tensor, parse_source};
 
 fn main() -> ExitCode {
     match run() {
@@ -38,7 +38,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 fn print_usage() {
     eprintln!(
-        "usage:\n  ple_tool inspect <model-file> [--filter <substr>]\n  ple_tool pack --in <model-file> --out <file.ple> --pattern 'blk.{{layer}}.ple.weight' [--layers N] [--dim N] [--rows N] [--vocab N]"
+        "usage:\n  ple_tool inspect <model-file> [--filter <substr>]\n  ple_tool pack --in <model-file> --out <file.ple> (--pattern 'blk.{{layer}}.ple.weight' | --tensor <name>) [--layers N] [--dim N] [--rows N] [--vocab N]\n\n  --tensor packs one explicitly named tensor (e.g. Qwen4 per_layer_token_embd.weight)\n  as a single-layer .ple image; --layers, if given, must be 1."
     );
 }
 
@@ -111,9 +111,6 @@ fn pack_cmd(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
     let input = flags.get("in").ok_or("pack requires --in <model-file>")?;
     let output = flags.get("out").ok_or("pack requires --out <file.ple>")?;
-    let pattern = flags
-        .get("pattern")
-        .ok_or("pack requires --pattern with {layer}")?;
     let parse_u16 = |name: &str| -> Result<Option<u16>, Box<dyn std::error::Error>> {
         match flags.get(name) {
             Some(value) => Ok(Some(
@@ -134,14 +131,35 @@ fn pack_cmd(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             None => Ok(None),
         }
     };
-    let spec = PackSpec {
-        pattern: pattern.clone(),
-        layers: parse_u16("layers")?,
-        dim: parse_u32("dim")?,
-        rows: parse_u32("rows")?,
-        vocab: parse_u32("vocab")?,
+    let pattern = flags.get("pattern");
+    let tensor = flags.get("tensor");
+    let summary = match (pattern, tensor) {
+        (Some(_), Some(_)) => {
+            return Err("pack accepts either --pattern or --tensor, not both".into());
+        }
+        (None, None) => {
+            return Err("pack requires --pattern with {layer} or --tensor <name>".into());
+        }
+        (Some(pattern), None) => {
+            let spec = PackSpec {
+                pattern: pattern.clone(),
+                layers: parse_u16("layers")?,
+                dim: parse_u32("dim")?,
+                rows: parse_u32("rows")?,
+                vocab: parse_u32("vocab")?,
+            };
+            pack(Path::new(input), Path::new(output), &spec)?
+        }
+        (None, Some(tensor)) => {
+            let spec = TensorPackSpec {
+                layers: parse_u16("layers")?,
+                dim: parse_u32("dim")?,
+                rows: parse_u32("rows")?,
+                vocab: parse_u32("vocab")?,
+            };
+            pack_tensor(Path::new(input), Path::new(output), tensor, &spec)?
+        }
     };
-    let summary = pack(Path::new(input), Path::new(output), &spec)?;
     println!(
         "packed {} -> {} ({})",
         input,
