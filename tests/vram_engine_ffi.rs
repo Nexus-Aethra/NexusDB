@@ -197,6 +197,66 @@ fn key(session: u32, layer: u32, kind: PageKind, logical: u32) -> SiVramPageKey 
 }
 
 #[test]
+fn c_abi_backend_driver_contract_is_mandatory() {
+    // Kernel/driver contract: every mandatory backend op and the ABI version
+    // must be present, otherwise si_vram_engine_create fails closed.
+    let h = Harness::new();
+    let base = *h._ops;
+    let store = SiVramStoreConfig {
+        enabled: 0,
+        durability: 0,
+        capacity_pages: 0,
+        reserved0: 0,
+        data_dir: ptr::null(),
+        namespace: ptr::null(),
+        space: ptr::null(),
+    };
+    let try_ops = |ops: &mut SiVramBackendOps| -> i32 {
+        let cfg = SiVramConfig {
+            page_bytes: PAGE as u64,
+            hbm_bytes_limit: 0,
+            host_ram_bytes_limit: 0,
+            store_bytes_limit: 0,
+            pinned_staging_bytes: 0,
+            backend: &mut *ops,
+            store,
+        };
+        let mut engine: *mut SiVramEngine = ptr::null_mut();
+        let rc = unsafe { si_vram_engine_create(&cfg, &mut engine) };
+        if rc == SI_VRAM_OK && !engine.is_null() {
+            unsafe { si_vram_engine_destroy(engine) };
+        }
+        rc
+    };
+
+    let mut ok = base;
+    assert_eq!(try_ops(&mut ok), SI_VRAM_OK, "complete driver accepted");
+
+    let mut missing = base;
+    missing.allocate = None;
+    assert_eq!(try_ops(&mut missing), SI_VRAM_ERR_INVALID_ARGUMENT);
+    let mut missing = base;
+    missing.deallocate = None;
+    assert_eq!(try_ops(&mut missing), SI_VRAM_ERR_INVALID_ARGUMENT);
+    let mut missing = base;
+    missing.read_slot = None;
+    assert_eq!(try_ops(&mut missing), SI_VRAM_ERR_INVALID_ARGUMENT);
+    let mut missing = base;
+    missing.write_slot = None;
+    assert_eq!(try_ops(&mut missing), SI_VRAM_ERR_INVALID_ARGUMENT);
+    let mut missing = base;
+    missing.begin_copy = None;
+    assert_eq!(try_ops(&mut missing), SI_VRAM_ERR_INVALID_ARGUMENT);
+    let mut missing = base;
+    missing.poll_fence = None;
+    assert_eq!(try_ops(&mut missing), SI_VRAM_ERR_INVALID_ARGUMENT);
+
+    let mut bad_abi = base;
+    bad_abi.abi_version = SI_VRAM_BACKEND_ABI_VERSION + 1;
+    assert_eq!(try_ops(&mut bad_abi), SI_VRAM_ERR_INVALID_ARGUMENT);
+}
+
+#[test]
 fn c_abi_engine_lifecycle_and_page_flow() {
     // create failures are fail-closed
     let mut engine: *mut SiVramEngine = ptr::null_mut();

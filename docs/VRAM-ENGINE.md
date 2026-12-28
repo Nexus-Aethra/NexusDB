@@ -424,3 +424,30 @@ and `tests/vram_engine_ffi.rs`:
   internally from config; needs memory-side owner confirmation).
 - Windows `cdylib` export/MSVC link validation in CI (not verified on the
   Linux review host).
+
+## Backend driver contract (kernel/driver boundary)
+
+NexusDB vram-engine is the "kernel" side of the GPU memory split: it owns
+logical pages, tiers, catalog, PTE, leases/fences and quotas, but it never
+calls HIP/ROCm/CUDA directly.  The device-specific "driver" lives in
+`plugins/shallow-infra-backend-*` (e.g. `shallow-infra-backend-mi50`).
+
+The mandatory kernel-facing vtable is `si_vram_backend_ops_t` in
+`include/nexusdb_vram_engine.h`:
+`allocate`, `deallocate`, `read_slot`, `write_slot`, `begin_copy`,
+`poll_fence` plus `abi_version == SI_VRAM_BACKEND_ABI_VERSION`.
+
+Every backend plugin must:
+1. implement the versioned pure-C hardware driver contract
+   `si_backend_driver_api_t` (`probe/open_card/close_card/mem_info`,
+   `hbm_alloc/free`, `host_alloc/free`, H2D/D2H/D2D/memset, stream/event,
+   `begin_copy/poll_fence/release_fence`, `device_sync`);
+2. export `si_backend_driver_api()` /
+   `si_backend_driver_contract_version()`;
+3. be adapted by `shallow-infra-memory` (`VramBackendAdapter`,
+   `DriverMemoryBackend`) into `si_vram_backend_ops_t` — the backend plugin
+   never sees logical pages or NexusDB policy, and NexusDB never sees HIP.
+
+`si_vram_engine_create` validates the ABI version and all six callbacks and
+returns `SI_VRAM_ERR_INVALID_ARGUMENT` fail-closed when any is missing
+(`tests/vram_engine_ffi.rs::c_abi_backend_driver_contract_is_mandatory`).
