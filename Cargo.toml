@@ -23,6 +23,7 @@ edition = "2024"
 [lib]
 name = "nexusdb"
 path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
 
 [features]
 default = ["ple-import"]
