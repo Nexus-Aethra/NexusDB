@@ -104,11 +104,11 @@ pub unsafe extern "C" fn si_vram_find_object(
     };
     match e.engine.find_object(class, session_id, layer) {
         Some(id) => {
-            if let Err(rc) = unsafe { write_out(out_object_id, id) } {
-                return e.fail_msg(rc, "out_object_id is null");
-            }
             if !out_found.is_null() {
                 unsafe { *out_found = 1 };
+            }
+            if let Err(rc) = unsafe { write_out(out_object_id, id) } {
+                return e.fail_msg(rc, "out_object_id is null");
             }
             e.record_ok();
             SI_VRAM_OK

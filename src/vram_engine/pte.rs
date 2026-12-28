@@ -92,10 +92,13 @@ pub fn device_lookup(
     {
         return INVALID_PAGE;
     }
-    if let Some(page_gen) = page_generations.get(pte.phys_page as usize)
-        && *page_gen != pte.generation
-    {
-        return INVALID_PAGE;
+    if num_phys_pages > 0 {
+        let Some(page_gen) = page_generations.get(pte.phys_page as usize) else {
+            return INVALID_PAGE;
+        };
+        if *page_gen != pte.generation {
+            return INVALID_PAGE;
+        }
     }
     pte.phys_page
 }

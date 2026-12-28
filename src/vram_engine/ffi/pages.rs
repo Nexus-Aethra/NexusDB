@@ -371,6 +371,9 @@ pub unsafe extern "C" fn si_vram_poll(engine: *mut SiVramEngine, out_completed: 
     if !out_completed.is_null() {
         unsafe { *out_completed = n };
     }
+    if let Some(msg) = e.engine.take_poll_error() {
+        return e.fail_msg(SI_VRAM_ERR_BACKEND, &msg);
+    }
     e.record_ok();
     SI_VRAM_OK
 }

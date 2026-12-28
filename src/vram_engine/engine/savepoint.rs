@@ -1,6 +1,8 @@
 use super::ops::*;
 use super::*;
 
+const MAX_SAVEPOINTS: usize = 16;
+
 pub(super) fn snapshot_page(inner: &Inner, page: &Page) -> Result<PageSnapshot, VramError> {
     let backend = inner.backend();
     let bytes = page.bytes;
@@ -52,8 +54,26 @@ pub(super) fn snapshot_page(inner: &Inner, page: &Page) -> Result<PageSnapshot, 
 }
 
 pub(super) fn create_savepoint_locked(inner: &mut Inner) -> Result<u64, VramError> {
-    if inner.pages.values().any(|p| p.pending) {
+    // Snapshotting reads device slots synchronously, so no page may have an
+    // in-flight op, active lease, fence-bound retirement or in-use flag.
+    for page in inner.pages.values() {
+        if page.pending {
+            return Err(VramError::Busy);
+        }
+        if page.lease_count > 0 || page.fence_retiring {
+            return Err(VramError::LeaseConflict);
+        }
+        if page.in_use {
+            return Err(VramError::Protected);
+        }
+    }
+    if !inner.pending_ops.is_empty() {
         return Err(VramError::Busy);
+    }
+    if inner.savepoints.len() >= MAX_SAVEPOINTS {
+        return Err(VramError::InvalidState(format!(
+            "savepoint limit reached ({MAX_SAVEPOINTS})"
+        )));
     }
     let mut pages = BTreeMap::new();
     for page in inner.pages.values() {
@@ -74,6 +94,21 @@ struct PreparedPage {
     hbm_slot: Option<u32>,
     ram_slot: Option<u32>,
     store_page: Option<PageId>,
+    store_reused: bool,
+}
+
+fn cleanup_prepared(inner: &mut Inner, pp: &PreparedPage) {
+    if let Some(slot) = pp.hbm_slot {
+        release_slot(inner, MemoryTier::Hbm, slot);
+    }
+    if let Some(slot) = pp.ram_slot {
+        release_slot(inner, MemoryTier::HostRam, slot);
+    }
+    if let Some(page) = pp.store_page
+        && !pp.store_reused
+    {
+        release_store_page(inner, page);
+    }
 }
 
 pub(super) fn rollback_locked(inner: &mut Inner, savepoint_id: u64) -> Result<(), VramError> {
@@ -87,7 +122,7 @@ pub(super) fn rollback_locked(inner: &mut Inner, savepoint_id: u64) -> Result<()
     for page in inner.pages.values() {
         ensure_mutable(page)?;
     }
-    if !inner.pending_ops.is_empty() {
+    if !inner.pending_ops.is_empty() || !inner.pending_retires.is_empty() {
         return Err(VramError::Busy);
     }
     let snapshot_pages = inner.savepoints[idx].pages.clone();
@@ -128,9 +163,12 @@ pub(super) fn rollback_locked(inner: &mut Inner, savepoint_id: u64) -> Result<()
             });
         }
     }
-    let backend = inner.backend();
-    // Prepare fresh copies without touching current state.
+    // Prepare fresh copies without touching current state.  Store pages that
+    // already exist for the same page id are reused in place (with a backup
+    // for rollback of the overwrite) so a full Store capacity does not block
+    // rollback.
     let mut prepared: Vec<PreparedPage> = Vec::new();
+    let mut backups: Vec<(PageId, Vec<u8>)> = Vec::new();
     let mut prep_err: Option<VramError> = None;
     for snap in snapshot_pages.values() {
         let existing_gen = inner.pages.get(&snap.id).map(|p| p.generation).unwrap_or(0);
@@ -144,6 +182,7 @@ pub(super) fn rollback_locked(inner: &mut Inner, savepoint_id: u64) -> Result<()
             .get(&snap.id)
             .map(|p| p.ram_copy_gen)
             .unwrap_or(0);
+        let existing_store = inner.pages.get(&snap.id).and_then(|p| p.store);
         let mut pp = PreparedPage {
             snapshot: snap.clone(),
             generation: ExistingGen::next(existing_gen, snap.generation),
@@ -152,15 +191,20 @@ pub(super) fn rollback_locked(inner: &mut Inner, savepoint_id: u64) -> Result<()
             hbm_slot: None,
             ram_slot: None,
             store_page: None,
+            store_reused: false,
         };
         let mut ok = true;
         if let Some(h) = &snap.hbm {
-            match backend.allocate(MemoryTier::Hbm, bytes) {
+            match inner.backend().allocate(MemoryTier::Hbm, bytes) {
                 Ok(slot) => {
-                    if backend.write_slot(MemoryTier::Hbm, slot, &h.data).is_ok() {
+                    if inner
+                        .backend()
+                        .write_slot(MemoryTier::Hbm, slot, &h.data)
+                        .is_ok()
+                    {
                         pp.hbm_slot = Some(slot);
                     } else {
-                        let _ = backend.deallocate(MemoryTier::Hbm, slot);
+                        release_slot(inner, MemoryTier::Hbm, slot);
                         ok = false;
                     }
                 }
@@ -171,15 +215,16 @@ pub(super) fn rollback_locked(inner: &mut Inner, savepoint_id: u64) -> Result<()
             }
         }
         if ok && let Some(r) = &snap.ram {
-            match backend.allocate(MemoryTier::HostRam, bytes) {
+            match inner.backend().allocate(MemoryTier::HostRam, bytes) {
                 Ok(slot) => {
-                    if backend
+                    if inner
+                        .backend()
                         .write_slot(MemoryTier::HostRam, slot, &r.data)
                         .is_ok()
                     {
                         pp.ram_slot = Some(slot);
                     } else {
-                        let _ = backend.deallocate(MemoryTier::HostRam, slot);
+                        release_slot(inner, MemoryTier::HostRam, slot);
                         ok = false;
                     }
                 }
@@ -190,62 +235,95 @@ pub(super) fn rollback_locked(inner: &mut Inner, savepoint_id: u64) -> Result<()
             }
         }
         if ok && let Some(s) = &snap.store {
-            match inner.store.as_ref() {
-                Some(store) => match store.alloc() {
-                    Ok(page) => match store.write(page, &s.data) {
-                        Ok(()) => pp.store_page = Some(page),
+            if let Some(existing) = existing_store {
+                let backup = {
+                    let mut buf = vec![0u8; bytes];
+                    match inner.store.as_ref() {
+                        Some(store) => match store.read(existing.page, &mut buf) {
+                            Ok(()) => Some(buf),
+                            Err(err) => {
+                                prep_err = Some(err);
+                                None
+                            }
+                        },
+                        None => {
+                            prep_err = Some(VramError::Unsupported);
+                            None
+                        }
+                    }
+                };
+                if let Some(buf) = backup {
+                    pp.store_page = Some(existing.page);
+                    pp.store_reused = true;
+                    backups.push((existing.page, buf));
+                } else {
+                    ok = false;
+                }
+            } else {
+                match inner.store.as_ref() {
+                    Some(store) => match store.alloc() {
+                        Ok(page) => match store.write(page, &s.data) {
+                            Ok(()) => pp.store_page = Some(page),
+                            Err(err) => {
+                                release_store_page(inner, page);
+                                prep_err = Some(err);
+                                ok = false;
+                            }
+                        },
                         Err(err) => {
-                            let _ = store.free(page);
                             prep_err = Some(err);
                             ok = false;
                         }
                     },
-                    Err(err) => {
-                        prep_err = Some(err);
+                    None => {
+                        prep_err = Some(VramError::Unsupported);
                         ok = false;
                     }
-                },
-                None => {
-                    prep_err = Some(VramError::Unsupported);
-                    ok = false;
                 }
             }
         }
         if ok {
             prepared.push(pp);
         } else {
-            // Free any copies prepared for this page and abort.
-            if let Some(slot) = pp.hbm_slot {
-                let _ = backend.deallocate(MemoryTier::Hbm, slot);
-            }
-            if let Some(slot) = pp.ram_slot {
-                let _ = backend.deallocate(MemoryTier::HostRam, slot);
-            }
-            if let Some(page) = pp.store_page
-                && let Some(store) = inner.store.as_ref()
-            {
-                let _ = store.free(page);
-            }
+            cleanup_prepared(inner, &pp);
             break;
         }
     }
     if prepared.len() != snapshot_pages.len() {
         for pp in &prepared {
-            if let Some(slot) = pp.hbm_slot {
-                let _ = backend.deallocate(MemoryTier::Hbm, slot);
-            }
-            if let Some(slot) = pp.ram_slot {
-                let _ = backend.deallocate(MemoryTier::HostRam, slot);
-            }
-            if let Some(page) = pp.store_page
-                && let Some(store) = inner.store.as_ref()
-            {
-                let _ = store.free(page);
-            }
+            cleanup_prepared(inner, pp);
         }
         return Err(prep_err.unwrap_or_else(|| VramError::Backend("rollback prep failed".into())));
     }
-    // Free every current copy and drop newer pages.
+    // Overwrite reused Store pages now that all allocations succeeded.  On
+    // failure restore every reused page from its backup and abort unchanged.
+    for pp in &prepared {
+        if pp.store_reused {
+            let snap = &pp.snapshot;
+            let Some(s) = &snap.store else { continue };
+            let Some(page) = pp.store_page else { continue };
+            let Some(store) = inner.store.as_ref() else {
+                continue;
+            };
+            if let Err(err) = store.write(page, &s.data) {
+                if let Some(store) = inner.store.as_ref() {
+                    for (backup_page, data) in &backups {
+                        let _ = store.write(*backup_page, data);
+                    }
+                }
+                for pp in &prepared {
+                    cleanup_prepared(inner, pp);
+                }
+                return Err(err);
+            }
+        }
+    }
+    let reused_pages: Vec<PageId> = prepared
+        .iter()
+        .filter(|pp| pp.store_reused)
+        .filter_map(|pp| pp.store_page)
+        .collect();
+    // Free every current copy (except reused Store pages) and drop newer pages.
     let current_ids: Vec<u64> = inner.pages.keys().copied().collect();
     for id in current_ids {
         let (hbm, ram, store, key) = {
@@ -253,15 +331,15 @@ pub(super) fn rollback_locked(inner: &mut Inner, savepoint_id: u64) -> Result<()
             (p.hbm, p.ram, p.store, p.key)
         };
         if let Some(c) = hbm {
-            let _ = backend.deallocate(MemoryTier::Hbm, c.slot);
+            release_slot(inner, MemoryTier::Hbm, c.slot);
         }
         if let Some(c) = ram {
-            let _ = backend.deallocate(MemoryTier::HostRam, c.slot);
+            release_slot(inner, MemoryTier::HostRam, c.slot);
         }
         if let Some(s) = store
-            && let Some(store_tier) = inner.store.as_ref()
+            && !reused_pages.contains(&s.page)
         {
-            let _ = store_tier.free(s.page);
+            release_store_page(inner, s.page);
         }
         inner.pages.remove(&id);
         if inner.key_index.get(&key) == Some(&id) {
@@ -274,7 +352,7 @@ pub(super) fn rollback_locked(inner: &mut Inner, savepoint_id: u64) -> Result<()
     // Install prepared pages.
     for pp in prepared {
         let snap = &pp.snapshot;
-        let page = Page {
+        let mut page = Page {
             id: snap.id,
             key: snap.key,
             bytes: snap.bytes,
@@ -300,6 +378,7 @@ pub(super) fn rollback_locked(inner: &mut Inner, savepoint_id: u64) -> Result<()
             pinned: false,
             in_use: false,
             pending: false,
+            fence_retiring: false,
         };
         if page.hbm.is_some() {
             inner.usage.hbm += bytes;
@@ -312,7 +391,6 @@ pub(super) fn rollback_locked(inner: &mut Inner, savepoint_id: u64) -> Result<()
             inner.usage.store += bytes;
         }
         inner.stats.page_generation_bumps += 1;
-        let mut page = page;
         page.recompute_state();
         inner.key_index.insert(page.key, page.id);
         inner.pages.insert(page.id, page);
@@ -332,11 +410,26 @@ impl ExistingGen {
     }
 }
 
+fn cleanup_clone(inner: &mut Inner, hbm: Option<u32>, ram: Option<u32>, store: Option<PageId>) {
+    if let Some(s) = hbm {
+        release_slot(inner, MemoryTier::Hbm, s);
+    }
+    if let Some(s) = ram {
+        release_slot(inner, MemoryTier::HostRam, s);
+    }
+    if let Some(p) = store {
+        release_store_page(inner, p);
+    }
+}
+
 pub(super) fn cow_clone_locked(inner: &mut Inner, page_id: u64) -> Result<u64, VramError> {
     let src = {
         let page = inner.pages.get(&page_id).ok_or(VramError::NotFound)?;
         if page.pending {
             return Err(VramError::Busy);
+        }
+        if page.lease_count > 0 || page.fence_retiring {
+            return Err(VramError::LeaseConflict);
         }
         if !page.has_copy() {
             return Err(VramError::Unmapped);
@@ -345,23 +438,9 @@ pub(super) fn cow_clone_locked(inner: &mut Inner, page_id: u64) -> Result<u64, V
     };
     let snap = snapshot_page(inner, &src)?;
     let bytes = src.bytes;
-    let backend = inner.backend();
     let mut hbm_slot = None;
     let mut ram_slot = None;
     let mut store_page = None;
-    let cleanup = |inner: &mut Inner, hbm: Option<u32>, ram: Option<u32>, store: Option<PageId>| {
-        if let Some(s) = hbm {
-            let _ = inner.backend.deallocate(MemoryTier::Hbm, s);
-        }
-        if let Some(s) = ram {
-            let _ = inner.backend.deallocate(MemoryTier::HostRam, s);
-        }
-        if let Some(p) = store
-            && let Some(st) = inner.store.as_ref()
-        {
-            let _ = st.free(p);
-        }
-    };
     check_tier_quota(
         inner,
         MemoryTier::Hbm,
@@ -381,48 +460,51 @@ pub(super) fn cow_clone_locked(inner: &mut Inner, page_id: u64) -> Result<u64, V
         bytes * usize::from(snap.store.is_some()),
     )?;
     if let Some(h) = &snap.hbm {
-        let slot = match backend.allocate(MemoryTier::Hbm, bytes) {
+        let slot = match inner.backend().allocate(MemoryTier::Hbm, bytes) {
             Ok(s) => s,
             Err(err) => {
-                cleanup(inner, hbm_slot, ram_slot, store_page);
+                cleanup_clone(inner, hbm_slot, ram_slot, store_page);
                 return Err(err);
             }
         };
         hbm_slot = Some(slot);
-        if let Err(err) = backend.write_slot(MemoryTier::Hbm, slot, &h.data) {
-            cleanup(inner, hbm_slot, ram_slot, store_page);
+        if let Err(err) = inner.backend().write_slot(MemoryTier::Hbm, slot, &h.data) {
+            cleanup_clone(inner, hbm_slot, ram_slot, store_page);
             return Err(err);
         }
     }
     if let Some(r) = &snap.ram {
-        let slot = match backend.allocate(MemoryTier::HostRam, bytes) {
+        let slot = match inner.backend().allocate(MemoryTier::HostRam, bytes) {
             Ok(s) => s,
             Err(err) => {
-                cleanup(inner, hbm_slot, ram_slot, store_page);
+                cleanup_clone(inner, hbm_slot, ram_slot, store_page);
                 return Err(err);
             }
         };
         ram_slot = Some(slot);
-        if let Err(err) = backend.write_slot(MemoryTier::HostRam, slot, &r.data) {
-            cleanup(inner, hbm_slot, ram_slot, store_page);
+        if let Err(err) = inner
+            .backend()
+            .write_slot(MemoryTier::HostRam, slot, &r.data)
+        {
+            cleanup_clone(inner, hbm_slot, ram_slot, store_page);
             return Err(err);
         }
     }
     if let Some(s) = &snap.store {
         let Some(store) = inner.store.as_ref() else {
-            cleanup(inner, hbm_slot, ram_slot, store_page);
+            cleanup_clone(inner, hbm_slot, ram_slot, store_page);
             return Err(VramError::Unsupported);
         };
         let p = match store.alloc() {
             Ok(p) => p,
             Err(err) => {
-                cleanup(inner, hbm_slot, ram_slot, store_page);
+                cleanup_clone(inner, hbm_slot, ram_slot, store_page);
                 return Err(err);
             }
         };
         store_page = Some(p);
         if let Err(err) = store.write(p, &s.data) {
-            cleanup(inner, hbm_slot, ram_slot, store_page);
+            cleanup_clone(inner, hbm_slot, ram_slot, store_page);
             return Err(err);
         }
     }
@@ -454,6 +536,7 @@ pub(super) fn cow_clone_locked(inner: &mut Inner, page_id: u64) -> Result<u64, V
         pinned: false,
         in_use: false,
         pending: false,
+        fence_retiring: false,
     };
     if page.hbm.is_some() {
         inner.usage.hbm += bytes;

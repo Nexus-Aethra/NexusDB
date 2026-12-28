@@ -67,6 +67,7 @@ struct MockInner {
     completed: HashMap<FenceId, bool>,
     failed_begin: bool,
     fail_next_poll_copy: bool,
+    fail_next_dealloc: Option<MemoryTier>,
     failed_polls: HashMap<FenceId, String>,
     next_fence: FenceId,
     pub allocations: u64,
@@ -122,6 +123,12 @@ impl MockTierBackend {
     /// Make the next accepted copy report a failed fence on poll.
     pub fn fail_next_copy_on_poll(&self) {
         self.lock().fail_next_poll_copy = true;
+    }
+
+    /// Make the next `deallocate` for `tier` fail once (the slot stays live
+    /// so a retry can succeed).
+    pub fn fail_next_deallocate(&self, tier: MemoryTier) {
+        self.lock().fail_next_dealloc = Some(tier);
     }
 
     /// Complete one pending copy copy-back (FIFO by fence id).
@@ -233,6 +240,10 @@ impl TierBackend for MockTierBackend {
 
     fn deallocate(&self, tier: MemoryTier, slot: u32) -> Result<(), VramError> {
         let mut g = self.lock();
+        if g.fail_next_dealloc == Some(tier) {
+            g.fail_next_dealloc = None;
+            return Err(VramError::Backend("injected deallocate failure".into()));
+        }
         if g.slots.remove(&(tier, slot)).is_none() {
             return Err(VramError::Backend(format!(
                 "double free or unknown slot {slot} in {tier}"

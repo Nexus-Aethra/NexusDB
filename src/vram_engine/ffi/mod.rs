@@ -310,6 +310,7 @@ pub struct SiVramPageInfo {
     pub dirty: u32,
     pub pinned: u32,
     pub leased: u32,
+    pub retiring: u32,
     pub bytes: u64,
     pub host_ram_ptr: *mut c_void,
 }
@@ -442,8 +443,9 @@ const _: () = {
     assert!(size_of::<SiVramConfig>() == 88);
     assert!(offset_of!(SiVramConfig, backend) == 40);
     assert!(offset_of!(SiVramConfig, store) == 48);
-    assert!(size_of::<SiVramPageInfo>() == 72);
-    assert!(offset_of!(SiVramPageInfo, host_ram_ptr) == 64);
+    assert!(size_of::<SiVramPageInfo>() == 80);
+    assert!(offset_of!(SiVramPageInfo, bytes) == 64);
+    assert!(offset_of!(SiVramPageInfo, host_ram_ptr) == 72);
     assert!(size_of::<SiVramQuota>() == 32);
     assert!(size_of::<SiVramStats>() == 104);
     assert!(size_of::<SiVramCopyRecord>() == 24);
@@ -531,6 +533,7 @@ fn info_to_c(info: &TierPageInfo) -> SiVramPageInfo {
         dirty: u32::from(info.dirty),
         pinned: u32::from(info.pinned),
         leased: u32::from(info.leased),
+        retiring: u32::from(info.retiring),
         bytes: info.bytes as u64,
         host_ram_ptr: info.host_ram_ptr as *mut c_void,
     }

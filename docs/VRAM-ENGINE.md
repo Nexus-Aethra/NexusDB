@@ -127,9 +127,16 @@ generation, HBM slot (`INVALID_PAGE` when absent) and bytes.
 - Dirty demote without a Host RAM fallback returns `NoFallback`; dirty Host RAM
   demote writes back to a Store page when Store is configured (otherwise
   `NoFallback`).
-- Lease release accepts an optional compute `fence`: a pending retire record is
-  installed and only `poll()` (after the fence becomes ready) may demote/free
-  the HBM copy. A failed retire fence leaves the page untouched.
+- Lease release accepts an optional compute `fence` (non-zero): a pending
+  retire record is installed and the page stays protected (`InUse`,
+  `TierPageInfo::retiring = true`, `fence_retiring` guard) until `poll()`
+  observes the fence ready and demotes/frees the HBM copy. While retiring, all
+  mutation/rollback/snapshot entries fail closed (`LeaseConflict`), and a new
+  fence-bound release is refused (`Busy`); a non-fence lease release may still
+  drain remaining leases. A failed retire fence leaves the HBM copy intact,
+  clears the retiring guard, increments `failed_ops`, and surfaces the error
+  via `VramEngine::take_poll_error()` / `si_vram_poll` last error. A failed
+  retire is not silently dropped.
 
 `DoubleBufferedPteTable` publishes a page table for device lookup:
 
@@ -142,8 +149,12 @@ generation, HBM slot (`INVALID_PAGE` when absent) and bytes.
   physical page range, matching page generation, and optional page kind
   (`PageKind::Kv` etc.); any mismatch returns `INVALID_PAGE` (0xFFFF_FFFF).
 - `VramEngine::hbm_pte(page_id)` builds the active HBM PTE (returns `Unmapped`
-  when no HBM copy exists). The device adapter reads the published PTE table
-  without calling back into the engine on the hot path.
+  when no HBM copy exists, `Busy` while an op is pending/retiring). The device
+  adapter reads the published PTE table without calling back into the engine
+  on the hot path.
+- `device_lookup` fails closed on a non-empty generation slice that is shorter
+  than the physical index; an empty slice skips the generation check (matching
+  the C++ fast-path convention).
 
 ## Quotas, leases, savepoints and COW
 
@@ -164,15 +175,24 @@ generation, HBM slot (`INVALID_PAGE` when absent) and bytes.
   quota).
 - Savepoints (`create_savepoint` / `rollback_to_savepoint` /
   `release_savepoint`) snapshot page metadata and copy bytes from all present
-  tiers. Creation is refused while any op is in flight (`Busy`). Rollback
-  validates every page is mutable (no lease/pin/in-use/pending), pre-allocates
-  replacement copies, then atomically restores the snapshot, removes pages
-  created after the savepoint, advances generations, and keeps the target
-  savepoint active (dropping only later savepoints). This phase stores eager
-  copies (not shared COW extents) — semantics are correct, cost is O(bytes).
+  tiers. Creation is refused while any op is in flight (`Busy`), while any
+  page has an active lease/retiring fence (`LeaseConflict`) or `in_use`
+  (`Protected`), and once 16 savepoints exist (`InvalidState`). Rollback
+  validates every page is mutable (no lease/retiring/pin/in-use/pending),
+  reuses existing Store pages in place (backing them up first) while
+  pre-allocating fresh HBM/RAM copies and any missing Store pages, then
+  atomically restores the snapshot, removes pages created after the savepoint,
+  advances generations, and keeps the target savepoint active (dropping only
+  later savepoints). Allocation/write failure aborts without mutating state
+  (best-effort cleanup, orphans tracked on deallocate failure). This phase
+  stores eager copies (not shared COW extents) — semantics are correct, cost
+  is O(bytes).
+- `release_savepoint` removes only the named savepoint (later savepoints are
+  retained; unlike an implicit stack truncate).
 - `cow_clone_page(page_id)` deep-copies all present tier copies to a new page
   id; the clone is dropped/accessed by id and never hijacks the original
-  `PageKey` lookup.
+  `PageKey` lookup (it shares the source `PageKey` value but is not inserted
+  into `key_index`; lookup by key returns the original).
 
 ## Store tier reuse (PageStore / PageSpace / PLE)
 
@@ -215,12 +235,42 @@ shallow-infra-memory (direct calls, no Clevis RPC, JSON, or CLI):
   tables (`pte_table_*`, `device_lookup`, `make_pte`).
 - Error codes (`SI_VRAM_OK=0` … `SI_VRAM_ERR_INTERNAL=16`) mirror
   `VramError`; every failure writes a message retrievable via
-  `si_vram_engine_last_error` (cleared on success).
+  `si_vram_engine_last_error` (cleared on success). These numeric values are
+  **not** wire-compatible with shallow-infra's `si_memory_status_t` (0..12
+  with different meanings); an explicit translation layer is required and no
+  raw status passthrough is permitted. `si_vram_poll` also surfaces deferred
+  poll/retire/deallocate errors with `SI_VRAM_ERR_BACKEND` and last_error.
+- `si_vram_config.pinned_staging_bytes = 0` means unlimited at the C ABI
+  (the C config struct is passed through as-is; the 4 MiB default applies only
+  to the Rust `VramEngineConfig::default` path). `si_vram_plan_residency`
+  validates/accounts only and returns OK in v0 (no migration plan emitted).
+- `setBackingStore/backingStore` from `tier_store.hpp` are not separate v0 C
+  exports: the Store tier is constructed internally from
+  `si_vram_config_t.store` over `PageStore`/`PageSpace` (C1, deferred to the
+  memory-side owner). Double-buffered PTE commit takes only
+  `compute_fence_ready`; there is no upload event in the v0 ABI (C2; async
+  H2D upload completion must be folded into the adapter's compute-ready gate
+  or a phase-2 ABI extension before real async DMA upload).
+- `si_vram_engine_destroy` is best-effort: the Rust `Drop` releases all
+  residual backend slots and Store pages (retrying orphans) before returning;
+  the C ABI exposes no page enumeration, so real pool adapters should still
+  reset their pool on teardown. Destroying with live pages is safe but pages
+  must not be used afterwards.
+- `si_vram_page_info_t` layout is frozen for this PR (size 80 on 64-bit,
+  `host_ram_ptr` offset 72); `ObjectDesc` (168 bytes) and other structs are
+  field-level convertible to shallow-infra-memory but are not binary-compatible
+  with its structs (different sizes/field order).
 - Handles are not thread-safe across destroy; the engine itself serializes
   control-plane calls with a mutex and can be called concurrently from
   multiple threads for distinct pages (covered by the concurrency test).
   Pointers returned by `active_table`/`device_buffer` are valid only until the
   next publish/commit; callers must not retain them across commits.
+- `si_vram_find_object` with multiple natural-key matches returns the smallest
+  object id and sets `out_found=1` (callers should treat natural keys as
+  unique; uniqueness is not enforced by the catalog in v0).
+- Backend `deallocate` failures are surfaced via `failed_ops` and
+  `last_error`; the slot is queued as an orphan and retried by `poll()` (or
+  engine destroy), preventing silent leaks/double frees.
 
 The Rust API (`VramEngine`, `TierBackend`, `DoubleBufferedPteTable`, `Catalog`)
 is the same implementation underneath; the C header mirrors the Rust structs
@@ -268,18 +318,59 @@ The semantic baseline is the memory-core-impl headers
   plans. `page_backing_store.hpp` persistence/recovery choreography beyond
   the PageStore flush/checkpoint hooks is deferred.
 
+## Review acceptance checklist (PR #78整改)
+
+- [x] B1: fence-bound retire window keeps page protected (`fence_retiring`,
+      `TierPageInfo.retiring`, C `retiring`), all mutation/rollback/snapshot
+      entries fail closed; failed fence exposes error via poll/last_error,
+      copy retained.
+- [x] I1: deallocate/free failures no longer swallowed; destructive releases
+      happen after fallible Store ops commit, orphans tracked/retried;
+      `failed_ops` + `last_error` exposed.
+- [x] I2: dirty RAM demote overwriting an existing Store page uses net-zero
+      Store quota accounting.
+- [x] I3: `promote_page(Store)` on stale (dirty) Store copy refreshes content
+      in place instead of idempotent Ok.
+- [x] I4: savepoint rollback reuses existing Store pages (with backup) so a
+      full Store capacity does not block rollback; rollback remains atomic.
+- [x] I5: `Drop for VramEngine` best-effort frees residual slots/Store pages
+      and retries orphans; destroy tests assert zero live slots.
+- [x] N1 clean RAM demote fallback requires clean Store copy; N2 device_lookup
+      short non-empty generation slice fails closed; N3 release_savepoint
+      removes only target + savepoint limit 16; N4/N5 COW/find semantics
+      documented; N6 find_object writes out_found before pointer check; N7
+      header staging default comment fixed; N8 plan_residency documented as
+      validate-only; N9 zero fence token rejected; N10 hbm_pte Busy while
+      pending/retiring; N11 savepoint guards lease/in_use/fence/pending; N12
+      PLE/HostMmap placement note below; N13 tests added; N14 noted as phase-2
+      CI; N15 new tests in separate `tests/vram_engine_faults.rs`.
+- [x] Contract notes C1 (no setBackingStore/backingStore v0), C2 (no upload
+      event v0), status-code/struct non-compatibility, backend vtable/fence
+      translation requirements documented in header and this file.
+- PLE placement note: PLE large lookup-table hashing stays on CPU; only small
+  projections/gates/conv are GPU-resident. `ObjectClass::LookupTable` and
+  HostMmap-style entries may stay in Host RAM/Store without forced HBM
+  residency; the engine treats them as regular pages/catalog objects with
+  policy hints, and the caller (predictor/prefetcher) decides locality.
+
 ## Tests and verification
 
 ```bash
 export RUSTUP_TOOLCHAIN=1.101.0   # default stable toolchain on this host is broken
 cargo fmt --check
 cargo clippy --lib --tests
-cargo test --test vram_engine --test vram_engine_state --test vram_engine_ffi
-cargo test --lib
+cargo test --test vram_engine --test vram_engine_state --test vram_engine_faults \
+  --test vram_engine_pte --test vram_engine_ffi
+cargo test --lib --tests   # 103 passed / 0 failed on the review host
 ```
 
 Covered by `tests/vram_engine.rs`, `tests/vram_engine_state.rs`,
-`tests/vram_engine_ffi.rs`:
+`tests/vram_engine_faults.rs` (fence-retire protection window, failed fence
+error exposure, deallocate-failure orphan retry, stale Store promote refresh,
+full-Store-quota dirty demote, full-capacity savepoint rollback, savepoint
+release-only-target/guards/limit, engine Drop cleanup, zero fence token,
+hbm_pte Busy), `tests/vram_engine_pte.rs` (PTE double-buffer/device_lookup),
+and `tests/vram_engine_ffi.rs`:
 
 - HBM <-> Host RAM promote/demote roundtrip, generation/stale checks, no slot
   or staging leak; clean HBM demote fallback/NoFallback rules; Store spill/load
@@ -318,3 +409,8 @@ Covered by `tests/vram_engine.rs`, `tests/vram_engine_state.rs`,
   eagerly for correctness; cost is bounded by test/page-size budgets).
 - Stage 2 Store integration refinements if review identifies mismatch with
   `page_backing_store.hpp` (atomic batch adoption, checkpoint policy).
+- C2: real asynchronous H2D upload event for PTE double-buffer commit.
+- C1: explicit `setBackingStore/backingStore` contract (v0 builds Store
+  internally from config; needs memory-side owner confirmation).
+- Windows `cdylib` export/MSVC link validation in CI (not verified on the
+  Linux review host).

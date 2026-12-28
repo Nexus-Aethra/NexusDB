@@ -420,6 +420,9 @@ pub struct TierPageInfo {
     pub dirty: bool,
     pub pinned: bool,
     pub leased: bool,
+    /// True while a fence-bound lease release is waiting for `poll()` to
+    /// retire the HBM copy (page remains protected as InUse).
+    pub retiring: bool,
     pub bytes: usize,
     /// Optional pageable host-RAM pointer; 0 when the backend does not expose
     /// a stable raw pointer (phase 1).

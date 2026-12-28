@@ -33,8 +33,8 @@ pub(super) fn promote_locked(
                 let fence = match backend.begin_copy(req) {
                     Ok(f) => f,
                     Err(err) => {
-                        let _ = backend.deallocate(MemoryTier::Hbm, hbm_slot);
                         inner.usage.hbm -= bytes;
+                        release_slot(inner, MemoryTier::Hbm, hbm_slot);
                         return Err(err);
                     }
                 };
@@ -66,21 +66,25 @@ pub(super) fn promote_locked(
                     None => Err(VramError::Unsupported),
                 };
                 if let Err(err) = load_result {
-                    let _ = backend.deallocate(MemoryTier::HostRam, ram_slot);
                     inner.usage.ram -= bytes;
+                    release_slot(inner, MemoryTier::HostRam, ram_slot);
                     return Err(err);
                 }
                 if let Err(err) = backend.write_slot(MemoryTier::HostRam, ram_slot, &buf) {
-                    let _ = backend.deallocate(MemoryTier::HostRam, ram_slot);
                     inner.usage.ram -= bytes;
+                    release_slot(inner, MemoryTier::HostRam, ram_slot);
                     return Err(err);
                 }
-                check_tier_quota(inner, MemoryTier::Hbm, 0, bytes)?;
+                if let Err(err) = check_tier_quota(inner, MemoryTier::Hbm, 0, bytes) {
+                    inner.usage.ram -= bytes;
+                    release_slot(inner, MemoryTier::HostRam, ram_slot);
+                    return Err(err);
+                }
                 let hbm_slot = match backend.allocate(MemoryTier::Hbm, bytes) {
                     Ok(s) => s,
                     Err(err) => {
-                        let _ = backend.deallocate(MemoryTier::HostRam, ram_slot);
                         inner.usage.ram -= bytes;
+                        release_slot(inner, MemoryTier::HostRam, ram_slot);
                         return Err(err);
                     }
                 };
@@ -95,10 +99,10 @@ pub(super) fn promote_locked(
                 let fence = match backend.begin_copy(req) {
                     Ok(f) => f,
                     Err(err) => {
-                        let _ = backend.deallocate(MemoryTier::Hbm, hbm_slot);
-                        let _ = backend.deallocate(MemoryTier::HostRam, ram_slot);
                         inner.usage.hbm -= bytes;
                         inner.usage.ram -= bytes;
+                        release_slot(inner, MemoryTier::Hbm, hbm_slot);
+                        release_slot(inner, MemoryTier::HostRam, ram_slot);
                         return Err(err);
                     }
                 };
@@ -141,8 +145,8 @@ pub(super) fn promote_locked(
                 let fence = match backend.begin_copy(req) {
                     Ok(f) => f,
                     Err(err) => {
-                        let _ = backend.deallocate(MemoryTier::HostRam, ram_slot);
                         inner.usage.ram -= bytes;
+                        release_slot(inner, MemoryTier::HostRam, ram_slot);
                         return Err(err);
                     }
                 };
@@ -174,8 +178,8 @@ pub(super) fn promote_locked(
                 let write_result = load_result
                     .and_then(|_| backend.write_slot(MemoryTier::HostRam, ram_slot, &buf));
                 if let Err(err) = write_result {
-                    let _ = backend.deallocate(MemoryTier::HostRam, ram_slot);
                     inner.usage.ram -= bytes;
+                    release_slot(inner, MemoryTier::HostRam, ram_slot);
                     return Err(err);
                 }
                 let page = inner.pages.get_mut(&page_id).expect("checked");
@@ -193,8 +197,41 @@ pub(super) fn promote_locked(
             Err(VramError::Unmapped)
         }
         MemoryTier::Store => {
-            if store_copy.is_some() {
-                return Ok(page_info(inner.pages.get(&page_id).expect("checked")));
+            if let Some(sc) = store_copy {
+                if !sc.dirty {
+                    return Ok(page_info(inner.pages.get(&page_id).expect("checked")));
+                }
+                // Existing Store copy is stale (marked dirty after a content
+                // change): refresh it in place instead of reporting success.
+                if inner.store.is_none() {
+                    return Err(VramError::Unsupported);
+                }
+                let (src_tier, src_slot) = if let Some(c) = hbm {
+                    (MemoryTier::Hbm, c.slot)
+                } else if let Some(c) = ram {
+                    (MemoryTier::HostRam, c.slot)
+                } else {
+                    return Err(VramError::Unmapped);
+                };
+                let mut buf = vec![0u8; bytes];
+                backend.read_slot(src_tier, src_slot, &mut buf)?;
+                {
+                    let store = inner.store.as_ref().expect("checked store");
+                    store.write(sc.page, &buf)?;
+                }
+                let page = inner.pages.get_mut(&page_id).expect("checked");
+                if let Some(s) = page.store.as_mut() {
+                    s.dirty = false;
+                }
+                if let Some(c) = page.hbm.as_mut() {
+                    c.dirty = false;
+                }
+                if let Some(c) = page.ram.as_mut() {
+                    c.dirty = false;
+                }
+                page.recompute_state();
+                inner.stats.promote_calls += 1;
+                return Ok(page_info(page));
             }
             if inner.store.is_none() {
                 return Err(VramError::Unsupported);
@@ -209,15 +246,16 @@ pub(super) fn promote_locked(
             check_tier_quota(inner, MemoryTier::Store, 0, bytes)?;
             let mut buf = vec![0u8; bytes];
             backend.read_slot(src_tier, src_slot, &mut buf)?;
-            let store_page = {
-                let store = inner.store.as_ref().expect("checked store");
-                let page = store.alloc()?;
-                if let Err(err) = store.write(page, &buf) {
-                    let _ = store.free(page);
-                    return Err(err);
-                }
-                page
-            };
+            let store_page = inner.store.as_ref().expect("checked store").alloc()?;
+            if let Err(err) = inner
+                .store
+                .as_ref()
+                .expect("checked store")
+                .write(store_page, &buf)
+            {
+                release_store_page(inner, store_page);
+                return Err(err);
+            }
             inner.usage.store += bytes;
             let page = inner.pages.get_mut(&page_id).expect("checked");
             page.pending = true;
@@ -284,8 +322,8 @@ pub(super) fn demote_locked(
                         let fence = match backend.begin_copy(req) {
                             Ok(f) => f,
                             Err(err) => {
-                                let _ = backend.deallocate(MemoryTier::HostRam, new_slot);
                                 inner.usage.ram -= bytes;
+                                release_slot(inner, MemoryTier::HostRam, new_slot);
                                 return Err(err);
                             }
                         };
@@ -328,8 +366,8 @@ pub(super) fn demote_locked(
                         let fence = match backend.begin_copy(req) {
                             Ok(f) => f,
                             Err(err) => {
-                                let _ = backend.deallocate(MemoryTier::HostRam, new_slot);
                                 inner.usage.ram -= bytes;
+                                release_slot(inner, MemoryTier::HostRam, new_slot);
                                 return Err(err);
                             }
                         };
@@ -379,17 +417,22 @@ pub(super) fn demote_locked(
                 if inner.store.is_none() {
                     return Err(VramError::NoFallback);
                 }
-                check_tier_quota(inner, MemoryTier::Store, 0, bytes)?;
+                let existing_page = store_copy.map(|s| s.page);
+                // Overwriting an existing Store page adds no net usage.
+                match existing_page {
+                    Some(_) => check_tier_quota(inner, MemoryTier::Store, bytes, 0)?,
+                    None => check_tier_quota(inner, MemoryTier::Store, 0, bytes)?,
+                }
                 let mut buf = vec![0u8; bytes];
                 backend.read_slot(MemoryTier::HostRam, c.slot, &mut buf)?;
-                let existing_page = store_copy.map(|s| s.page);
                 let (store_page, new_page) = match existing_page {
                     Some(p) => (p, false),
                     None => {
-                        let store = inner.store.as_ref().expect("checked store");
-                        let p = store.alloc()?;
-                        if let Err(err) = store.write(p, &buf) {
-                            let _ = store.free(p);
+                        let p = inner.store.as_ref().expect("checked store").alloc()?;
+                        if let Err(err) =
+                            inner.store.as_ref().expect("checked store").write(p, &buf)
+                        {
+                            release_store_page(inner, p);
                             return Err(err);
                         }
                         (p, true)
@@ -425,7 +468,7 @@ pub(super) fn demote_locked(
                     staging_bytes: 0,
                 });
             } else {
-                let has_fallback = hbm.is_some() || store_copy.is_some();
+                let has_fallback = hbm.is_some() || store_copy.is_some_and(|s| !s.dirty);
                 if !has_fallback {
                     return Err(VramError::NoFallback);
                 }

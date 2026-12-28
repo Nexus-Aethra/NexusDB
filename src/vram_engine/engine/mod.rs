@@ -36,6 +36,7 @@ mod savepoint;
 mod tier_move;
 
 use async_ops::poll_locked;
+use ops::release_lease_locked;
 use ops::{drop_locked, mark_dirty_locked, page_info, read_locked, write_locked};
 use savepoint::{cow_clone_locked, create_savepoint_locked, rollback_locked};
 use tier_move::{demote_locked, promote_locked};
@@ -99,6 +100,7 @@ struct Page {
     pinned: bool,
     in_use: bool,
     pending: bool,
+    fence_retiring: bool,
 }
 
 impl Page {
@@ -108,7 +110,7 @@ impl Page {
         }
         self.state = if self.pinned {
             PageState::Pinned
-        } else if self.lease_count > 0 || self.in_use {
+        } else if self.lease_count > 0 || self.in_use || self.fence_retiring {
             PageState::InUse
         } else if self.hbm.is_some() || self.ram.is_some() || self.store.is_some() {
             PageState::Ready
@@ -233,6 +235,9 @@ struct Inner {
     savepoints: Vec<Savepoint>,
     pending_ops: Vec<PendingOp>,
     pending_retires: Vec<PendingRetire>,
+    orphan_slots: Vec<(MemoryTier, u32)>,
+    orphan_store_pages: Vec<PageId>,
+    last_poll_error: Option<String>,
     stats: TierStoreStats,
     usage: Usage,
 }
@@ -272,6 +277,9 @@ impl VramEngine {
                 savepoints: Vec::new(),
                 pending_ops: Vec::new(),
                 pending_retires: Vec::new(),
+                orphan_slots: Vec::new(),
+                orphan_store_pages: Vec::new(),
+                last_poll_error: None,
                 stats: TierStoreStats::default(),
                 usage: Usage::default(),
             }),
@@ -314,6 +322,7 @@ impl VramEngine {
             pinned: false,
             in_use: false,
             pending: false,
+            fence_retiring: false,
         };
         let info = page_info(&page);
         g.pages.insert(id, page);
@@ -385,6 +394,9 @@ impl VramEngine {
     pub fn hbm_pte(&self, page_id: u64) -> Result<Pte, VramError> {
         let g = self.lock();
         let page = g.pages.get(&page_id).ok_or(VramError::NotFound)?;
+        if page.pending {
+            return Err(VramError::Busy);
+        }
         let Some(hbm) = page.hbm else {
             return Err(VramError::Unmapped);
         };
@@ -481,13 +493,19 @@ impl VramEngine {
         poll_locked(&mut g)
     }
 
+    /// Consume the most recent asynchronous retire/copy failure observed by
+    /// [`Self::poll`].  The C ABI surfaces this through `last_error`.
+    pub fn take_poll_error(&self) -> Option<String> {
+        self.lock().last_poll_error.take()
+    }
+
     // ---- leases / protection ----------------------------------------------
 
     pub fn acquire_lease(&self, page_id: u64) -> Result<u32, VramError> {
         let mut g = self.lock();
         let result = (|| {
             let page = g.pages.get_mut(&page_id).ok_or(VramError::NotFound)?;
-            if page.pending {
+            if page.pending || page.fence_retiring {
                 return Err(VramError::Busy);
             }
             if !page.has_copy() {
@@ -512,32 +530,7 @@ impl VramEngine {
         compute_fence: Option<FenceId>,
     ) -> Result<(), VramError> {
         let mut g = self.lock();
-        let result = (|| {
-            let page = g.pages.get_mut(&page_id).ok_or(VramError::NotFound)?;
-            if page.generation != generation {
-                return Err(VramError::StaleGeneration {
-                    expected: generation,
-                    actual: page.generation,
-                });
-            }
-            if page.lease_count == 0 {
-                return Err(VramError::InvalidState("no active lease".into()));
-            }
-            page.lease_count -= 1;
-            page.recompute_state();
-            if let Some(fence) = compute_fence {
-                g.pending_retires.push(PendingRetire {
-                    page_id,
-                    generation,
-                    fence,
-                });
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            g.stats.failed_ops += 1;
-        }
-        result
+        release_lease_locked(&mut g, page_id, generation, compute_fence)
     }
 
     pub fn pin_page(&self, page_id: u64) -> Result<TierPageInfo, VramError> {
@@ -617,7 +610,7 @@ impl VramEngine {
             .ok_or(VramError::NotFound);
         match idx {
             Ok(idx) => {
-                g.savepoints.truncate(idx);
+                g.savepoints.remove(idx);
                 Ok(())
             }
             Err(err) => {
@@ -737,5 +730,70 @@ impl VramEngine {
 
     pub fn catalog_stats(&self) -> CatalogStats {
         self.lock().catalog.stats()
+    }
+}
+
+impl Drop for VramEngine {
+    fn drop(&mut self) {
+        let mut g = self.lock();
+        let backend = g.backend.clone();
+        let pages = std::mem::take(&mut g.pages);
+        for (_, page) in pages {
+            if let Some(c) = page.hbm {
+                let _ = backend.deallocate(MemoryTier::Hbm, c.slot);
+            }
+            if let Some(c) = page.ram {
+                let _ = backend.deallocate(MemoryTier::HostRam, c.slot);
+            }
+            if let Some(s) = page.store
+                && let Some(store) = g.store.as_ref()
+            {
+                let _ = store.free(s.page);
+            }
+        }
+        let ops = std::mem::take(&mut g.pending_ops);
+        for op in ops {
+            match op.kind {
+                PendingKind::PromoteHbm {
+                    hbm_slot,
+                    install_ram_slot,
+                    ..
+                } => {
+                    let _ = backend.deallocate(MemoryTier::Hbm, hbm_slot);
+                    if let Some(rs) = install_ram_slot {
+                        let _ = backend.deallocate(MemoryTier::HostRam, rs);
+                    }
+                }
+                PendingKind::PromoteRam { ram_slot, .. }
+                | PendingKind::PromoteRamStore { ram_slot, .. } => {
+                    let _ = backend.deallocate(MemoryTier::HostRam, ram_slot);
+                }
+                PendingKind::DemoteHbmToRam { new_ram_slot, .. } => {
+                    let _ = backend.deallocate(MemoryTier::HostRam, new_ram_slot);
+                }
+                PendingKind::SpillStore { store_page, .. } => {
+                    if let Some(store) = g.store.as_ref() {
+                        let _ = store.free(store_page);
+                    }
+                }
+                PendingKind::FreeHbm { .. }
+                | PendingKind::FreeRam { .. }
+                | PendingKind::FreeStore { .. } => {}
+            }
+        }
+        for (tier, slot) in std::mem::take(&mut g.orphan_slots) {
+            let _ = backend.deallocate(tier, slot);
+        }
+        for page in std::mem::take(&mut g.orphan_store_pages) {
+            if let Some(store) = g.store.as_ref() {
+                let _ = store.free(page);
+            }
+        }
+        if let Some(store) = g.store.as_ref() {
+            let _ = store.flush();
+        }
+        g.pending_retires.clear();
+        g.savepoints.clear();
+        g.pages.clear();
     }
 }

@@ -5,10 +5,29 @@
  * SI_VRAM_ERR_* status; human-readable error text is available through
  * si_vram_engine_last_error().
  *
+ * Status-code namespace: the SI_VRAM_ERR_* values below are NOT numerically
+ * compatible with shallow-infra's si_memory_status_t (0..12, different
+ * meanings).  An explicit translation layer is required; never pass raw
+ * status values across the boundary.
+ *
  * Thread safety: an engine handle is internally synchronized; multiple
  * threads may call into the same handle.  Handles must be destroyed exactly
  * once.  Opaque pointers returned from active_table/device_buffer are valid
  * until the next mutating call on that PTE table.
+ *
+ * Lifecycle / ownership: si_vram_engine_destroy() best-effort releases all
+ * residual backend slots and Store pages (retrying failed frees) and owns no
+ * page enumeration in v0; real pool adapters should reset their pool on
+ * teardown.  Do not use page ids after destroy.
+ *
+ * Contract notes for v0:
+ *  - setBackingStore/backingStore (tier_store.hpp) have no separate exports:
+ *    the Store tier is built internally from si_vram_config_t.store over
+ *    PageStore/PageSpace (C1, to be confirmed by memory-side owner).
+ *  - Double-buffered PTE commit takes only compute_fence_ready; there is no
+ *    asynchronous H2D upload-event parameter in v0 (C2, phase-2 ABI).
+ *  - Struct layouts are field-level convertible to shallow-infra-memory but
+ *    not binary-compatible (ObjectDesc 168 bytes etc.); use conversions.
  *
  * Hot-path rule: this ABI is control-plane only (token boundaries, prefetch,
  * predictor).  It is never called per token by GPU kernels.
@@ -137,11 +156,14 @@ typedef struct si_vram_config {
     uint64_t hbm_bytes_limit;     /* 0 = unlimited */
     uint64_t host_ram_bytes_limit;/* 0 = unlimited */
     uint64_t store_bytes_limit;   /* 0 = unlimited */
-    uint64_t pinned_staging_bytes;/* 0 = unlimited; default budget 4 MiB */
+    uint64_t pinned_staging_bytes;/* 0 = unlimited (C ABI passes through as-is) */
     const si_vram_backend_ops_t * backend;
     si_vram_store_config_t store;
 } si_vram_config_t;
 
+/* retiring=1 means a fence-bound lease release is awaiting si_vram_poll();
+ * the page remains protected (InUse) and all mutation/rollback/snapshot
+ * operations fail closed until retirement completes or the fence fails. */
 typedef struct si_vram_page_info {
     si_vram_page_key_t key;
     uint64_t page_id;
@@ -153,6 +175,7 @@ typedef struct si_vram_page_info {
     uint32_t dirty;
     uint32_t pinned;
     uint32_t leased;
+    uint32_t retiring;    /* 1 while fence-bound HBM retirement awaits poll() */
     uint64_t bytes;
     void * host_ram_ptr;  /* 0 when not exposed */
 } si_vram_page_info_t;
@@ -296,11 +319,17 @@ int si_vram_promote_page(si_vram_engine_t * engine, uint64_t page_id,
 int si_vram_demote_page(si_vram_engine_t * engine, uint64_t page_id,
                         uint32_t from_tier,
                         si_vram_page_info_t * out_info);
+/* Non-blocking; retries orphaned frees.  Deferred retire/deallocate errors are
+ * returned as SI_VRAM_ERR_BACKEND with text in last_error. */
 int si_vram_poll(si_vram_engine_t * engine, uint64_t * out_completed);
 
 /* ---- lease / generation / protection ------------------------------------ */
 int si_vram_acquire_lease(si_vram_engine_t * engine, uint64_t page_id,
                           uint32_t * out_generation);
+/* has_fence!=0 requires non-zero fence.  With a fence the HBM copy is retired
+ * only by si_vram_poll() after the fence is ready; until then the page is
+ * protected (retiring=1) and mutations fail closed.  A failed fence keeps the
+ * copy, clears retiring and is reported by poll(). */
 int si_vram_release_lease(si_vram_engine_t * engine, uint64_t page_id,
                           uint32_t generation, uint32_t has_fence,
                           uint64_t fence);
@@ -314,6 +343,11 @@ int si_vram_set_in_use(si_vram_engine_t * engine, uint64_t page_id,
                        uint32_t in_use, si_vram_page_info_t * out_info);
 
 /* ---- savepoints / COW --------------------------------------------------- */
+/* Creation is refused (Busy) while any op is pending, (LeaseConflict) with an
+ * active/retiring lease, (Protected) with in_use pages, and (InvalidState)
+ * beyond 16 savepoints.  Rollback is atomic, reuses existing Store pages in
+ * place (backing up first) so full Store capacity does not block it, and keeps
+ * the target savepoint.  release removes only the named savepoint. */
 int si_vram_create_savepoint(si_vram_engine_t * engine, uint64_t * out_id);
 int si_vram_rollback_to_savepoint(si_vram_engine_t * engine, uint64_t id);
 int si_vram_release_savepoint(si_vram_engine_t * engine, uint64_t id);
@@ -338,10 +372,14 @@ int si_vram_update_object(si_vram_engine_t * engine,
                           const si_vram_object_desc_t * desc);
 int si_vram_lookup_object(si_vram_engine_t * engine, uint64_t object_id,
                           si_vram_object_desc_t * out_desc);
+/* Multiple natural-key matches return the smallest object id (uniqueness is
+ * not enforced in v0; out_found is written before out_object_id is checked). */
 int si_vram_find_object(si_vram_engine_t * engine, uint16_t object_class,
                         uint32_t session_id, uint32_t layer,
                         uint64_t * out_object_id, uint32_t * out_found);
 int si_vram_remove_object(si_vram_engine_t * engine, uint64_t object_id);
+/* v0 validates/accounts only and returns OK; it does not emit a migration
+ * plan yet (phase 2). */
 int si_vram_plan_residency(si_vram_engine_t * engine);
 int si_vram_catalog_stats(si_vram_engine_t * engine,
                           si_vram_catalog_stats_t * out_stats);
@@ -357,6 +395,7 @@ int si_vram_pte_table_set_pte(si_vram_pte_table_t * table,
 int si_vram_pte_table_clear_pte(si_vram_pte_table_t * table,
                                 uint32_t logical_page);
 int si_vram_pte_table_publish(si_vram_pte_table_t * table);
+/* v0 gates only on compute_fence_ready (no upload-event parameter, C2). */
 int si_vram_pte_table_commit_generation(si_vram_pte_table_t * table,
                                         uint32_t compute_fence_ready,
                                         uint32_t * out_generation);
@@ -375,7 +414,9 @@ int si_vram_pte_table_device_buffer(si_vram_pte_table_t * table,
 int si_vram_pte_table_stats(si_vram_pte_table_t * table,
                             si_vram_pte_table_stats_t * out_stats);
 
-/* Pure device-side lookup helpers (fail-closed: SI_VRAM_INVALID_PAGE). */
+/* Pure device-side lookup helpers (fail-closed: SI_VRAM_INVALID_PAGE).
+ * A non-empty page_generations slice shorter than the physical index also
+ * fails closed; an empty/NULL slice skips the generation check. */
 uint32_t si_vram_device_lookup(const si_vram_pte_t * table,
                                uint32_t num_logical_pages,
                                uint32_t logical_page,
