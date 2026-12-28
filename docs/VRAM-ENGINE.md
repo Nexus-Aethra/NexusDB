@@ -130,10 +130,14 @@ generation, HBM slot (`INVALID_PAGE` when absent) and bytes.
 - Lease release accepts an optional compute `fence` (non-zero): a pending
   retire record is installed and the page stays protected (`InUse`,
   `TierPageInfo::retiring = true`, `fence_retiring` guard) until `poll()`
-  observes the fence ready and demotes/frees the HBM copy. While retiring, all
-  mutation/rollback/snapshot entries fail closed (`LeaseConflict`), and a new
-  fence-bound release is refused (`Busy`); a non-fence lease release may still
-  drain remaining leases. A failed retire fence leaves the HBM copy intact,
+  observes the fence ready and demotes/frees the HBM copy. While retiring,
+  write/drop/demote/promote/rollback/snapshot entries fail closed
+  (`LeaseConflict`; `create_savepoint` returns `LeaseConflict`, `hbm_pte`
+  returns `Busy`), `pin_page`/`set_in_use` are still accepted and defer
+  retirement until cleared, and a new fence-bound release is refused (`Busy`);
+  a non-fence lease release may still drain remaining leases. A fence passed
+  for a page with no HBM copy is ignored (lease releases immediately).
+  A failed retire fence leaves the HBM copy intact,
   clears the retiring guard, increments `failed_ops`, and surfaces the error
   via `VramEngine::take_poll_error()` / `si_vram_poll` last error. A failed
   retire is not silently dropped.
@@ -189,7 +193,8 @@ generation, HBM slot (`INVALID_PAGE` when absent) and bytes.
   (best-effort cleanup, orphans tracked on deallocate failure). A failing
   `FreeStore` completion keeps `page.store` metadata, clears pending, bumps
   `failed_ops` and exposes the error (the copy stays referenced and is retried
-  by the next drop/demote/flush operation). This phase
+  by the next `drop_page` or `demote_page(Store)`; `flush_store` only flushes
+  the Store, it does not retry `store.free`). This phase
   stores eager copies (not shared COW extents) — semantics are correct, cost
   is O(bytes).
 - `release_savepoint` removes only the named savepoint (later savepoints are
