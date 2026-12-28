@@ -161,7 +161,9 @@ pub unsafe extern "C" fn si_vram_lookup_page(
     };
     match e.engine.lookup_page(&k) {
         Ok(info) => {
-            let _ = unsafe { write_out(out_info, info_to_c(&info)) };
+            if let Err(rc) = unsafe { write_out(out_info, info_to_c(&info)) } {
+                return e.fail_msg(rc, "out_info is null");
+            }
             e.record_ok();
             SI_VRAM_OK
         }

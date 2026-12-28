@@ -328,8 +328,10 @@ int si_vram_acquire_lease(si_vram_engine_t * engine, uint64_t page_id,
                           uint32_t * out_generation);
 /* has_fence!=0 requires non-zero fence.  With a fence the HBM copy is retired
  * only by si_vram_poll() after the fence is ready; until then the page is
- * protected (retiring=1) and mutations fail closed.  A failed fence keeps the
- * copy, clears retiring and is reported by poll(). */
+ * protected (retiring=1) and content/ownership mutations, rollback and
+ * snapshot creation fail closed (pin/set_in_use still allowed and defer
+ * retirement).  A fence on a page with no HBM copy is ignored.  A failed fence
+ * keeps the copy, clears retiring and is reported by poll(). */
 int si_vram_release_lease(si_vram_engine_t * engine, uint64_t page_id,
                           uint32_t generation, uint32_t has_fence,
                           uint64_t fence);

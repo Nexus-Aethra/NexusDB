@@ -62,9 +62,7 @@ pub(super) fn poll_locked(inner: &mut Inner) -> usize {
                             retire.fence
                         ));
                     }
-                    if let Some(p) = inner.pages.get_mut(&page_id)
-                        && p.generation == retire.generation
-                    {
+                    if let Some(p) = inner.pages.get_mut(&page_id) {
                         p.fence_retiring = false;
                         p.recompute_state();
                     }
@@ -72,9 +70,7 @@ pub(super) fn poll_locked(inner: &mut Inner) -> usize {
                 }
             }
             Err(err) => {
-                if let Some(p) = inner.pages.get_mut(&retire.page_id)
-                    && p.generation == retire.generation
-                {
+                if let Some(p) = inner.pages.get_mut(&retire.page_id) {
                     p.fence_retiring = false;
                     p.recompute_state();
                 }

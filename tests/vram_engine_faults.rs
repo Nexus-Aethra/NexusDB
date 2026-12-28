@@ -69,6 +69,7 @@ fn fence_retire_window_protects_hbm_until_poll() {
     assert!(info.retiring);
     assert_eq!(info.tier, MemoryTier::Hbm);
     assert_eq!(engine.page_state(id).unwrap(), PageState::InUse);
+    assert!(matches!(engine.hbm_pte(id).unwrap_err(), VramError::Busy));
     assert!(matches!(
         engine
             .write_page(id, Some(gen_val), &pattern(32))

@@ -153,8 +153,10 @@ generation, HBM slot (`INVALID_PAGE` when absent) and bytes.
   adapter reads the published PTE table without calling back into the engine
   on the hot path.
 - `device_lookup` fails closed on a non-empty generation slice that is shorter
-  than the physical index; an empty slice skips the generation check (matching
-  the C++ fast-path convention).
+  than the physical index; an empty slice (NULL in C) skips the generation
+  check (matching the C++ `page_generation && ...` fast-path convention).
+- `hbm_pte` returns `Busy` while an op is pending or a fence-bound retirement
+  is in progress (`fence_retiring`).
 
 ## Quotas, leases, savepoints and COW
 
@@ -184,7 +186,10 @@ generation, HBM slot (`INVALID_PAGE` when absent) and bytes.
   atomically restores the snapshot, removes pages created after the savepoint,
   advances generations, and keeps the target savepoint active (dropping only
   later savepoints). Allocation/write failure aborts without mutating state
-  (best-effort cleanup, orphans tracked on deallocate failure). This phase
+  (best-effort cleanup, orphans tracked on deallocate failure). A failing
+  `FreeStore` completion keeps `page.store` metadata, clears pending, bumps
+  `failed_ops` and exposes the error (the copy stays referenced and is retried
+  by the next drop/demote/flush operation). This phase
   stores eager copies (not shared COW extents) — semantics are correct, cost
   is O(bytes).
 - `release_savepoint` removes only the named savepoint (later savepoints are

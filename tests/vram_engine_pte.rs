@@ -86,6 +86,11 @@ fn pte_double_buffer_generation_and_lookup() {
         device_lookup(table.active_table(), 4, 0, &gens, 4, Some(1)),
         INVALID_PAGE
     );
+    // Empty slice skips the generation check (NULL in C).
+    assert_eq!(
+        device_lookup(table.active_table(), 4, 0, &[], 4, Some(0)),
+        2
+    );
     assert_eq!(device_lookup(table.active_table(), 4, 0, &gens, 4, None), 2);
     assert_eq!(
         device_lookup(table.active_table(), 4, 4, &gens, 4, None),

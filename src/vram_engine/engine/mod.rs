@@ -394,7 +394,7 @@ impl VramEngine {
     pub fn hbm_pte(&self, page_id: u64) -> Result<Pte, VramError> {
         let g = self.lock();
         let page = g.pages.get(&page_id).ok_or(VramError::NotFound)?;
-        if page.pending {
+        if page.pending || page.fence_retiring {
             return Err(VramError::Busy);
         }
         let Some(hbm) = page.hbm else {

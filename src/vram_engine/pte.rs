@@ -92,7 +92,9 @@ pub fn device_lookup(
     {
         return INVALID_PAGE;
     }
-    if num_phys_pages > 0 {
+    // Empty slice (NULL in C) skips generation checking (matches the C++
+    // reference fast path); a non-empty but too-short slice fails closed.
+    if !page_generations.is_empty() {
         let Some(page_gen) = page_generations.get(pte.phys_page as usize) else {
             return INVALID_PAGE;
         };
