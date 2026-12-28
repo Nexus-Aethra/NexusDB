@@ -13,6 +13,7 @@ pub mod page_space;
 pub mod sql;
 mod table;
 pub mod vector;
+pub mod vram_engine;
 
 mod ple_support;
 pub use page_space::{
