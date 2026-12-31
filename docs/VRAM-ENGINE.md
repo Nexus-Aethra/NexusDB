@@ -1,9 +1,10 @@
 # Virtual VRAM Engine (Stage 1)
 
-Status: implemented on branch `feat/vram-engine` (baseline `main` `3138e8d`,
-NexusDB). Additive: existing `Db` / `Table` / `PageStore` / PLE APIs are
-unchanged; the engine lives in `crates/vram_engine/src/` and reuses
-`crates/page_space/src/` as its Store tier.
+Status: merged into `main` and isolated in the standalone
+`nexusdb_vram_engine` workspace crate (`crates/vram_engine/`). Additive:
+existing `Db` / `Table` / `PageStore` / PLE APIs are unchanged; the engine
+lives in `crates/vram_engine/src/` and reuses `crates/page_space/src/` as its
+Store tier.
 
 The engine is the NexusDB-side control plane for Shallow Infra stage 3
 "virtual VRAM": one logical page authority, a residency catalog for every

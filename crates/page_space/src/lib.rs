@@ -6,8 +6,7 @@
 //! backed by anonymous mmap on Unix (or a boxed slice as portable fallback).
 //! Existing `NexusDb` / `Table` APIs (in the `nexusdb` crate) are unchanged.
 //!
-//! See docs/PAGE-SPACE-P1.md and
-//! /home/wpp/.minimax/bunny/artifacts/inference-framework/NEXUSDB_P1_API_REPORT.md.
+//! See `docs/PAGE-SPACE-P1.md` for the page-space API and format.
 
 use std::path::PathBuf;
 
