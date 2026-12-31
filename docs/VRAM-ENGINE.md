@@ -371,8 +371,8 @@ The semantic baseline is the memory-core-impl headers
 
 ```bash
 export RUSTUP_TOOLCHAIN=1.101.0   # default stable toolchain on this host is broken
-cargo fmt --check
-cargo clippy --workspace --all-targets
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test -p nexusdb_vram_engine   # vram_engine / state / faults / pte / ffi
 cargo test -p NexusDB --lib --tests
 ```
