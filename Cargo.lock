@@ -11,6 +11,7 @@ dependencies = [
  "network",
  "nexusdb-orm-derive",
  "nlog",
+ "page_space",
  "ple",
  "pollster",
  "shard_manager",
@@ -290,6 +291,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexusdb_vram_engine"
+version = "0.1.0"
+dependencies = [
+ "page_space",
+]
+
+[[package]]
 name = "nlog"
 version = "0.1.0"
 dependencies = [
@@ -309,6 +317,15 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 name = "page"
 version = "0.0.0"
 dependencies = [
+ "thiserror",
+]
+
+[[package]]
+name = "page_space"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "ple",
  "thiserror",
 ]
 

@@ -19,7 +19,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::page_space::{Durability, PageId};
+use page_space::{Durability, PageId};
 
 use super::backend::{CopyRequest, FenceId, FenceStatus, TierBackend};
 use super::catalog::Catalog;

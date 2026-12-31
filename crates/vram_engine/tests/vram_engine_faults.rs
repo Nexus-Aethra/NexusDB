@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use nexusdb::vram_engine::{
+use nexusdb_vram_engine::{
     MemoryTier, MockTierBackend, PageKey, PageKind, PageState, StoreTierConfig, TierBackend,
     TierStoreQuota, VramEngine, VramEngineConfig, VramError,
 };

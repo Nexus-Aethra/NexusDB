@@ -1,8 +1,8 @@
 use std::ffi::c_void;
 use std::ptr;
 
-use nexusdb::vram_engine::ffi::*;
-use nexusdb::vram_engine::{
+use nexusdb_vram_engine::ffi::*;
+use nexusdb_vram_engine::{
     CopyRequest, FenceStatus, INVALID_PAGE, MemoryTier, MockTierBackend, ObjectClass, PTE_DIRTY,
     PTE_VALID, PageKind, TierBackend,
 };
@@ -597,7 +597,7 @@ fn c_abi_catalog_and_pte_table() {
         SI_VRAM_OK
     );
     assert_eq!(buf_idx, 1);
-    let mut pte_ptr: *const nexusdb::vram_engine::Pte = ptr::null();
+    let mut pte_ptr: *const nexusdb_vram_engine::Pte = ptr::null();
     let mut pte_len = 0u32;
     assert_eq!(
         unsafe { si_vram_pte_table_active_table(tbl, &mut pte_ptr, &mut pte_len) },
@@ -638,7 +638,7 @@ fn c_abi_catalog_and_pte_table() {
         },
         INVALID_PAGE
     );
-    let mut dev_ptr: *const nexusdb::vram_engine::Pte = ptr::null();
+    let mut dev_ptr: *const nexusdb_vram_engine::Pte = ptr::null();
     let mut dev_len = 0u32;
     assert_eq!(
         unsafe { si_vram_pte_table_device_buffer(tbl, 0, &mut dev_ptr, &mut dev_len) },

@@ -4,10 +4,9 @@
 //! This module is intentionally independent from the BTree/Table value path:
 //! pages are fixed-size, tag-free byte blocks addressed by [`PageId`] and
 //! backed by anonymous mmap on Unix (or a boxed slice as portable fallback).
-//! Existing [`crate::NexusDb`] / [`crate::Table`] APIs are unchanged.
+//! Existing `NexusDb` / `Table` APIs (in the `nexusdb` crate) are unchanged.
 //!
-//! See docs/PAGE-SPACE-P1.md and
-//! /home/wpp/.minimax/bunny/artifacts/inference-framework/NEXUSDB_P1_API_REPORT.md.
+//! See `docs/PAGE-SPACE-P1.md` for the page-space API and format.
 
 use std::path::PathBuf;
 

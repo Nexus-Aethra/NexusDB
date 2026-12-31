@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use nexusdb::vram_engine::{
+use nexusdb_vram_engine::{
     DoubleBufferedPteTable, INVALID_PAGE, MemoryTier, MockTierBackend, PTE_DIRTY, PTE_LOADING,
     PTE_VALID, PageKey, PageKind, PageState, Pte, TierBackend, TierStoreQuota, VramEngine,
     VramEngineConfig, VramError, device_lookup, make_pte,
