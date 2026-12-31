@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
-use nexusdb::page_space::Durability;
-use nexusdb::vram_engine::{
+use nexusdb_vram_engine::{
     INVALID_PAGE, MemoryTier, MockTierBackend, PageKey, PageKind, PageState, StoreTierConfig,
     TierBackend, TierStoreQuota, VramEngine, VramEngineConfig, VramError,
 };
+use page_space::Durability;
 
 const PAGE: usize = 4096;
 

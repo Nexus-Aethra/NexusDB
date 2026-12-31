@@ -1,0 +1,12 @@
+[package]
+name = "page_space"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+ple = { path = "../ple", default-features = false }
+thiserror = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

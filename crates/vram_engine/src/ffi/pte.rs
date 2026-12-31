@@ -269,7 +269,7 @@ pub unsafe extern "C" fn si_vram_device_lookup(
     check_kind: u32,
 ) -> u32 {
     if table.is_null() || num_logical_pages == 0 {
-        return crate::vram_engine::types::INVALID_PAGE;
+        return crate::types::INVALID_PAGE;
     }
     let tbl = unsafe { std::slice::from_raw_parts(table, num_logical_pages as usize) };
     let gens: &[u32] = if page_generations.is_null() {
@@ -298,5 +298,5 @@ pub unsafe extern "C" fn si_vram_make_pte(
     kind: u32,
     flags: u32,
 ) -> Pte {
-    crate::vram_engine::pte::make_pte(phys_page, generation, kind, flags)
+    crate::pte::make_pte(phys_page, generation, kind, flags)
 }

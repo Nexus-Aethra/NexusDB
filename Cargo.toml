@@ -7,6 +7,8 @@ members = [
     "crates/compute",
     "crates/storage",
     "crates/ple",
+    "crates/page_space",
+    "crates/vram_engine",
     "crates/shard_manager",
     "crates/network",
     "crates/config",
@@ -23,7 +25,6 @@ edition = "2024"
 [lib]
 name = "nexusdb"
 path = "src/lib.rs"
-crate-type = ["rlib", "cdylib"]
 
 [features]
 default = ["ple-import"]
@@ -35,6 +36,7 @@ ple-import = ["ple/import"]
 config = { path = "crates/config" }
 nlog = { path = "crates/logging" }
 storage = { path = "crates/storage" }
+page_space = { path = "crates/page_space" }
 shard_manager = { path = "crates/shard_manager" }
 network = { path = "crates/network" }
 nexusdb-orm-derive = { path = "crates/orm_derive" }

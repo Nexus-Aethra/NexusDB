@@ -4,8 +4,8 @@
 //! `shallow-infra-memory` (tier_store.hpp / residency_catalog.hpp /
 //! page_types.hpp) without depending on HIP, Qwen4 geometry or any device
 //! runtime.  The real HBM/RAM adapter is injected through
-//! [`crate::vram_engine::TierBackend`]; the Store tier reuses NexusDB's
-//! [`crate::page_space`] engine.
+//! [`crate::TierBackend`]; the Store tier reuses NexusDB's
+//! [`page_space`] engine.
 
 use std::fmt;
 

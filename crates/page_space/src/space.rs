@@ -190,8 +190,8 @@ impl EpochGuard {
     }
 
     /// Borrow the owning space.
-    pub fn space(&self) -> crate::page_space::PageSpace {
-        crate::page_space::PageSpace {
+    pub fn space(&self) -> crate::PageSpace {
+        crate::PageSpace {
             shared: self.shared.clone(),
             inner: self.inner.clone(),
         }
@@ -916,8 +916,8 @@ impl PageLease {
         self.mode
     }
 
-    pub fn space(&self) -> crate::page_space::PageSpace {
-        crate::page_space::PageSpace {
+    pub fn space(&self) -> crate::PageSpace {
+        crate::PageSpace {
             shared: self.shared.clone(),
             inner: self.inner.clone(),
         }

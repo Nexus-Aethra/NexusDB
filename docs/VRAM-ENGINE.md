@@ -2,8 +2,8 @@
 
 Status: implemented on branch `feat/vram-engine` (baseline `main` `3138e8d`,
 NexusDB). Additive: existing `Db` / `Table` / `PageStore` / PLE APIs are
-unchanged; the engine lives in `src/vram_engine/` and reuses
-`src/page_space/` as its Store tier.
+unchanged; the engine lives in `crates/vram_engine/src/` and reuses
+`crates/page_space/src/` as its Store tier.
 
 The engine is the NexusDB-side control plane for Shallow Infra stage 3
 "virtual VRAM": one logical page authority, a residency catalog for every
@@ -21,21 +21,25 @@ migration decisions. See [Unimplemented / phase 2](#unimplemented--phase-2).
 
 | Path | Responsibility |
 | --- | --- |
-| `src/vram_engine/types.rs` | `MemoryTier`, `PageKind`, `PageKey`, `PageState`, `ObjectClass`, `MappingKind`, `ObjectDesc`, `TierPlacement`, policy bits, `TierStoreQuota`, `TierStoreStats`, `UlaCacheEntry`, `VramError` |
-| `src/vram_engine/backend.rs` | Injectable `TierBackend` trait for HBM/Host RAM (`allocate`/`deallocate`/`read_slot`/`write_slot`/`begin_copy`/`poll_fence`), plus `MockTierBackend` for tests |
-| `src/vram_engine/store_tier.rs` | Store tier adapter over `PageStore` + `PageSpace` (ephemeral / relaxed / strict) |
-| `src/vram_engine/pte.rs` | 16-byte `Pte`, `DoubleBufferedPteTable`, fail-closed `device_lookup` |
-| `src/vram_engine/catalog.rs` | `Catalog`/`ResidencyCatalog`: register/update/lookup/find/remove/plan/stats |
-| `src/vram_engine/engine/mod.rs` | `VramEngine` public API, config, page/op state, stats |
-| `src/vram_engine/engine/ops.rs` | Page info/quota/generation checks, read/write/mark_dirty/drop |
-| `src/vram_engine/engine/tier_move.rs` | `promote_locked` / `demote_locked` |
-| `src/vram_engine/engine/async_ops.rs` | `poll_locked`: fence polling, op completion, rollback |
-| `src/vram_engine/engine/savepoint.rs` | Savepoint snapshot/rollback and `cow_clone_locked` |
-| `src/vram_engine/ffi/` | Stable pure-C ABI v0 (`SiVramEngine`, `SiVramBackendOps`, PTE/catalog entry points) |
+| `crates/vram_engine/src/types.rs` | `MemoryTier`, `PageKind`, `PageKey`, `PageState`, `ObjectClass`, `MappingKind`, `ObjectDesc`, `TierPlacement`, policy bits, `TierStoreQuota`, `TierStoreStats`, `UlaCacheEntry`, `VramError` |
+| `crates/vram_engine/src/backend.rs` | Injectable `TierBackend` trait for HBM/Host RAM (`allocate`/`deallocate`/`read_slot`/`write_slot`/`begin_copy`/`poll_fence`), plus `MockTierBackend` for tests |
+| `crates/vram_engine/src/store_tier.rs` | Store tier adapter over `PageStore` + `PageSpace` (ephemeral / relaxed / strict) |
+| `crates/vram_engine/src/pte.rs` | 16-byte `Pte`, `DoubleBufferedPteTable`, fail-closed `device_lookup` |
+| `crates/vram_engine/src/catalog.rs` | `Catalog`/`ResidencyCatalog`: register/update/lookup/find/remove/plan/stats |
+| `crates/vram_engine/src/engine/mod.rs` | `VramEngine` public API, config, page/op state, stats |
+| `crates/vram_engine/src/engine/ops.rs` | Page info/quota/generation checks, read/write/mark_dirty/drop |
+| `crates/vram_engine/src/engine/tier_move.rs` | `promote_locked` / `demote_locked` |
+| `crates/vram_engine/src/engine/async_ops.rs` | `poll_locked`: fence polling, op completion, rollback |
+| `crates/vram_engine/src/engine/savepoint.rs` | Savepoint snapshot/rollback and `cow_clone_locked` |
+| `crates/vram_engine/src/ffi/` | Stable pure-C ABI v0 (`SiVramEngine`, `SiVramBackendOps`, PTE/catalog entry points) |
 | `include/nexusdb_vram_engine.h` | C header for the ABI above (callable directly by shallow-infra-memory) |
 
-`Cargo.toml` adds `crate-type = ["rlib", "cdylib"]` so the C ABI is exported
-from the same crate without an extra crate/workspace.
+The engine lives in its own workspace crate `crates/vram_engine`
+(`nexusdb_vram_engine`, `crate-type = ["rlib", "cdylib"]`), which depends
+only on the `page_space` crate. The embedded `nexusdb` crate is rlib-only and
+does not depend on the VRAM engine, so regular storage builds never compile
+or link it. The C ABI artifact is `nexusdb_vram_engine.dll` on Windows and
+`libnexusdb_vram_engine.so` on Linux.
 
 ## Object model and catalog
 
@@ -225,7 +229,7 @@ generation, HBM slot (`INVALID_PAGE` when absent) and bytes.
 ## C ABI and FFI boundary
 
 Header: `include/nexusdb_vram_engine.h`; symbols from
-`nexusdb::vram_engine::ffi`. The C ABI is the only integration surface for
+`nexusdb_vram_engine::ffi`. The C ABI is the only integration surface for
 shallow-infra-memory (direct calls, no Clevis RPC, JSON, or CLI):
 
 - `SiVramConfig` carries `page_bytes`, quota fields, optional Store config
@@ -353,7 +357,7 @@ The semantic baseline is the memory-core-impl headers
       validate-only; N9 zero fence token rejected; N10 hbm_pte Busy while
       pending/retiring; N11 savepoint guards lease/in_use/fence/pending; N12
       PLE/HostMmap placement note below; N13 tests added; N14 noted as phase-2
-      CI; N15 new tests in separate `tests/vram_engine_faults.rs`.
+      CI; N15 new tests in separate `crates/vram_engine/tests/vram_engine_faults.rs`.
 - [x] Contract notes C1 (no setBackingStore/backingStore v0), C2 (no upload
       event v0), status-code/struct non-compatibility, backend vtable/fence
       translation requirements documented in header and this file.
@@ -368,19 +372,18 @@ The semantic baseline is the memory-core-impl headers
 ```bash
 export RUSTUP_TOOLCHAIN=1.101.0   # default stable toolchain on this host is broken
 cargo fmt --check
-cargo clippy --lib --tests
-cargo test --test vram_engine --test vram_engine_state --test vram_engine_faults \
-  --test vram_engine_pte --test vram_engine_ffi
-cargo test --lib --tests   # 103 passed / 0 failed on the review host
+cargo clippy --workspace --all-targets
+cargo test -p nexusdb_vram_engine   # vram_engine / state / faults / pte / ffi
+cargo test -p NexusDB --lib --tests
 ```
 
-Covered by `tests/vram_engine.rs`, `tests/vram_engine_state.rs`,
-`tests/vram_engine_faults.rs` (fence-retire protection window, failed fence
+Covered by `crates/vram_engine/tests/vram_engine.rs`, `crates/vram_engine/tests/vram_engine_state.rs`,
+`crates/vram_engine/tests/vram_engine_faults.rs` (fence-retire protection window, failed fence
 error exposure, deallocate-failure orphan retry, stale Store promote refresh,
 full-Store-quota dirty demote, full-capacity savepoint rollback, savepoint
 release-only-target/guards/limit, engine Drop cleanup, zero fence token,
-hbm_pte Busy), `tests/vram_engine_pte.rs` (PTE double-buffer/device_lookup),
-and `tests/vram_engine_ffi.rs`:
+hbm_pte Busy), `crates/vram_engine/tests/vram_engine_pte.rs` (PTE double-buffer/device_lookup),
+and `crates/vram_engine/tests/vram_engine_ffi.rs`:
 
 - HBM <-> Host RAM promote/demote roundtrip, generation/stale checks, no slot
   or staging leak; clean HBM demote fallback/NoFallback rules; Store spill/load
@@ -450,4 +453,4 @@ Every backend plugin must:
 
 `si_vram_engine_create` validates the ABI version and all six callbacks and
 returns `SI_VRAM_ERR_INVALID_ARGUMENT` fail-closed when any is missing
-(`tests/vram_engine_ffi.rs::c_abi_backend_driver_contract_is_mandatory`).
+(`crates/vram_engine/tests/vram_engine_ffi.rs::c_abi_backend_driver_contract_is_mandatory`).

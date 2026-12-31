@@ -9,7 +9,7 @@
 //! * three-tier manager: HBM <-> Host RAM through an injectable
 //!   [`TierBackend`] (shallow-infra-memory device adapter provides the real
 //!   HBM/H2D/D2H implementation; tests use [`MockTierBackend`]), plus a Store
-//!   tier that reuses NexusDB [`crate::page_space`] (`PageStore`/`PageSpace`).
+//!   tier that reuses NexusDB [`page_space`] (`PageStore`/`PageSpace`).
 //!
 //! See `docs/VRAM-ENGINE.md` for the API, state machine, invariants, hot-path
 //! constraints and the C ABI consumed by shallow-infra-memory.

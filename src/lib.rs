@@ -9,11 +9,10 @@ use std::sync::Arc;
 use shard_manager::{ShardError, ShardManager, ShardManagerOptions};
 
 pub mod orm;
-pub mod page_space;
+pub use page_space;
 pub mod sql;
 mod table;
 pub mod vector;
-pub mod vram_engine;
 
 mod ple_support;
 pub use page_space::{

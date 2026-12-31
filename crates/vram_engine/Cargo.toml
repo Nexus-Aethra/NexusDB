@@ -1,0 +1,12 @@
+[package]
+name = "nexusdb_vram_engine"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "nexusdb_vram_engine"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+page_space = { path = "../page_space" }

@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
-use crate::page_space::Durability;
+use page_space::Durability;
 
 use super::backend::{CopyRequest, FenceId, FenceStatus, TierBackend};
 use super::engine::{VramEngine, VramEngineConfig};

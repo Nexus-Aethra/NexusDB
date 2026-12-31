@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::thread;
 
-use nexusdb::vram_engine::{
+use nexusdb_vram_engine::{
     INVALID_PAGE, MappingKind, MemoryTier, MockTierBackend, ObjectClass, ObjectDesc,
     POLICY_PERSISTENT, POLICY_PINNED, POLICY_SEGMENT_PREFETCH, PageKey, PageKind, PageState,
     StoreTierConfig, TierBackend, TierPlacement, TierStoreQuota, VramEngine, VramEngineConfig,
@@ -199,7 +199,7 @@ fn quota_enforcement_and_failure_rollback() {
     assert_eq!(engine.poll(), 0);
 
     // Lowering quota below current usage fails closed and keeps old quota.
-    let shrunk = nexusdb::vram_engine::TierStoreQuota {
+    let shrunk = nexusdb_vram_engine::TierStoreQuota {
         hbm_bytes_limit: 1024,
         ..quota
     };

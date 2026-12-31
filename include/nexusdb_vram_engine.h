@@ -1,7 +1,10 @@
 /* NexusDB virtual-VRAM engine — stable pure-C ABI v0.
  *
  * Consumed directly by the shallow-infra-memory device adapter (no Clevis
- * RPC, JSON or CLI).  All functions return SI_VRAM_OK (0) or a non-zero
+ * RPC, JSON or CLI).  Link against the standalone VRAM engine cdylib
+ * (`nexusdb_vram_engine.dll` / `libnexusdb_vram_engine.so` from
+ * `crates/vram_engine`); the embedded `nexusdb` crate no longer exports it.
+ * All functions return SI_VRAM_OK (0) or a non-zero
  * SI_VRAM_ERR_* status; human-readable error text is available through
  * si_vram_engine_last_error().
  *

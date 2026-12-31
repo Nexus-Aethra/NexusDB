@@ -1,4 +1,4 @@
-//! Store tier adapter: reuses NexusDB [`crate::page_space`] as the cold tier.
+//! Store tier adapter: reuses NexusDB [`page_space`] as the cold tier.
 //!
 //! No new page storage, WAL or durability mechanism is implemented here.  One
 //! logical vram page maps to one fixed-size [`PageId`] in a dedicated page
@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 
-use crate::page_space::{
+use page_space::{
     Durability, PageClass, PageError, PageId, PageSpace, PageStore, PageStoreOptions,
 };
 
